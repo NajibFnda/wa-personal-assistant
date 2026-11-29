@@ -9,6 +9,7 @@ import {
   DB_PATH,
   INCOME_CATEGORIES,
   MEMORI_UPLOADS_DIR,
+  OUTBOUND_UPLOADS_DIR,
   PROJECT_ROOT,
   VAULT_UPLOADS_DIR,
   aiLogRepo,
@@ -42,6 +43,7 @@ import { generateCalendarIcs } from '../services/calendar.js';
 import { emitDataChange, onDataChange } from '../services/events.js';
 import {
   PRIMARY_GEMINI_MODEL,
+  generateAiImage,
   generateMonthlyPartnerRecap,
   generatePartnerIdeas,
   generatePartnerRecommendation,
@@ -51,7 +53,12 @@ import {
   isGroqConfigured,
   testAiEngines,
 } from '../services/gemini.js';
-import { isWebPushConfigured, sendDualNotification, sendRingTestNotification } from '../services/notifier.js';
+import {
+  isWebPushConfigured,
+  sendDualNotification,
+  sendRingTestNotification,
+  sendWhatsAppImageToTarget,
+} from '../services/notifier.js';
 import {
   reloadScheduler,
   runMorningBriefing,
@@ -209,6 +216,25 @@ const uploadVault = multer({
   storage: makeStorage(VAULT_UPLOADS_DIR),
   limits: { fileSize: 25 * 1024 * 1024 },
 });
+
+const uploadOutbound = multer({
+  storage: makeStorage(OUTBOUND_UPLOADS_DIR),
+  limits: { fileSize: 15 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if ((file.mimetype || '').startsWith('image/')) {
+      cb(null, true);
+    } else {
+      cb(new Error('Hanya file gambar yang diperbolehkan untuk lampiran alarm.'));
+    }
+  },
+});
+
+function optionalOutboundImageUpload(req, res, next) {
+  if (req.is('multipart/form-data')) {
+    return uploadOutbound.single('media')(req, res, next);
+  }
+  return next();
+}
 
 /* ==================== STATUS & OVERVIEW ==================== */
 router.get('/status', (_req, res) => {
@@ -1145,22 +1171,28 @@ router.get('/outbound', (_req, res) => {
   });
 });
 
-router.post('/outbound', async (req, res) => {
+router.post('/outbound', optionalOutboundImageUpload, async (req, res) => {
   try {
     const body = req.body || {};
+    const mediaPath = req.file ? `uploads/outbound/${req.file.filename}` : String(body.media_path || '').trim();
     const rawMode = String(body.mode || 'SEKALI').trim().toUpperCase();
     if (rawMode === 'SEKARANG') {
       const outcome = await triggerOutboundAlarmNow({
         target_nama: body.target_nama,
         target_nomor: body.target_nomor,
-        pesan: body.pesan,
+        pesan: body.pesan || (mediaPath ? 'Foto untukmu' : ''),
         repeat_until_ok: body.repeat_until_ok !== undefined ? body.repeat_until_ok : 1,
         interval_menit: body.interval_menit || 10,
         max_repeats: body.max_repeats || 20,
+        media_path: mediaPath,
       });
-      return res.status(201).json({ ok: true, sentNow: true, pending: outcome.pending });
+      return res.status(201).json({ ok: true, sentNow: true, hasImage: outcome.hasImage, pending: outcome.pending });
     }
-    const created = outboundAlarmRepo.create(body);
+    const created = outboundAlarmRepo.create({
+      ...body,
+      pesan: body.pesan || (mediaPath ? 'Foto pengingat' : ''),
+      media_path: mediaPath,
+    });
     emitDataChange('outbound', 'api');
     return res.status(201).json(created);
   } catch (err) {
@@ -1170,7 +1202,11 @@ router.post('/outbound', async (req, res) => {
 
 function handleOutboundUpdate(req, res) {
   try {
-    const updated = outboundAlarmRepo.update(req.params.id, req.body || {});
+    const patch = { ...(req.body || {}) };
+    if (req.file) {
+      patch.media_path = `uploads/outbound/${req.file.filename}`;
+    }
+    const updated = outboundAlarmRepo.update(req.params.id, patch);
     if (!updated) return res.status(404).json({ error: 'Alarm nomor lain tidak ditemukan.' });
     emitDataChange('outbound', 'api');
     return res.json(updated);
@@ -1179,8 +1215,8 @@ function handleOutboundUpdate(req, res) {
   }
 }
 
-router.put('/outbound/:id', handleOutboundUpdate);
-router.patch('/outbound/:id', handleOutboundUpdate);
+router.put('/outbound/:id', optionalOutboundImageUpload, handleOutboundUpdate);
+router.patch('/outbound/:id', optionalOutboundImageUpload, handleOutboundUpdate);
 
 router.post('/outbound/:id/trigger', async (req, res) => {
   try {
@@ -1194,10 +1230,39 @@ router.post('/outbound/:id/trigger', async (req, res) => {
       repeat_until_ok: item.repeat_until_ok,
       interval_menit: item.interval_menit,
       max_repeats: item.max_repeats,
+      media_path: item.media_path || '',
     });
-    return res.json({ ok: true, pending: outcome.pending });
+    return res.json({ ok: true, hasImage: outcome.hasImage, pending: outcome.pending });
   } catch (err) {
     return res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/ai/generate-image', async (req, res) => {
+  try {
+    const prompt = String(req.body?.prompt || '').trim();
+    if (!prompt) return res.status(400).json({ error: 'Deskripsi gambar wajib diisi.' });
+
+    const img = await generateAiImage(prompt);
+    const targetNomor = String(req.body?.target_nomor || '').trim();
+    const caption = String(req.body?.caption || '').trim();
+    let sentToTarget = false;
+
+    if (targetNomor && req.body?.send_to_target) {
+      await sendWhatsAppImageToTarget(targetNomor, img.filePath, caption);
+      sentToTarget = true;
+    }
+
+    return res.json({
+      ok: true,
+      media_path: img.relPath,
+      url: `/${img.relPath}`,
+      provider: img.provider,
+      enhancedPrompt: img.enhancedPrompt,
+      sentToTarget,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
 });
 

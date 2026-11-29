@@ -40,6 +40,7 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
   let baseUrl;
   const sentWaMessages = [];
   const sentTargetMessages = [];
+  const sentTargetImages = [];
   const sentNtfyPayloads = [];
 
   before(async () => {
@@ -74,9 +75,19 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     notifMod.registerTargetWhatsAppSender(async (phone, text) => {
       sentTargetMessages.push({ phone, text });
     });
+    notifMod.registerTargetWhatsAppImageSender(async (phone, imgPathOrBuf, caption) => {
+      sentTargetImages.push({ phone, imgPathOrBuf, caption });
+    });
     notifMod.registerNtfyPublisher(async (payload) => {
       sentNtfyPayloads.push(payload);
     });
+    const gemMod = await import('../src/services/gemini.js');
+    gemMod.registerImageGenerator(async (prompt) => ({
+      buffer: Buffer.from('FAKE_JPEG_DATA_FOR_TEST_'.repeat(60)),
+      mimeType: 'image/jpeg',
+      provider: 'mock-flux',
+      enhancedPrompt: `enhanced: ${prompt}`,
+    }));
 
     const app = createApp();
     await new Promise((resolve) => {
@@ -1273,6 +1284,118 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     assert.ok(outboundAlarmRepo.list().length >= 1);
 
     // Re-verify Zero-Emoji Policy on all frontend files after adding Outbound UI
+    const emojiRe = /\p{Extended_Pictographic}/u;
+    for (const rel of ['public/index.html', 'public/css/style.css', 'public/js/app.js']) {
+      const content = fs.readFileSync(path.join(process.cwd(), rel), 'utf8');
+      assert.equal(emojiRe.test(content), false, `Found prohibited emoji in ${rel}`);
+    }
+  });
+
+  it('13. Outbound Image Sending & AI Image Generation (WA Natural, /gambar, & REST API)', async () => {
+    const { outboundAlarmRepo, outboundPendingRepo } = await import('../src/config/db.js');
+    const { tryLocalFastIntent } = await import('../src/services/gemini.js');
+    const { handleSlashCommand } = await import('../src/services/commands.js');
+    const { checkOutboundAlarms } = await import('../src/services/scheduler.js');
+
+    const now = new Date('2026-11-29T12:00:00+07:00');
+    const fakePhoto = Buffer.from('FAKE_PNG_IMAGE_BYTES_'.repeat(30));
+
+    // 1. Send attached photo directly to saved contact ("kirim foto ini ke pacar dengan pesan 'Selamat pagi sayang'") -> 1x image send, NOT repeating
+    const imgSendText = "kirim foto ini ke pacar dengan pesan 'Selamat pagi sayang'";
+    const imgSendIntent = tryLocalFastIntent({ text: imgSendText, hasMedia: true, now });
+    assert.equal(imgSendIntent?.intent, 'KIRIM_ALARM_ORANG');
+    assert.equal(imgSendIntent?.payload?.mode_jadwal, 'SEKARANG');
+    assert.equal(imgSendIntent?.payload?.ulang_sampai_ok, false);
+
+    const beforeImgs = sentTargetImages.length;
+    const imgSendExec = await executeIntent({
+      result: imgSendIntent,
+      rawText: imgSendText,
+      mediaBuffer: fakePhoto,
+      mediaType: 'image',
+      mimeType: 'image/png',
+      fileName: 'pagi.png',
+      now,
+    });
+    assert.match(imgSendExec.text, /Gambar & Pesan Terkirim Sekarang/);
+    assert.equal(sentTargetImages.length, beforeImgs + 1);
+    assert.equal(sentTargetImages[sentTargetImages.length - 1].phone, '6281299988877');
+    assert.equal(sentTargetImages[sentTargetImages.length - 1].caption, 'Selamat pagi sayang');
+    assert.equal(outboundPendingRepo.listActiveByPhone('6281299988877').length, 0);
+
+    // 2. Schedule attached photo with daily outbound alarm -> fires image + caption at 06:05
+    const imgSchedText = "kirim foto ini ke pacar tiap pagi jam 06:05 dengan pesan 'Bangun!' sampai dibalas ok";
+    const imgSchedIntent = tryLocalFastIntent({ text: imgSchedText, hasMedia: true, now });
+    assert.equal(imgSchedIntent?.intent, 'KIRIM_ALARM_ORANG');
+    assert.equal(imgSchedIntent?.payload?.mode_jadwal, 'HARIAN');
+    assert.equal(imgSchedIntent?.payload?.jam, '06:05');
+    assert.equal(imgSchedIntent?.payload?.ulang_sampai_ok, true);
+
+    await executeIntent({
+      result: imgSchedIntent,
+      rawText: imgSchedText,
+      mediaBuffer: fakePhoto,
+      mediaType: 'image',
+      mimeType: 'image/png',
+      fileName: 'bangun.png',
+      now,
+    });
+    const savedImgAlarm = outboundAlarmRepo.list().find((a) => a.jam === '06:05');
+    assert.ok(savedImgAlarm && savedImgAlarm.media_path.startsWith('uploads/outbound/'));
+
+    const beforeSchedImg = sentTargetImages.length;
+    await checkOutboundAlarms(new Date('2026-11-30T06:05:00+07:00'));
+    assert.equal(sentTargetImages.length, beforeSchedImg + 1);
+    assert.match(sentTargetImages[sentTargetImages.length - 1].caption, /Bangun!/);
+    outboundPendingRepo.acknowledgeAll('2026-11-30 06:06', 'OWNER');
+
+    // 3. Natural AI Image Generation for self ("buatkan gambar kucing oren lucu pegang kopi")
+    const genSelfIntent = tryLocalFastIntent({
+      text: 'buatkan gambar kucing oren lucu pegang kopi',
+      hasMedia: false,
+      now,
+    });
+    assert.equal(genSelfIntent?.intent, 'GENERATE_GAMBAR');
+    assert.equal(genSelfIntent?.payload?.prompt_gambar, 'kucing oren lucu pegang kopi');
+    const genSelfOut = await executeIntent({ result: genSelfIntent, rawText: 'buatkan gambar kucing oren lucu pegang kopi', now });
+    assert.ok(genSelfOut.imagePath && fs.existsSync(genSelfOut.imagePath));
+
+    // 4. Natural AI Image Generation + direct send to contact!
+    const genSendText = "buatkan gambar bunga mawar romantis lalu kirim ke pacar dengan pesan 'Selamat pagi sayang'";
+    const genSendIntent = tryLocalFastIntent({ text: genSendText, hasMedia: false, now });
+    assert.equal(genSendIntent?.intent, 'GENERATE_GAMBAR');
+    assert.equal(genSendIntent?.payload?.target_kontak, 'pacar');
+    assert.equal(genSendIntent?.payload?.isi_catatan, 'Selamat pagi sayang');
+
+    const beforeGenSend = sentTargetImages.length;
+    const genSendOut = await executeIntent({ result: genSendIntent, rawText: genSendText, now });
+    assert.equal(sentTargetImages.length, beforeGenSend + 1);
+    assert.equal(sentTargetImages[sentTargetImages.length - 1].phone, '6281299988877');
+    assert.equal(sentTargetImages[sentTargetImages.length - 1].caption, 'Selamat pagi sayang');
+    assert.ok(genSendOut.imagePath && fs.existsSync(genSendOut.imagePath));
+
+    // 5. /gambar slash command (self + target) & REST API /api/ai/generate-image
+    const slashGen = await handleSlashCommand({ text: '/gambar kucing lucu tidur', now });
+    assert.ok(slashGen.imagePath && fs.existsSync(slashGen.imagePath));
+
+    const beforeSlashTarget = sentTargetImages.length;
+    const slashGenTo = await handleSlashCommand({ text: '/gambar ke pacar | pemandangan matahari terbit | Halo pagi!', now });
+    assert.equal(sentTargetImages.length, beforeSlashTarget + 1);
+    assert.equal(sentTargetImages[sentTargetImages.length - 1].caption, 'Halo pagi!');
+    assert.ok(slashGenTo.imagePath);
+
+    const apiGen = await fetch(`${baseUrl}/api/ai/generate-image`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'sunrise over mountains', target_nomor: '6281299988877', caption: 'Dari Web', send_to_target: true }),
+    });
+    assert.equal(apiGen.status, 200);
+    const apiGenJson = await apiGen.json();
+    assert.equal(apiGenJson.ok, true);
+    assert.equal(apiGenJson.sentToTarget, true);
+    assert.ok(apiGenJson.url.startsWith('/uploads/generated/'));
+
+    // Re-verify Zero-Emoji Policy on all frontend files
     const emojiRe = /\p{Extended_Pictographic}/u;
     for (const rel of ['public/index.html', 'public/css/style.css', 'public/js/app.js']) {
       const content = fs.readFileSync(path.join(process.cwd(), rel), 'utf8');

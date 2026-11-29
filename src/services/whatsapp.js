@@ -10,6 +10,7 @@ import pino from 'pino';
 import QRCode from 'qrcode';
 import {
   MEMORI_UPLOADS_DIR,
+  OUTBOUND_UPLOADS_DIR,
   PROJECT_ROOT,
   VAULT_UPLOADS_DIR,
   catatanRepo,
@@ -47,6 +48,7 @@ import {
 import { checkBudgetThresholds } from './budget.js';
 import {
   analyzeMessage,
+  generateAiImage,
   generateMonthlyPartnerRecap,
   generatePartnerIdeas,
   generatePartnerRecommendation,
@@ -56,9 +58,11 @@ import { handleSlashCommand } from './commands.js';
 import { emitDataChange } from './events.js';
 import {
   getLastReminder,
+  registerTargetWhatsAppImageSender,
   registerTargetWhatsAppSender,
   registerWhatsAppSender,
   sendDualNotification,
+  sendWhatsAppImageToTarget,
 } from './notifier.js';
 
 const AUTH_DIR = path.join(PROJECT_ROOT, 'auth_info_baileys');
@@ -140,6 +144,21 @@ export async function sendTextToNumber(phoneNumber, text) {
     throw new Error('WhatsApp belum terhubung.');
   }
   return sock.sendMessage(`${clean}@s.whatsapp.net`, { text });
+}
+
+export async function sendImageToNumber(phoneNumber, imagePathOrBuffer, caption = '') {
+  const clean = normalizeWaPhone(phoneNumber);
+  if (!clean) throw new Error('Nomor WhatsApp tujuan tidak valid.');
+  if (!sock || waState.status !== 'connected') {
+    throw new Error('WhatsApp belum terhubung.');
+  }
+  const imageBuf = Buffer.isBuffer(imagePathOrBuffer)
+    ? imagePathOrBuffer
+    : fs.readFileSync(String(imagePathOrBuffer));
+  return sock.sendMessage(`${clean}@s.whatsapp.net`, {
+    image: imageBuf,
+    caption: String(caption || ''),
+  });
 }
 
 export function resolveOutboundTarget(query) {
@@ -1101,11 +1120,16 @@ export async function executeIntent({
         };
       }
 
-      const pesan = String(payload.isi_catatan || payload.judul || '').trim() || 'Jangan lupa ya!';
+      const pesan = String(payload.isi_catatan || payload.judul || '').trim() || (mediaBuffer ? '' : 'Jangan lupa ya!');
       const modeRaw = String(payload.mode_jadwal || 'SEKALI').trim().toUpperCase();
       const repeatUntilOk = payload.ulang_sampai_ok === false ? 0 : 1;
       const intervalMenit = Math.max(2, Math.min(180, Math.round(Number(payload.interval_menit) || 10)));
       const maxRepeats = Math.max(1, Math.min(60, Math.round(Number(payload.max_repeats) || 20)));
+
+      let mediaPath = '';
+      if (mediaBuffer && mediaType === 'image') {
+        mediaPath = saveMediaBuffer(OUTBOUND_UPLOADS_DIR, 'uploads/outbound', mediaBuffer, mimeType, fileName || 'outbound');
+      }
 
       if (modeRaw === 'SEKARANG') {
         const { triggerOutboundAlarmNow } = await import('./scheduler.js');
@@ -1113,10 +1137,11 @@ export async function executeIntent({
           {
             target_nama: resolved.target_nama,
             target_nomor: resolved.target_nomor,
-            pesan,
+            pesan: pesan || 'Foto untukmu',
             repeat_until_ok: repeatUntilOk,
             interval_menit: intervalMenit,
             max_repeats: maxRepeats,
+            media_path: mediaPath,
           },
           now
         );
@@ -1125,11 +1150,12 @@ export async function executeIntent({
           : 'Kirim 1x saja';
         return {
           text:
-            `📤 *Alarm Terkirim Sekarang!*\n` +
+            `📤 *${mediaPath ? 'Gambar & Pesan Terkirim Sekarang!' : 'Alarm Terkirim Sekarang!'}*\n` +
             `• Tujuan: *${resolved.target_nama}* (\`${resolved.target_nomor}\`)\n` +
-            `• Pesan: *${pesan}*\n` +
-            `• Mode: ${modeInfo}\n\n` +
-            `_Ketik \`/stopkirim\` kapan saja untuk menghentikan manual._`,
+            (pesan ? `• Pesan: *${pesan}*\n` : '') +
+            (mediaPath ? '• Lampiran: 🖼️ Gambar ikut dikirim\n' : '') +
+            `• Mode: ${modeInfo}` +
+            (repeatUntilOk ? '\n\n_Ketik `/stopkirim` kapan saja untuk menghentikan manual._' : ''),
         };
       }
 
@@ -1144,7 +1170,7 @@ export async function executeIntent({
       const saved = outboundAlarmRepo.create({
         target_nama: resolved.target_nama,
         target_nomor: resolved.target_nomor,
-        pesan,
+        pesan: pesan || 'Foto pengingat',
         mode: dbMode,
         hari: payload.hari || nowParts.hari,
         tanggal: dbMode === 'SEKALI' ? normalizeDateStr(payload.tanggal) || nowParts.dateStr : null,
@@ -1153,6 +1179,7 @@ export async function executeIntent({
         interval_menit: intervalMenit,
         max_repeats: maxRepeats,
         aktif: 1,
+        media_path: mediaPath,
       });
 
       emitDataChange('outbound', 'whatsapp');
@@ -1172,8 +1199,47 @@ export async function executeIntent({
           `📤 *Alarm Nomor Lain Tersimpan:*\n` +
           `• Tujuan: *${saved.target_nama}* (\`${saved.target_nomor}\`)\n` +
           `• Pesan: *${saved.pesan}*\n` +
+          (saved.media_path ? '• Lampiran: 🖼️ Foto ikut dikirim saat jadwal berbunyi\n' : '') +
           `• Jadwal: ${jadwalDesc}\n` +
           `• Pengulangan: ${repeatDesc}`,
+      };
+    }
+
+    case 'GENERATE_GAMBAR': {
+      const promptGambar = String(payload.prompt_gambar || payload.judul || rawText || '').trim();
+      if (!promptGambar) {
+        return { text: 'Tuliskan deskripsi gambar yang ingin dibuat, contoh: *"buatkan gambar kucing lucu pegang kopi"*.' };
+      }
+
+      const rawTarget = String(payload.target_kontak || '').trim();
+      let resolvedTarget = null;
+      if (rawTarget) {
+        resolvedTarget = resolveOutboundTarget(rawTarget);
+        if (!resolvedTarget) {
+          return {
+            text: `Kontak *"${rawTarget}"* belum terdaftar. Simpan dulu dengan \`/kontak ${rawTarget} 0812xxxxxxxx\` atau sebutkan langsung nomor WA-nya.`,
+          };
+        }
+      }
+
+      const img = await generateAiImage(promptGambar);
+      const captionToTarget = String(payload.isi_catatan || '').trim();
+
+      if (resolvedTarget) {
+        await sendWhatsAppImageToTarget(resolvedTarget.target_nomor, img.filePath, captionToTarget);
+        return {
+          text:
+            `🎨 *Gambar AI Berhasil Dibuat & Dikirim!*\n` +
+            `• Tujuan: *${resolvedTarget.target_nama}* (\`${resolvedTarget.target_nomor}\`)\n` +
+            (captionToTarget ? `• Pesan: *${captionToTarget}*\n` : '') +
+            `• Engine: _${img.provider}_\n\n_Berikut pratinjau gambar yang terkirim:_`,
+          imagePath: img.filePath,
+        };
+      }
+
+      return {
+        text: `🎨 *Gambar AI Selesai!*\n• Prompt: _${promptGambar}_\n• Engine: _${img.provider}_`,
+        imagePath: img.filePath,
       };
     }
 
@@ -1598,6 +1664,7 @@ export async function initWhatsApp() {
 
     registerWhatsAppSender(sendTextToOwner);
     registerTargetWhatsAppSender(sendTextToNumber);
+    registerTargetWhatsAppImageSender(sendImageToNumber);
 
     sock.ev.on('creds.update', saveCreds);
 

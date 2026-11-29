@@ -13,6 +13,7 @@ import {
   outboundPendingRepo,
   presensiPendingRepo,
   reminderRepo,
+  resolveUploadPath,
   settingsRepo,
   stateRepo,
   tugasRepo,
@@ -28,7 +29,7 @@ import {
 } from '../utils/time.js';
 import { emitDataChange } from './events.js';
 import { generateMonthlyPartnerRecap } from './gemini.js';
-import { sendDualNotification, sendWhatsAppToTarget } from './notifier.js';
+import { sendDualNotification, sendWhatsAppImageToTarget, sendWhatsAppToTarget } from './notifier.js';
 import { sendDocumentToOwner } from './whatsapp.js';
 
 const firedScheduleKeys = new Set();
@@ -453,6 +454,7 @@ export async function triggerOutboundAlarmNow(
     repeat_until_ok = 1,
     interval_menit = 10,
     max_repeats = 20,
+    media_path = '',
   },
   now = new Date()
 ) {
@@ -461,11 +463,20 @@ export async function triggerOutboundAlarmNow(
   const interval = Math.max(2, Math.min(180, Math.round(Number(interval_menit) || 10)));
   const maxRep = Math.max(1, Math.min(60, Math.round(Number(max_repeats) || 20)));
 
+  const resolvedMedia = media_path ? resolveUploadPath(media_path) : null;
+  const hasImage = Boolean(resolvedMedia && fs.existsSync(resolvedMedia));
+
   const body = shouldRepeat
     ? `⏰ *Pengingat:*\n${pesan}\n\n🔁 _Akan diingatkan lagi tiap *${interval} menit* sampai kamu balas *"ok"*._`
-    : `⏰ *Pengingat:*\n${pesan}`;
+    : hasImage
+      ? pesan
+      : `⏰ *Pengingat:*\n${pesan}`;
 
-  await sendWhatsAppToTarget(target_nomor, body);
+  if (hasImage) {
+    await sendWhatsAppImageToTarget(target_nomor, resolvedMedia, body);
+  } else {
+    await sendWhatsAppToTarget(target_nomor, body);
+  }
 
   let pending = null;
   if (shouldRepeat) {
@@ -480,11 +491,12 @@ export async function triggerOutboundAlarmNow(
       interval_menit: interval,
       max_repeats: maxRep,
       next_trigger_at: nextTarget.dateTimeStr,
+      media_path: media_path || '',
     });
   }
 
   emitDataChange('outbound', 'scheduler');
-  return { sent: true, pending };
+  return { sent: true, hasImage, pending };
 }
 
 /**
@@ -514,6 +526,7 @@ export async function checkOutboundAlarms(now = new Date()) {
           repeat_until_ok: item.repeat_until_ok,
           interval_menit: item.interval_menit,
           max_repeats: item.max_repeats,
+          media_path: item.media_path || '',
         },
         now
       );

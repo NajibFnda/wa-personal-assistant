@@ -26,6 +26,8 @@ export const UPLOADS_DIR = process.env.UPLOADS_DIR
   : path.join(PROJECT_ROOT, 'uploads');
 export const MEMORI_UPLOADS_DIR = path.join(UPLOADS_DIR, 'memori');
 export const VAULT_UPLOADS_DIR = path.join(UPLOADS_DIR, 'vault');
+export const OUTBOUND_UPLOADS_DIR = path.join(UPLOADS_DIR, 'outbound');
+export const GENERATED_UPLOADS_DIR = path.join(UPLOADS_DIR, 'generated');
 
 export function resolveUploadPath(relPath) {
   if (!relPath) return null;
@@ -36,7 +38,7 @@ export function resolveUploadPath(relPath) {
   return path.resolve(PROJECT_ROOT, normalized);
 }
 
-for (const dir of [UPLOADS_DIR, MEMORI_UPLOADS_DIR, VAULT_UPLOADS_DIR]) {
+for (const dir of [UPLOADS_DIR, MEMORI_UPLOADS_DIR, VAULT_UPLOADS_DIR, OUTBOUND_UPLOADS_DIR, GENERATED_UPLOADS_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
@@ -248,6 +250,8 @@ ensureColumn('jadwal', 'repeat_interval_min', 'INTEGER DEFAULT 20');
 ensureColumn('jadwal', 'ring_loud', 'INTEGER DEFAULT 0');
 ensureColumn('quick_reminders', 'ring_loud', 'INTEGER DEFAULT 0');
 ensureColumn('presensi_pending', 'ring_loud', 'INTEGER DEFAULT 0');
+ensureColumn('outbound_alarms', 'media_path', "TEXT DEFAULT ''");
+ensureColumn('outbound_pending', 'media_path', "TEXT DEFAULT ''");
 ensureColumn('memori_pacar', 'deskripsi', "TEXT DEFAULT ''");
 ensureColumn('momen_wishlist', 'notif_days', "TEXT DEFAULT ''");
 ensureColumn('momen_wishlist', 'notif_jam', "TEXT DEFAULT ''");
@@ -2259,6 +2263,7 @@ export const outboundAlarmRepo = {
     interval_menit = 10,
     max_repeats = 20,
     aktif = 1,
+    media_path = '',
   }) {
     const cleanNomor = normalizeWaPhone(target_nomor);
     const cleanPesan = String(pesan || '').trim();
@@ -2294,12 +2299,13 @@ export const outboundAlarmRepo = {
     const rawMax = Number(max_repeats);
     const maxRep = Number.isFinite(rawMax) ? Math.max(1, Math.min(60, Math.round(rawMax))) : 20;
     const aktifFlag = aktif === false || Number(aktif) === 0 ? 0 : 1;
+    const cleanMedia = String(media_path || '').trim();
 
     const res = db
       .prepare(
         `INSERT INTO outbound_alarms
-          (target_nama, target_nomor, pesan, mode, hari, tanggal, jam, repeat_until_ok, interval_menit, max_repeats, aktif)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          (target_nama, target_nomor, pesan, mode, hari, tanggal, jam, repeat_until_ok, interval_menit, max_repeats, aktif, media_path)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         cleanNama,
@@ -2312,7 +2318,8 @@ export const outboundAlarmRepo = {
         repeatFlag,
         interval,
         maxRep,
-        aktifFlag
+        aktifFlag,
+        cleanMedia
       );
     return this.getById(res.lastInsertRowid);
   },
@@ -2367,11 +2374,13 @@ export const outboundAlarmRepo = {
           ? 0
           : 1
         : existing.aktif;
+    const media_path =
+      fields.media_path !== undefined ? String(fields.media_path || '').trim() : String(existing.media_path || '');
 
     db.prepare(
       `UPDATE outbound_alarms
        SET target_nama = ?, target_nomor = ?, pesan = ?, mode = ?, hari = ?, tanggal = ?, jam = ?,
-           repeat_until_ok = ?, interval_menit = ?, max_repeats = ?, aktif = ?
+           repeat_until_ok = ?, interval_menit = ?, max_repeats = ?, aktif = ?, media_path = ?
        WHERE id = ?`
     ).run(
       target_nama,
@@ -2385,6 +2394,7 @@ export const outboundAlarmRepo = {
       interval_menit,
       max_repeats,
       aktif,
+      media_path,
       Number(id)
     );
     return this.getById(id);
@@ -2446,6 +2456,7 @@ export const outboundPendingRepo = {
     interval_menit = 10,
     max_repeats = 20,
     next_trigger_at,
+    media_path = '',
   }) {
     const cleanNomor = normalizeWaPhone(target_nomor);
     const cleanPesan = String(pesan || '').trim();
@@ -2468,8 +2479,8 @@ export const outboundPendingRepo = {
     const res = db
       .prepare(
         `INSERT INTO outbound_pending
-          (alarm_id, target_nama, target_nomor, pesan, tanggal, jam_awal, interval_menit, max_repeats, next_trigger_at, repeat_count, acknowledged)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`
+          (alarm_id, target_nama, target_nomor, pesan, tanggal, jam_awal, interval_menit, max_repeats, next_trigger_at, repeat_count, acknowledged, media_path)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)`
       )
       .run(
         alarm_id ? Number(alarm_id) : null,
@@ -2480,7 +2491,8 @@ export const outboundPendingRepo = {
         cleanJam,
         interval,
         maxRep,
-        cleanNext
+        cleanNext,
+        String(media_path || '').trim()
       );
     return this.getById(res.lastInsertRowid);
   },

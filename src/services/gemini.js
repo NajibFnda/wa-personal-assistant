@@ -1,5 +1,8 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
+  GENERATED_UPLOADS_DIR,
   aiLogRepo,
   contactRepo,
   inferIsPresensi,
@@ -376,6 +379,81 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
     }
   }
 
+  // 1C. Send attached photo/image to another contact/number (immediately or scheduled!)
+  if (hasMedia && clean) {
+    const mediaOutboundLead = clean.match(
+      /(?:kirim(?:kan|in)?|teruskan|forward|pasang(?:kan|in)?|buat(?:kan)?)\s+(?:foto|gambar|image|pic|alarm|pengingat)(?:\s+(?:ini|itu|juga|lagi|baru)){0,2}\s+(?:ke|untuk|buat)\s+([+\d][\d\-]{7,16}|[a-zA-Z][a-zA-Z0-9._-]{1,24})\b/i
+    );
+    if (mediaOutboundLead) {
+      const rawTarget = mediaOutboundLead[1].trim();
+      const dailyPeriodMatch = clean.match(/\b(?:setiap|tiap)\s+(hari|pagi|siang|sore|malam)\b/i);
+      const isDaily = Boolean(dailyPeriodMatch) || /\bharian\b/i.test(clean);
+      const relDate = resolveRelativeIndonesianDate(clean, now);
+      const isWeekly = !isDaily && /\b(tiap|setiap|rutin)\b/i.test(clean) && Boolean(relDate?.hari);
+      const clockMatch = clean.match(
+        /\b(?:mulai\s+)?(?:dari\s+)?(?:jam|pukul|pkl)\s*(\d{1,2})(?:[:.](\d{2}))?(?:\s*(pagi|siang|sore|malam|dini\s+hari))?\b/i
+      );
+      const intervalMatch = clean.match(
+        /\b(?:(?:tiap|setiap|interval(?:\s+(?:pengulangan|ulang))?|pengulangan|ulang(?:i|an)?)\s*(?:tiap|setiap)?\s*)(\d{1,3})\s*(?:menit|mnt|m)\b/i
+      );
+      const maxMatch = clean.match(/\b(?:maks(?:imal)?|max)\s+(\d{1,2})\s*(?:x|kali)?\b/i);
+
+      let jam = null;
+      if (clockMatch) {
+        let hour = Number(clockMatch[1]);
+        const min = clockMatch[2] !== undefined ? Number(clockMatch[2]) : 0;
+        const period = (clockMatch[3] || (dailyPeriodMatch && dailyPeriodMatch[1] !== 'hari' ? dailyPeriodMatch[1] : '') || '')
+          .toLowerCase()
+          .trim();
+        if (Number.isInteger(hour) && hour >= 0 && hour <= 23 && Number.isInteger(min) && min >= 0 && min <= 59) {
+          if (period === 'siang' && hour >= 1 && hour <= 5) hour += 12;
+          else if (period === 'sore' && hour >= 1 && hour <= 7) hour += 12;
+          else if (period === 'malam') hour = hour === 12 ? 0 : hour <= 11 ? hour + 12 : hour;
+          else if ((period === 'pagi' || period === 'dini hari') && hour === 12) hour = 0;
+          jam = `${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+        }
+      }
+
+      const quoted = clean.match(/["“'‘]([^"”'’]+)["”'’]/);
+      let pesan = quoted ? quoted[1].trim() : '';
+      if (!pesan) {
+        const msgAfter = clean.match(/\b(?:dengan\s+)?(?:pesan(?:nya)?|caption(?:nya)?|tulisan(?:nya)?|bilang)\s*[:\-]?\s*(.+)$/i);
+        pesan = msgAfter ? msgAfter[1].trim() : '';
+      }
+      const wantsRepeat =
+        /\b(sampai\s+(?:dia\s+)?(?:dibalas|dijawab|balas|jawab)|ulang(?:i)?\s+tiap|alarm)\b/i.test(clean) &&
+        !/\b(sekali\s+saja|1x\s+saja|tanpa\s+ulang|jangan\s+ulang)\b/i.test(clean);
+
+      const modeJadwal = !jam ? 'SEKARANG' : isDaily ? 'HARIAN' : isWeekly ? 'MINGGUAN' : 'SEKALI';
+      const resolvedDate =
+        modeJadwal === 'SEKALI'
+          ? relDate
+            ? relDate.dateStr
+            : jam > nowParts.timeStr
+              ? nowParts.dateStr
+              : shiftDateStr(nowParts.dateStr, 1)
+          : null;
+
+      return {
+        intent: 'KIRIM_ALARM_ORANG',
+        reply_message: 'Siap, gambar ke nomor tujuan langsung diproses!',
+        payload: {
+          target_kontak: rawTarget,
+          mode_jadwal: modeJadwal,
+          hari: modeJadwal === 'MINGGUAN' ? relDate?.hari || nowParts.hari : null,
+          tanggal: resolvedDate,
+          jam: jam || nowParts.timeStr,
+          ulang_sampai_ok: wantsRepeat,
+          interval_menit: intervalMatch ? Number(intervalMatch[1]) : 10,
+          max_repeats: maxMatch ? Number(maxMatch[1]) : 20,
+          judul: pesan || 'Foto untukmu',
+          isi_catatan: pesan || '',
+          kata_kunci: rawTarget,
+        },
+      };
+    }
+  }
+
   // Remaining fast-paths are text-only commands
   if (hasMedia || !clean) return null;
 
@@ -536,6 +614,48 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
           judul: pesan,
           isi_catatan: pesan,
           kata_kunci: rawTarget,
+        },
+      };
+    }
+  }
+
+  // 2D. Generate AI Image ("buatkan gambar kucing oren lucu pegang kopi", "buatkan gambar bunga mawar lalu kirim ke pacarku dengan pesan 'Selamat pagi'")
+  const genImgMatch = clean.match(
+    /^(?:tolong\s+)?(?:buat(?:kan|in)?|bikin(?:kan|in)?|generate|gambar(?:kan|in)?|lukis(?:kan)?)\s+(?:aku\s+|saya\s+)?(?:sebuah\s+)?(?:gambar|foto|ilustrasi|poster|stiker|wallpaper|image)\s+(.+)$/i
+  );
+  if (genImgMatch) {
+    let rest = genImgMatch[1].trim();
+    let targetKontak = '';
+    let captionPesan = '';
+
+    const sendSplit = rest.match(
+      /^(.*?)\s+(?:lalu|terus|dan|kemudian|,)?\s*kirim(?:kan|in)?(?:\s+(?:gambar(?:nya)?|foto(?:nya)?|hasil(?:nya)?))?\s+(?:ke|untuk|buat)\s+([+\d][\d\-]{7,16}|[a-zA-Z][a-zA-Z0-9._-]{1,24})\b(.*)$/i
+    );
+    if (sendSplit) {
+      rest = sendSplit[1].trim();
+      targetKontak = sendSplit[2].trim();
+      const tail = (sendSplit[3] || '').trim();
+      const qTail = tail.match(/["“'‘]([^"”'’]+)["”'’]/);
+      if (qTail) {
+        captionPesan = qTail[1].trim();
+      } else {
+        const pTail = tail.match(/(?:dengan\s+)?(?:pesan(?:nya)?|caption(?:nya)?|tulisan(?:nya)?|bilang)\s*[:\-]?\s*(.+)$/i);
+        if (pTail) captionPesan = pTail[1].trim();
+      }
+    }
+
+    const promptGambar = rest.replace(/^[,.\s]+|[,.\s]+$/g, '').trim();
+    if (promptGambar) {
+      return {
+        intent: 'GENERATE_GAMBAR',
+        reply_message: targetKontak
+          ? 'Siap, sedang membuat gambar AI lalu mengirimnya ke tujuan...'
+          : 'Siap, sedang membuat gambar AI untukmu...',
+        payload: {
+          prompt_gambar: promptGambar,
+          target_kontak: targetKontak || undefined,
+          isi_catatan: captionPesan || '',
+          kata_kunci: promptGambar.slice(0, 60),
         },
       };
     }
@@ -1064,6 +1184,7 @@ export const INTENTS = [
   'KIRIM_ALARM_ORANG',
   'STOP_ALARM_ORANG',
   'SIMPAN_KONTAK',
+  'GENERATE_GAMBAR',
   'TAMBAH_TUGAS',
   'SELESAI_TUGAS',
   'CEK_TUGAS',
@@ -1140,6 +1261,10 @@ const RESPONSE_SCHEMA = {
         max_repeats: {
           type: Type.INTEGER,
           description: 'Batas maksimal pengulangan (default 20, max 60) untuk KIRIM_ALARM_ORANG.',
+        },
+        prompt_gambar: {
+          type: Type.STRING,
+          description: 'Deskripsi visual detail gambar yang ingin dibuat khusus untuk intent GENERATE_GAMBAR.',
         },
         menit_tunda: { type: Type.INTEGER, description: 'Jumlah menit tunda untuk SNOOZE_JADWAL.' },
         isi_catatan: { type: Type.STRING, description: 'Ringkasan memori pacar, catatan wishlist/momen, atau konten URL/teks untuk vault.' },
@@ -1276,6 +1401,7 @@ FORMAT OUTPUT JSON WAJIB (hanya keluarkan 1 objek JSON valid tanpa teks tambahan
     "ulang_sampai_ok": true/false (khusus KIRIM_ALARM_ORANG),
     "interval_menit": integer_menit_default_10,
     "max_repeats": integer_max_default_20,
+    "prompt_gambar": "string (deskripsi visual untuk GENERATE_GAMBAR)",
     "menit_tunda": integer,
     "isi_catatan": "string (ringkasan memori / detail wishlist / isi link/teks bersih untuk vault)",
     "kata_kunci": "string (judul singkat Title Case 2-4 kata untuk vault / keyword pencarian)",
@@ -1634,6 +1760,9 @@ ATURAN KLASIFIKASI INTENT:
     - Isi payload.target_kontak (nama kontak misal "pacar" atau nomor WA), payload.isi_catatan (isi pesan untuk penerima), payload.mode_jadwal ("SEKARANG", "SEKALI", "HARIAN", atau "MINGGUAN"), payload.jam (HH:MM), payload.tanggal (YYYY-MM-DD jika SEKALI), payload.hari (jika MINGGUAN), payload.ulang_sampai_ok (default true, false jika "sekali saja"), payload.interval_menit (default 10), payload.max_repeats (default 20).
 14C. STOP_ALARM_ORANG: Pengguna menyuruh menghentikan alarm yang sedang berjalan ke nomor lain ("stop alarm ke pacar", "matikan pengingat ke 08123456789"). Isi payload.target_kontak (atau "SEMUA").
 14D. SIMPAN_KONTAK: Pengguna menyimpan nomor kontak alias untuk fitur kirim alarm ("simpan kontak pacar 08123456789"). Isi payload.target_kontak (nama kontak) dan payload.kata_kunci (nomor WA).
+14E. GENERATE_GAMBAR: Pengguna meminta AI membuat/menggambar gambar baru ("buatkan gambar kucing lucu pegang kopi", "generate ilustrasi matahari terbit lalu kirim ke pacarku dengan pesan selamat pagi").
+    - Isi payload.prompt_gambar dengan deskripsi gambar yang diinginkan.
+    - Jika pengguna juga meminta hasilnya langsung dikirim ke orang lain/kontak, isi payload.target_kontak (nama kontak atau nomor WA) dan payload.isi_catatan (pesan/caption untuk penerima).
 15. REKOMENDASI_PACAR: Pengguna meminta rekomendasi tempat kencan/date ("Weekend ini enaknya ngajak dia ke mana?", "Saran tempat nongkrong buat date") atau rekomendasi kado/hadiah buat pacar ("Kasih rekomendasi kado buat dia di bawah 200rb", "Ide hadiah buat ultah pacar").
     - Isi payload.kata_kunci dengan konteks permintaan user.
     - Jika disebutkan batas anggaran/budget (misal "di bawah 200rb"), isi payload.budget sebagai integer Rupiah (200000).
@@ -2242,5 +2371,146 @@ export async function testAiEngines() {
     groq,
     fallbackReady,
     summary,
+  };
+}
+
+/* ==================== AI IMAGE GENERATOR (Gemini Image -> Pollinations Flux Free Fallback) ==================== */
+let customImageGeneratorFn = null;
+
+export function registerImageGenerator(fn) {
+  customImageGeneratorFn = fn;
+}
+
+function pruneGeneratedImages(maxFiles = 50) {
+  try {
+    const entries = fs
+      .readdirSync(GENERATED_UPLOADS_DIR)
+      .map((name) => {
+        const full = path.join(GENERATED_UPLOADS_DIR, name);
+        const st = fs.statSync(full);
+        return { full, mtimeMs: st.mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const old of entries.slice(maxFiles)) {
+      fs.unlinkSync(old.full);
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+async function enhanceImagePrompt(rawPrompt) {
+  const clean = String(rawPrompt || '').trim();
+  if (!clean) return 'A cute minimalist illustration';
+  const sys =
+    'You are an AI image prompt translator. Translate the Indonesian/English user request into a concise, vivid English image generation prompt (max 35 words). Output ONLY the English prompt with no quotes or explanation.';
+  const enhanced = await generateFreeformText(sys, clean, clean, 120).catch(() => clean);
+  const cleaned = String(enhanced || clean)
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || clean;
+}
+
+const GEMINI_IMAGE_MODELS = ['gemini-3.1-flash-lite-image', 'gemini-2.5-flash-image'];
+
+export async function generateAiImage(rawPrompt, { width = 1024, height = 1024 } = {}) {
+  const cleanPrompt = String(rawPrompt || '').trim();
+  if (!cleanPrompt) throw new Error('Deskripsi gambar tidak boleh kosong.');
+
+  if (typeof customImageGeneratorFn === 'function') {
+    const mocked = await customImageGeneratorFn(cleanPrompt, { width, height });
+    const buf = Buffer.isBuffer(mocked.buffer) ? mocked.buffer : Buffer.from(mocked.buffer || 'IMG');
+    const ext = mocked.mimeType === 'image/png' ? '.png' : '.jpg';
+    const fileName = `${Date.now()}-ai-gen${ext}`;
+    const filePath = path.join(GENERATED_UPLOADS_DIR, fileName);
+    fs.writeFileSync(filePath, buf);
+    pruneGeneratedImages(50);
+    return {
+      buffer: buf,
+      mimeType: mocked.mimeType || 'image/jpeg',
+      filePath,
+      relPath: `uploads/generated/${fileName}`,
+      provider: mocked.provider || 'mock',
+      enhancedPrompt: mocked.enhancedPrompt || cleanPrompt,
+    };
+  }
+
+  const enhancedPrompt = await enhanceImagePrompt(cleanPrompt);
+
+  // 1. Try Gemini Image models first when API key is configured and not in quota cooldown
+  const client = getClient();
+  if (client) {
+    for (const model of GEMINI_IMAGE_MODELS) {
+      const cdKey = `img:${model}`;
+      if ((modelCooldownUntil.get(cdKey) || 0) > Date.now()) continue;
+      const t0 = Date.now();
+      try {
+        const res = await client.models.generateContent({
+          model,
+          contents: enhancedPrompt,
+          config: {
+            responseModalities: ['IMAGE'],
+            abortSignal: AbortSignal.timeout(18000),
+          },
+        });
+        const parts = res.candidates?.[0]?.content?.parts || [];
+        const imgPart = parts.find((p) => p.inlineData?.data);
+        if (imgPart) {
+          const buf = Buffer.from(imgPart.inlineData.data, 'base64');
+          const mimeType = imgPart.inlineData.mimeType || 'image/png';
+          const ext = mimeType.includes('png') ? '.png' : '.jpg';
+          const fileName = `${Date.now()}-gemini${ext}`;
+          const filePath = path.join(GENERATED_UPLOADS_DIR, fileName);
+          fs.writeFileSync(filePath, buf);
+          pruneGeneratedImages(50);
+          safeRecordAiLog({ provider: 'GEMINI', status: 'SUCCESS', latency_ms: Date.now() - t0, model });
+          return {
+            buffer: buf,
+            mimeType,
+            filePath,
+            relPath: `uploads/generated/${fileName}`,
+            provider: model,
+            enhancedPrompt,
+          };
+        }
+      } catch (err) {
+        modelCooldownUntil.set(cdKey, Date.now() + getCooldownDuration(err, 'gemini'));
+        safeRecordAiLog({ provider: 'GEMINI', status: 'ERROR', latency_ms: Date.now() - t0, model });
+      }
+    }
+  }
+
+  // 2. Free reliable fallback: Pollinations.ai (Flux)
+  const safeW = Math.max(256, Math.min(1280, Number(width) || 1024));
+  const safeH = Math.max(256, Math.min(1280, Number(height) || 1024));
+  const seed = Math.floor(Math.random() * 999999);
+  const pollUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(enhancedPrompt)}?width=${safeW}&height=${safeH}&nologo=true&seed=${seed}`;
+
+  const res = await fetch(pollUrl, { signal: AbortSignal.timeout(25000) });
+  if (!res.ok) {
+    throw new Error(`Gagal membuat gambar AI (HTTP ${res.status}). Silakan coba lagi sebentar.`);
+  }
+  const ct = (res.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+  if (!ct.startsWith('image/')) {
+    throw new Error('Server pembuat gambar tidak mengembalikan file gambar yang valid.');
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 1000) {
+    throw new Error('Gambar yang dihasilkan terlalu kecil atau rusak.');
+  }
+  const ext = ct.includes('png') ? '.png' : ct.includes('webp') ? '.webp' : '.jpg';
+  const fileName = `${Date.now()}-pollinations${ext}`;
+  const filePath = path.join(GENERATED_UPLOADS_DIR, fileName);
+  fs.writeFileSync(filePath, buf);
+  pruneGeneratedImages(50);
+
+  return {
+    buffer: buf,
+    mimeType: ct,
+    filePath,
+    relPath: `uploads/generated/${fileName}`,
+    provider: 'pollinations-flux',
+    enhancedPrompt,
   };
 }

@@ -587,6 +587,10 @@
               </div>
             </div>
             <div class="header-actions" style="flex-shrink:0;">
+              <button id="btn-open-imggen-modal" class="btn btn-secondary btn-sm" type="button">
+                <i data-lucide="image-plus" class="icon-14"></i>
+                <span>Generate Gambar AI</span>
+              </button>
               <button id="btn-open-contacts-modal" class="btn btn-secondary btn-sm" type="button">
                 <i data-lucide="users" class="icon-14"></i>
                 <span>Kelola Kontak</span>
@@ -1230,6 +1234,14 @@
           <textarea id="outbound-pesan" rows="2" placeholder="Contoh: Bangun pagi! Jangan lupa kuliah jam 07.00" required></textarea>
         </label>
         <label class="field">
+          <span>Lampiran Gambar / Foto (Opsional)</span>
+          <input id="outbound-media" type="file" accept="image/*" />
+        </label>
+        <div id="outbound-media-preview-wrap" class="hidden" style="display:flex;align-items:center;gap:10px;">
+          <img id="outbound-media-preview-img" src="" alt="Lampiran gambar" style="width:48px;height:48px;object-fit:cover;border-radius:10px;border:1px solid var(--border-row);" />
+          <span class="text-xs muted">Gambar saat ini terlampir (pilih file baru untuk mengganti)</span>
+        </div>
+        <label class="field">
           <span>Mode Jadwal</span>
           <select id="outbound-mode">
             <option value="HARIAN">Setiap Hari (Mulai Jam Tertentu)</option>
@@ -1326,6 +1338,67 @@
         </div>
       </form>
       <div id="contacts-list" class="list-stack"></div>
+    </div>
+  </div>
+
+  <!-- Modal Generate Gambar AI & Kirim ke WA -->
+  <div id="modal-imggen" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="modal-imggen"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <div class="card-title-group">
+          <span class="title-icon"><i data-lucide="image-plus" class="icon-18"></i></span>
+          <h3>Generate Gambar AI</h3>
+        </div>
+        <button class="icon-btn" type="button" data-close-modal="modal-imggen" aria-label="Tutup">
+          <i data-lucide="x" class="icon-16"></i>
+        </button>
+      </div>
+      <form id="form-imggen" class="stack-md">
+        <label class="field">
+          <span>Deskripsi Gambar (Bahasa Indonesia / Inggris)</span>
+          <textarea id="imggen-prompt" rows="2" placeholder="Contoh: Kucing oren lucu pegang kopi hangat gaya ilustrasi pastel" required></textarea>
+        </label>
+        <div class="settings-box">
+          <div class="settings-box-title">
+            <i data-lucide="send" class="icon-15"></i>
+            <span>Kirim Langsung ke Kontak WA (Opsional)</span>
+          </div>
+          <label class="field">
+            <span>Pilih Kontak Tujuan</span>
+            <select id="imggen-contact-select">
+              <option value="">-- Tidak dikirim (pratinjau saja) --</option>
+            </select>
+          </label>
+          <div class="form-row">
+            <label class="field">
+              <span>Nomor WA Tujuan</span>
+              <input id="imggen-target-nomor" type="tel" placeholder="Opsional: 0812xxxx" />
+            </label>
+            <label class="field">
+              <span>Caption Pesan</span>
+              <input id="imggen-caption" type="text" placeholder="Opsional: Selamat pagi!" />
+            </label>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-imggen">Tutup</button>
+          <button type="submit" class="btn btn-primary" id="btn-submit-imggen">
+            <i data-lucide="sparkles" class="icon-14"></i>
+            <span>Generate Gambar</span>
+          </button>
+        </div>
+      </form>
+      <div id="imggen-result-wrap" class="hidden stack-md" style="margin-top:14px;">
+        <img id="imggen-preview-img" src="" alt="Hasil Generate Gambar AI" style="width:100%;max-height:320px;object-fit:contain;border-radius:14px;border:1px solid var(--border-row);background:var(--bg-subtle);cursor:pointer;" />
+        <div class="settings-row-head">
+          <span id="imggen-meta" class="text-xs muted mono"></span>
+          <a id="imggen-download-btn" class="btn btn-secondary btn-sm" href="#" download="ai-image.jpg">
+            <i data-lucide="download" class="icon-14"></i>
+            <span>Unduh</span>
+          </a>
+        </div>
+      </div>
     </div>
   </div>
 

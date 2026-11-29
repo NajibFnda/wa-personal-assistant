@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   MEMORI_UPLOADS_DIR,
+  OUTBOUND_UPLOADS_DIR,
   VAULT_UPLOADS_DIR,
   auditRepo,
   catatanRepo,
@@ -42,8 +43,8 @@ import {
 } from '../utils/time.js';
 import { checkBudgetThresholds } from './budget.js';
 import { emitDataChange } from './events.js';
-import { generateMonthlyPartnerRecap, generatePartnerRecommendation } from './gemini.js';
-import { getLastReminder, sendRingTestNotification } from './notifier.js';
+import { generateAiImage, generateMonthlyPartnerRecap, generatePartnerRecommendation } from './gemini.js';
+import { getLastReminder, sendRingTestNotification, sendWhatsAppImageToTarget } from './notifier.js';
 
 function extensionFromMime(mimeType, fallbackFileName = '') {
   if (fallbackFileName && path.extname(fallbackFileName)) {
@@ -152,11 +153,13 @@ function buildHelpText() {
     '• `/ring [detik]` — Tes dering keras HP (`ntfy` Urgent + `[ALARM-RING]`)',
     '• `/ntfy` — Lihat topik rahasia & cara pasang aplikasi `ntfy`',
     '',
-    '📤 *Alarm ke Nomor Lain (Sampai Balas OK)*',
+    '📤 *Alarm & Gambar ke Nomor Lain*',
     '• `/kontak` atau `/kontak <nama> <nomor>` — Lihat/simpan kontak tujuan',
     '• `/kirim` — Lihat daftar alarm ke nomor lain & antrean aktif',
-    '• `/kirim <kontak/no> <sekarang|harian|hari|YYYY-MM-DD> [HH:MM] | <pesan> [| interval_m]`',
+    '• `/kirim <kontak/no> <sekarang|harian|hari|YYYY-MM-DD> [HH:MM] | <pesan> [| interval_m]` _(bisa lampirkan foto)_',
     '• `/stopkirim [kontak/no]` — Hentikan pengingat berulang ke nomor lain',
+    '• `/gambar <deskripsi>` — Generate gambar AI gratis',
+    '• `/gambar ke <kontak/no> | <deskripsi> [| pesan]` — Generate gambar AI & kirim ke orang lain',
     '',
     '📝 *Tugas & Deadline*',
     '• `/t` — Lihat semua tugas aktif',
@@ -1147,21 +1150,33 @@ export async function handleSlashCommand({
         };
       }
 
+      let mediaPath = '';
+      if (mediaBuffer && mediaType === 'image') {
+        mediaPath = saveMediaFile(OUTBOUND_UPLOADS_DIR, 'uploads/outbound', mediaBuffer, mimeType, fileName || 'outbound');
+      }
+
       if (whenToken === 'sekarang' || whenToken === 'now') {
         const { triggerOutboundAlarmNow } = await import('./scheduler.js');
+        const repeatFlag = mediaPath && !parts[2] ? 0 : 1;
         await triggerOutboundAlarmNow(
           {
             target_nama: targetNama,
             target_nomor: cleanNomor,
             pesan,
-            repeat_until_ok: 1,
+            repeat_until_ok: repeatFlag,
             interval_menit: intervalMenit,
             max_repeats: maxRepeats,
+            media_path: mediaPath,
           },
           now
         );
         return {
-          text: `📤 *Alarm Terkirim Sekarang!*\n• Tujuan: *${targetNama}* (\`${cleanNomor}\`)\n• Pesan: *${pesan}*\n• Ulang tiap *${intervalMenit} menit* sampai dibalas *"ok"* (maks ${maxRepeats}x).`,
+          text:
+            `📤 *${mediaPath ? 'Gambar & Pesan Terkirim Sekarang!' : 'Alarm Terkirim Sekarang!'}*\n` +
+            `• Tujuan: *${targetNama}* (\`${cleanNomor}\`)\n` +
+            `• Pesan: *${pesan}*` +
+            (mediaPath ? '\n• Lampiran: 🖼️ Gambar ikut dikirim' : '') +
+            (repeatFlag ? `\n• Ulang tiap *${intervalMenit} menit* sampai dibalas *"ok"* (maks ${maxRepeats}x).` : '\n• Mode: 1x kirim saja.'),
         };
       }
 
@@ -1196,6 +1211,7 @@ export async function handleSlashCommand({
         repeat_until_ok: 1,
         interval_menit: intervalMenit,
         max_repeats: maxRepeats,
+        media_path: mediaPath,
       });
       emitDataChange('outbound', 'whatsapp');
       const jadwalDesc =
@@ -1205,7 +1221,58 @@ export async function handleSlashCommand({
             ? `Tiap ${created.hari} pukul ${created.jam} WIB`
             : `${created.hari}, ${created.tanggal} pukul ${created.jam} WIB`;
       return {
-        text: `📤 *Alarm Nomor Lain Tersimpan:*\n• Tujuan: *${created.target_nama}* (\`${created.target_nomor}\`)\n• Jadwal: *${jadwalDesc}*\n• Pesan: *${created.pesan}*\n• Ulang tiap *${created.interval_menit} menit* sampai dibalas *"ok"* (maks ${created.max_repeats}x).`,
+        text:
+          `📤 *Alarm Nomor Lain Tersimpan:*\n` +
+          `• Tujuan: *${created.target_nama}* (\`${created.target_nomor}\`)\n` +
+          `• Jadwal: *${jadwalDesc}*\n` +
+          `• Pesan: *${created.pesan}*` +
+          (created.media_path ? '\n• Lampiran: 🖼️ Foto ikut dikirim saat jadwal berbunyi' : '') +
+          `\n• Ulang tiap *${created.interval_menit} menit* sampai dibalas *"ok"* (maks ${created.max_repeats}x).`,
+      };
+    }
+
+    case 'gambar':
+    case 'img': {
+      if (!args) {
+        return {
+          text:
+            '🎨 *Generate Gambar AI*\n' +
+            '• `/gambar <deskripsi>` — Buat gambar untukmu sendiri\n' +
+            '• `/gambar ke <kontak/nomor> | <deskripsi> [| pesan]` — Buat gambar lalu kirim langsung ke orang lain\n\n' +
+            'Contoh: `/gambar kucing oren lucu pegang kopi`',
+        };
+      }
+
+      const toMatch = args.match(/^ke\s+([^|\s]+)\s*\|\s*([\s\S]+)$/i);
+      if (toMatch) {
+        const targetQuery = toMatch[1].trim();
+        const [promptPart, captionPart] = parsePipe(toMatch[2].trim());
+        if (!promptPart) {
+          return { text: 'Format: `/gambar ke <kontak/nomor> | <deskripsi gambar> [| pesan]`' };
+        }
+        const savedContact = contactRepo.findByNameOrNumber(targetQuery);
+        const cleanNomor = savedContact ? savedContact.nomor : normalizeWaPhone(targetQuery);
+        const targetNama = savedContact ? savedContact.nama : cleanNomor;
+        if (!cleanNomor) {
+          return { text: `Kontak *"${targetQuery}"* belum terdaftar. Simpan dulu dengan \`/kontak ${targetQuery} 0812xxxxxxxx\`.` };
+        }
+
+        const img = await generateAiImage(promptPart);
+        await sendWhatsAppImageToTarget(cleanNomor, img.filePath, captionPart || '');
+        return {
+          text:
+            `🎨 *Gambar AI Dibuat & Dikirim!*\n` +
+            `• Tujuan: *${targetNama}* (\`${cleanNomor}\`)\n` +
+            (captionPart ? `• Pesan: *${captionPart}*\n` : '') +
+            `• Engine: _${img.provider}_`,
+          imagePath: img.filePath,
+        };
+      }
+
+      const img = await generateAiImage(args);
+      return {
+        text: `🎨 *Gambar AI Selesai!*\n• Prompt: _${args}_\n• Engine: _${img.provider}_`,
+        imagePath: img.filePath,
       };
     }
 

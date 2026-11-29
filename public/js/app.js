@@ -1027,15 +1027,23 @@ async function loadOutbound() {
 }
 
 function populateOutboundContactSelect() {
+  const optionsHtml = state.outboundContacts
+    .map((c) => `<option value="${escapeHtml(c.nomor)}" data-name="${escapeHtml(c.nama)}">${escapeHtml(c.nama)} (${escapeHtml(c.nomor)})</option>`)
+    .join('');
+
   const sel = $('#outbound-contact-select');
-  if (!sel) return;
-  const current = sel.value;
-  sel.innerHTML =
-    '<option value="">-- Ketik nomor manual di bawah --</option>' +
-    state.outboundContacts
-      .map((c) => `<option value="${escapeHtml(c.nomor)}" data-name="${escapeHtml(c.nama)}">${escapeHtml(c.nama)} (${escapeHtml(c.nomor)})</option>`)
-      .join('');
-  if (current) sel.value = current;
+  if (sel) {
+    const current = sel.value;
+    sel.innerHTML = '<option value="">-- Ketik nomor manual di bawah --</option>' + optionsHtml;
+    if (current) sel.value = current;
+  }
+
+  const imgSel = $('#imggen-contact-select');
+  if (imgSel) {
+    const currentImg = imgSel.value;
+    imgSel.innerHTML = '<option value="">-- Tidak dikirim (pratinjau saja) --</option>' + optionsHtml;
+    if (currentImg) imgSel.value = currentImg;
+  }
 }
 
 function renderOutboundPending() {
@@ -1145,7 +1153,16 @@ function renderOutboundAlarms() {
           <strong>${escapeHtml(a.target_nama)}</strong>
           <div class="text-xs muted mono">${escapeHtml(a.target_nomor)}</div>
         </td>
-        <td style="max-width:240px;">${escapeHtml(a.pesan)}</td>
+        <td style="max-width:260px;">
+          <div style="display:flex;align-items:center;gap:8px;">
+            ${
+              a.media_path
+                ? `<img src="/${encodeURI(a.media_path)}" alt="Lampiran" data-zoom-img="/${encodeURI(a.media_path)}" style="width:36px;height:36px;object-fit:cover;border-radius:8px;border:1px solid var(--border-row);cursor:pointer;flex-shrink:0;" />`
+                : ''
+            }
+            <span>${escapeHtml(a.pesan)}</span>
+          </div>
+        </td>
         <td class="text-sm">${jadwalText}</td>
         <td class="text-xs muted">${repText}</td>
         <td>
@@ -1197,6 +1214,10 @@ function renderOutboundAlarms() {
     });
   });
 
+  tbody.querySelectorAll('[data-zoom-img]').forEach((img) => {
+    img.addEventListener('click', () => openLightbox(img.dataset.zoomImg));
+  });
+
   tbody.querySelectorAll('[data-edit-outbound]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const item = state.outboundAlarms.find((x) => x.id === Number(btn.dataset.editOutbound));
@@ -1207,6 +1228,15 @@ function renderOutboundAlarms() {
       $('#outbound-target-nama').value = item.target_nama || '';
       $('#outbound-target-nomor').value = item.target_nomor || '';
       $('#outbound-pesan').value = item.pesan || '';
+      if ($('#outbound-media')) $('#outbound-media').value = '';
+      const prevWrap = $('#outbound-media-preview-wrap');
+      const prevImg = $('#outbound-media-preview-img');
+      if (item.media_path && prevWrap && prevImg) {
+        prevImg.src = `/${encodeURI(item.media_path)}`;
+        prevWrap.classList.remove('hidden');
+      } else {
+        prevWrap?.classList.add('hidden');
+      }
       $('#outbound-mode').value = item.mode || 'HARIAN';
       $('#outbound-hari').value = (item.hari || 'Senin').split(',')[0].trim();
       $('#outbound-tanggal').value = item.tanggal || getTodayWibStr();
@@ -3341,6 +3371,7 @@ function bindFormsAndActions() {
     $('#modal-outbound-title').textContent = 'Buat Alarm ke Nomor Lain';
     $('#form-outbound').reset();
     $('#outbound-id').value = '';
+    $('#outbound-media-preview-wrap')?.classList.add('hidden');
     $('#outbound-mode').value = 'HARIAN';
     $('#outbound-tanggal').value = getTodayWibStr();
     $('#outbound-jam').value = '06:00';
@@ -3356,30 +3387,108 @@ function bindFormsAndActions() {
     e.preventDefault();
     const id = $('#outbound-id').value;
     const mode = $('#outbound-mode').value;
-    const body = {
+    const file = $('#outbound-media')?.files?.[0] || null;
+    const fields = {
       target_nama: $('#outbound-target-nama').value.trim(),
       target_nomor: $('#outbound-target-nomor').value.trim(),
       pesan: $('#outbound-pesan').value.trim(),
       mode,
-      hari: mode === 'MINGGUAN' ? $('#outbound-hari').value : null,
-      tanggal: mode === 'SEKALI' ? $('#outbound-tanggal').value : null,
-      jam: mode === 'SEKARANG' ? undefined : $('#outbound-jam').value,
+      hari: mode === 'MINGGUAN' ? $('#outbound-hari').value : '',
+      tanggal: mode === 'SEKALI' ? $('#outbound-tanggal').value : '',
+      jam: mode === 'SEKARANG' ? '' : $('#outbound-jam').value,
       repeat_until_ok: $('#outbound-repeat-ok').checked ? 1 : 0,
       interval_menit: Number($('#outbound-interval').value) || 10,
       max_repeats: Number($('#outbound-max-repeats').value) || 20,
     };
     try {
+      let reqInit;
+      if (file) {
+        const fd = new FormData();
+        Object.entries(fields).forEach(([k, v]) => {
+          if (v !== '' && v !== null && v !== undefined) fd.append(k, String(v));
+        });
+        fd.append('media', file);
+        reqInit = { method: id && mode !== 'SEKARANG' ? 'PUT' : 'POST', body: fd };
+      } else {
+        reqInit = {
+          method: id && mode !== 'SEKARANG' ? 'PUT' : 'POST',
+          body: JSON.stringify({
+            ...fields,
+            hari: fields.hari || null,
+            tanggal: fields.tanggal || null,
+            jam: fields.jam || undefined,
+          }),
+        };
+      }
       if (id && mode !== 'SEKARANG') {
-        await api(`/api/outbound/${id}`, { method: 'PUT', body: JSON.stringify(body) });
+        await api(`/api/outbound/${id}`, reqInit);
         toast('Alarm nomor lain diperbarui.', 'success');
       } else {
-        await api('/api/outbound', { method: 'POST', body: JSON.stringify(body) });
+        await api('/api/outbound', reqInit);
         toast(mode === 'SEKARANG' ? 'Alarm langsung dikirim ke nomor tujuan.' : 'Alarm nomor lain tersimpan.', 'success');
       }
       closeModal('modal-outbound');
       loadOutbound();
     } catch (err) {
       toast(err.message, 'error');
+    }
+  });
+
+  // AI Image Generator modal
+  $('#btn-open-imggen-modal')?.addEventListener('click', () => {
+    $('#form-imggen')?.reset();
+    $('#imggen-result-wrap')?.classList.add('hidden');
+    loadOutbound();
+    openModal('modal-imggen');
+  });
+
+  $('#imggen-contact-select')?.addEventListener('change', (e) => {
+    if (e.target.value && $('#imggen-target-nomor')) {
+      $('#imggen-target-nomor').value = e.target.value;
+    }
+  });
+
+  $('#imggen-preview-img')?.addEventListener('click', () => {
+    const src = $('#imggen-preview-img')?.getAttribute('src');
+    if (src) openLightbox(src);
+  });
+
+  $('#form-imggen')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const prompt = $('#imggen-prompt')?.value.trim();
+    if (!prompt) return;
+    const targetNomor = $('#imggen-target-nomor')?.value.trim() || '';
+    const caption = $('#imggen-caption')?.value.trim() || '';
+    const btn = $('#btn-submit-imggen');
+    if (btn) btn.disabled = true;
+    try {
+      toast('Sedang membuat gambar AI, tunggu beberapa detik...', 'info');
+      const res = await api('/api/ai/generate-image', {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt,
+          target_nomor: targetNomor,
+          caption,
+          send_to_target: Boolean(targetNomor),
+        }),
+      });
+      const imgEl = $('#imggen-preview-img');
+      const dlEl = $('#imggen-download-btn');
+      const metaEl = $('#imggen-meta');
+      if (imgEl) imgEl.src = res.url;
+      if (dlEl) dlEl.href = res.url;
+      if (metaEl) metaEl.textContent = `Engine: ${res.provider || 'AI'}${res.sentToTarget ? ' • Terkirim ke WA' : ''}`;
+      $('#imggen-result-wrap')?.classList.remove('hidden');
+      toast(
+        res.sentToTarget
+          ? 'Gambar AI berhasil dibuat dan langsung dikirim ke kontak WA.'
+          : 'Gambar AI berhasil dibuat.',
+        'success'
+      );
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
     }
   });
 

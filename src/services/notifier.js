@@ -5,6 +5,7 @@ import { getWibParts } from '../utils/time.js';
 let vapidConfigured = false;
 let waSenderFn = null;
 let targetWaSenderFn = null;
+let targetWaImageSenderFn = null;
 let ntfyPublisherFn = null;
 let lastReminderCache = null;
 
@@ -44,11 +45,22 @@ export function registerTargetWhatsAppSender(fn) {
   targetWaSenderFn = fn;
 }
 
+export function registerTargetWhatsAppImageSender(fn) {
+  targetWaImageSenderFn = fn;
+}
+
 export async function sendWhatsAppToTarget(phoneNumber, text) {
   if (typeof targetWaSenderFn !== 'function') {
     throw new Error('WhatsApp belum siap mengirim pesan ke nomor tujuan.');
   }
   return targetWaSenderFn(phoneNumber, text);
+}
+
+export async function sendWhatsAppImageToTarget(phoneNumber, imagePathOrBuffer, caption = '') {
+  if (typeof targetWaImageSenderFn !== 'function') {
+    throw new Error('WhatsApp belum siap mengirim gambar ke nomor tujuan.');
+  }
+  return targetWaImageSenderFn(phoneNumber, imagePathOrBuffer, caption);
 }
 
 export function registerNtfyPublisher(fn) {
