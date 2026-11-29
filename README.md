@@ -30,10 +30,13 @@ Asisten pribadi multimodal 24/7 berbasis **WhatsApp Bot (`@whiskeysockets/bailey
 - Mendukung input teks santai, voice note, maupun **screenshot KRS** (multi-jadwal sekaligus).
 - **Calendar Sync (`.ics` Feed):** Endpoint RFC 5545 (`/api/calendar.ics?token=...`, timezone `Asia/Jakarta`) untuk sinkronisasi otomatis jadwal aktif & deadline tugas ke **Apple Calendar (iOS)** dan **Google Calendar**.
 
-### 2. Alarm ke Nomor Lain (Kirim Sampai Penerima Balas `"ok"`)
-- Suruh bot mengirim pengingat ke nomor WA lain (misal pacar, teman, keluarga, atau HP kedua) melalui bahasa natural, slash command, maupun Web Dashboard (**Tab Jadwal Presensi → Alarm ke Nomor Lain**).
+### 2. Alarm & Kirim Gambar ke Nomor Lain + AI Image Generator
+- Suruh bot mengirim pengingat atau gambar ke nomor WA lain (misal pacar, teman, keluarga, atau HP kedua) melalui bahasa natural, slash command (`/kirim`, `/gambar`), maupun Web Dashboard (**Tab Jadwal Presensi → Alarm ke Nomor Lain**).
 - **Manajemen Kontak Alias:** Simpan nomor tujuan dengan nama alias (misal `pacar`, `yuna`) agar cukup menyebut namanya di chat (`"kirim alarm ke pacarku dengan pesan 'bangun' tiap pagi jam 6 sampai dibalas ok, interval pengulangan 15 menit"`).
 - **4 Mode Jadwal:** *Setiap Hari (Harian)*, *Rutin Mingguan*, *Sekali Jalan (Tanggal & Jam)*, atau *Kirim Langsung Sekarang*.
+- **Kirim Foto & AI Image Generator (Multi-Provider FLUX):**
+  - Kirim foto WA ke bot dengan caption *"kirim foto ini ke pacar dengan pesan '...'"* (langsung terkirim atau dijadwalkan rutin).
+  - Buat gambar AI langsung dari teks (*"buatkan gambar kucing lucu pegang bunga lalu kirim ke pacarku dengan pesan '...'"*, `/gambar`, atau modal **Generate Gambar AI** di Dashboard) dengan prompt enhancer pose-akurat dan rantai provider otomatis: **Cloudflare Workers AI (`FLUX.1-schnell`, gratis ~150 gambar/hari tanpa watermark)** → **Hugging Face Router (`FLUX.1-schnell`)** → **Gemini Image** → **Pollinations (`model=flux`)**.
 - **Pengulangan Fleksibel & Aman:** Interval bisa diatur (`2–180` menit), batas maksimal pengulangan (`1–60` kali), tombol **Kirim Sekarang** & **Stop Manual**, serta laporan otomatis ke WA pemilik begitu penerima membalas `"ok"`.
 
 ### 3. Mode Dering Keras HP (`ntfy` Urgent Priority 5 & `[ALARM-RING]`)
@@ -161,10 +164,19 @@ VAPID_SUBJECT=mailto:admin@localhost
 WEB_PIN=
 CALENDAR_TOKEN=
 NTFY_TOPIC=
+
+# Opsional: AI Image Generator tanpa watermark (Cloudflare Workers AI FLUX gratis ~150 gambar/hari)
+CLOUDFLARE_ACCOUNT_ID=
+CLOUDFLARE_API_TOKEN=
+HF_TOKEN=
+POLLINATIONS_API_KEY=
+# IMAGE_PROVIDER=auto
 ```
 
 - `NOMOR_UTAMA`: Nomor WA pemilik dalam format internasional tanpa `+` atau spasi (contoh: `6281234567890`).
 - `GROQ_API_KEY`: Sangat disarankan agar respon teks `< 1 detik` dan Voice Note ditranskrip cepat via Whisper.
+- `CLOUDFLARE_ACCOUNT_ID` & `CLOUDFLARE_API_TOKEN`: Opsional (sangat disarankan untuk fitur Generate Gambar AI — gratis ~10.000 Neurons/hari ≈ ~150 gambar **FLUX.1-schnell** tajam tanpa watermark, tanpa kartu kredit).
+- `HF_TOKEN`: Opsional fallback tambahan untuk Hugging Face Inference Router (`FLUX.1-schnell`).
 - `WEB_PIN`: Opsional. Jika diisi, Web Dashboard dan seluruh `/api/*` terkunci dengan layar PIN.
 - `CALENDAR_TOKEN` & `NTFY_TOPIC`: Opsional. Jika dikosongkan, sistem otomatis menghasilkan token & topik acak yang aman dan menyimpannya permanen di SQLite.
 - Generate pasangan VAPID keys baru dengan: `npm run generate-vapid`.
@@ -199,10 +211,10 @@ pm2 startup
 
 ## Pengujian Otomatis
 
-Seluruh 12 suite pengujian berjalan pada database SQLite sementara yang terisolasi (tidak menyentuh `assistant.db` produksi):
+Seluruh 14 suite pengujian berjalan pada database SQLite sementara yang terisolasi (tidak menyentuh `assistant.db` produksi):
 
 ```bash
 npm test
 ```
 
-Mencakup pengujian Strict Whitelist & Silent Drop, Jadwal/Presensi berulang 20m & pemisahan Alarm Biasa, Tugas Anti-SKS, Memori & Wishlist/Momen, Morning Briefing/Vault/Keuangan/Backup, SSE & `WEB_PIN`, Slash Commands, Power Features (Budget/CSV/Habits/Focus/Spotlight), Study Notes/AI Telemetry/Smart Date & Gift/Calendar `.ics`, Zero-Emoji Frontend Policy, Dering Keras (`ntfy` Priority 5 + `[ALARM-RING]`), serta Alarm ke Nomor Lain (*repeat-until-ok* & Zero-Leak).
+Mencakup pengujian Strict Whitelist & Silent Drop, Jadwal/Presensi berulang 20m & pemisahan Alarm Biasa, Tugas Anti-SKS, Memori & Wishlist/Momen, Morning Briefing/Vault/Keuangan/Backup, SSE & `WEB_PIN`, Slash Commands, Power Features (Budget/CSV/Habits/Focus/Spotlight), Study Notes/AI Telemetry/Smart Date & Gift/Calendar `.ics`, Zero-Emoji Frontend Policy, Dering Keras (`ntfy` Priority 5 + `[ALARM-RING]`), Alarm & Kirim Gambar ke Nomor Lain (*repeat-until-ok* & Zero-Leak), serta rantai AI Image Generator multi-provider (Cloudflare Workers AI FLUX → Hugging Face Router → Pollinations `model=flux`).

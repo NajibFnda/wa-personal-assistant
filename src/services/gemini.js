@@ -2374,11 +2374,17 @@ export async function testAiEngines() {
   };
 }
 
-/* ==================== AI IMAGE GENERATOR (Gemini Image -> Pollinations Flux Free Fallback) ==================== */
+/* ==================== AI IMAGE GENERATOR (Cloudflare FLUX -> HuggingFace FLUX -> Gemini Image -> Pollinations Flux) ==================== */
 let customImageGeneratorFn = null;
 
 export function registerImageGenerator(fn) {
   customImageGeneratorFn = fn;
+}
+
+export function resetImageProviderCooldowns() {
+  for (const key of Array.from(modelCooldownUntil.keys())) {
+    if (key.startsWith('img:')) modelCooldownUntil.delete(key);
+  }
 }
 
 function pruneGeneratedImages(maxFiles = 50) {
@@ -2399,13 +2405,108 @@ function pruneGeneratedImages(maxFiles = 50) {
   }
 }
 
-async function enhanceImagePrompt(rawPrompt) {
+function isRealEnvValue(raw) {
+  const val = String(raw || '').trim();
+  if (!val) return false;
+  if (/^(your_|changeme|example|placeholder)/i.test(val)) return false;
+  return true;
+}
+
+function getCloudflareImageConfig() {
+  const accountId = String(process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+  const apiToken = String(process.env.CLOUDFLARE_API_TOKEN || '').trim();
+  if (!isRealEnvValue(accountId) || !isRealEnvValue(apiToken)) return null;
+  const model =
+    String(process.env.CLOUDFLARE_IMAGE_MODEL || '').trim() || '@cf/black-forest-labs/flux-1-schnell';
+  const rawSteps = Number(process.env.CLOUDFLARE_IMAGE_STEPS);
+  const maxSteps = /schnell/i.test(model) ? 8 : 20;
+  const steps = Number.isFinite(rawSteps) && rawSteps >= 1 ? Math.min(maxSteps, Math.round(rawSteps)) : 6;
+  return { accountId, apiToken, model, steps };
+}
+
+function getHuggingFaceImageConfig() {
+  const token = String(process.env.HF_TOKEN || process.env.HUGGINGFACE_API_KEY || '').trim();
+  if (!isRealEnvValue(token)) return null;
+  const model = String(process.env.HF_IMAGE_MODEL || '').trim() || 'black-forest-labs/FLUX.1-schnell';
+  return { token, model };
+}
+
+function getPollinationsApiKey() {
+  const key = String(process.env.POLLINATIONS_API_KEY || '').trim();
+  return isRealEnvValue(key) ? key : null;
+}
+
+export function getImageProviderOrder() {
+  const defaultOrder = ['cloudflare', 'huggingface', 'gemini', 'pollinations'];
+  const preferred = String(process.env.IMAGE_PROVIDER || 'auto').trim().toLowerCase();
+  if (!preferred || preferred === 'auto' || !defaultOrder.includes(preferred)) {
+    return defaultOrder;
+  }
+  return [preferred, ...defaultOrder.filter((p) => p !== preferred)];
+}
+
+export function getImageGeneratorStatus() {
+  const cf = getCloudflareImageConfig();
+  const hf = getHuggingFaceImageConfig();
+  return {
+    order: getImageProviderOrder(),
+    cloudflare: { configured: Boolean(cf), model: cf?.model || '@cf/black-forest-labs/flux-1-schnell' },
+    huggingface: { configured: Boolean(hf), model: hf?.model || 'black-forest-labs/FLUX.1-schnell' },
+    gemini: { configured: Boolean(getClient()), models: GEMINI_IMAGE_MODELS },
+    pollinations: { configured: true, hasApiKey: Boolean(getPollinationsApiKey()), model: 'flux' },
+  };
+}
+
+function detectImageMimeFromBuffer(buf, fallback = 'image/jpeg') {
+  if (Buffer.isBuffer(buf) && buf.length >= 12) {
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+    if (
+      buf[0] === 0x52 &&
+      buf[1] === 0x49 &&
+      buf[2] === 0x46 &&
+      buf[3] === 0x46 &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) {
+      return 'image/webp';
+    }
+  }
+  return fallback;
+}
+
+function saveGeneratedImageBuffer(buf, mimeType, tag, provider, enhancedPrompt) {
+  const finalMime = detectImageMimeFromBuffer(buf, mimeType || 'image/jpeg');
+  const ext = finalMime.includes('png') ? '.png' : finalMime.includes('webp') ? '.webp' : '.jpg';
+  const fileName = `${Date.now()}-${tag}${ext}`;
+  const filePath = path.join(GENERATED_UPLOADS_DIR, fileName);
+  fs.writeFileSync(filePath, buf);
+  pruneGeneratedImages(50);
+  return {
+    buffer: buf,
+    mimeType: finalMime,
+    filePath,
+    relPath: `uploads/generated/${fileName}`,
+    provider,
+    enhancedPrompt,
+  };
+}
+
+export async function enhanceImagePrompt(rawPrompt) {
   const clean = String(rawPrompt || '').trim();
-  if (!clean) return 'A cute minimalist illustration';
-  const sys =
-    'You are an AI image prompt translator. Translate the Indonesian/English user request into a concise, vivid English image generation prompt (max 35 words). Output ONLY the English prompt with no quotes or explanation.';
-  const enhanced = await generateFreeformText(sys, clean, clean, 120).catch(() => clean);
+  if (!clean) return 'A cute minimalist illustration, centered composition, sharp focus';
+  const sys = [
+    'You are an expert AI image prompt engineer for FLUX and modern diffusion models.',
+    'Translate the user request (Indonesian or English) into a vivid, physically explicit English image prompt (30-60 words).',
+    'CRITICAL RULES:',
+    '1. Preserve EVERY exact subject, action, pose, and hand/paw-to-object interaction literally and physically. Example: "kucing lucu pegang bunga" MUST specify "a cute fluffy kitten sitting upright, holding a single fresh flower stem tightly with both front paws in front of its chest", NEVER weaken to "cat with flowers in the background".',
+    '2. Specify clear framing (centered medium close-up, subject facing camera), natural soft lighting, crisp sharp focus, rich textures, and a clean uncluttered background.',
+    '3. Keep every requested art style (photorealistic, 3D Pixar, anime, cartoon, watercolor), color, expression, mood, or exact quoted text.',
+    '4. Do NOT add watermarks, borders, or unrequested text.',
+    '5. Output ONLY the final English prompt as one clean paragraph with no quotes, markdown, or explanation.',
+  ].join('\n');
+  const enhanced = await generateFreeformText(sys, clean, clean, 180).catch(() => clean);
   const cleaned = String(enhanced || clean)
+    .replace(/^(?:prompt|english prompt)\s*:\s*/i, '')
     .replace(/^["'`]+|["'`]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -2414,80 +2515,157 @@ async function enhanceImagePrompt(rawPrompt) {
 
 const GEMINI_IMAGE_MODELS = ['gemini-3.1-flash-lite-image', 'gemini-2.5-flash-image'];
 
-export async function generateAiImage(rawPrompt, { width = 1024, height = 1024 } = {}) {
-  const cleanPrompt = String(rawPrompt || '').trim();
-  if (!cleanPrompt) throw new Error('Deskripsi gambar tidak boleh kosong.');
+async function tryCloudflareImage(enhancedPrompt, { width, height, fetchImpl }) {
+  const cf = getCloudflareImageConfig();
+  if (!cf) return null;
+  const cdKey = `img:cloudflare:${cf.model}`;
+  if ((modelCooldownUntil.get(cdKey) || 0) > Date.now()) return null;
 
-  if (typeof customImageGeneratorFn === 'function') {
-    const mocked = await customImageGeneratorFn(cleanPrompt, { width, height });
-    const buf = Buffer.isBuffer(mocked.buffer) ? mocked.buffer : Buffer.from(mocked.buffer || 'IMG');
-    const ext = mocked.mimeType === 'image/png' ? '.png' : '.jpg';
-    const fileName = `${Date.now()}-ai-gen${ext}`;
-    const filePath = path.join(GENERATED_UPLOADS_DIR, fileName);
-    fs.writeFileSync(filePath, buf);
-    pruneGeneratedImages(50);
-    return {
-      buffer: buf,
-      mimeType: mocked.mimeType || 'image/jpeg',
-      filePath,
-      relPath: `uploads/generated/${fileName}`,
-      provider: mocked.provider || 'mock',
-      enhancedPrompt: mocked.enhancedPrompt || cleanPrompt,
-    };
-  }
+  const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cf.accountId)}/ai/run/${cf.model}`;
+  const isFluxSchnell = /flux-1-schnell/i.test(cf.model);
+  const body = isFluxSchnell
+    ? { prompt: enhancedPrompt, steps: cf.steps }
+    : { prompt: enhancedPrompt, width, height, num_steps: cf.steps };
 
-  const enhancedPrompt = await enhanceImagePrompt(cleanPrompt);
+  try {
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cf.apiToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(25000),
+    });
 
-  // 1. Try Gemini Image models first when API key is configured and not in quota cooldown
-  const client = getClient();
-  if (client) {
-    for (const model of GEMINI_IMAGE_MODELS) {
-      const cdKey = `img:${model}`;
-      if ((modelCooldownUntil.get(cdKey) || 0) > Date.now()) continue;
-      const t0 = Date.now();
-      try {
-        const res = await client.models.generateContent({
-          model,
-          contents: enhancedPrompt,
-          config: {
-            responseModalities: ['IMAGE'],
-            abortSignal: AbortSignal.timeout(18000),
-          },
-        });
-        const parts = res.candidates?.[0]?.content?.parts || [];
-        const imgPart = parts.find((p) => p.inlineData?.data);
-        if (imgPart) {
-          const buf = Buffer.from(imgPart.inlineData.data, 'base64');
-          const mimeType = imgPart.inlineData.mimeType || 'image/png';
-          const ext = mimeType.includes('png') ? '.png' : '.jpg';
-          const fileName = `${Date.now()}-gemini${ext}`;
-          const filePath = path.join(GENERATED_UPLOADS_DIR, fileName);
-          fs.writeFileSync(filePath, buf);
-          pruneGeneratedImages(50);
-          safeRecordAiLog({ provider: 'GEMINI', status: 'SUCCESS', latency_ms: Date.now() - t0, model });
-          return {
-            buffer: buf,
-            mimeType,
-            filePath,
-            relPath: `uploads/generated/${fileName}`,
-            provider: model,
-            enhancedPrompt,
-          };
-        }
-      } catch (err) {
-        modelCooldownUntil.set(cdKey, Date.now() + getCooldownDuration(err, 'gemini'));
-        safeRecordAiLog({ provider: 'GEMINI', status: 'ERROR', latency_ms: Date.now() - t0, model });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      const cdMs = [401, 403, 429].includes(res.status) ? 15 * 60 * 1000 : 30 * 1000;
+      modelCooldownUntil.set(cdKey, Date.now() + cdMs);
+      console.warn(`[AI Image] Cloudflare Workers AI gagal (HTTP ${res.status}): ${errText.slice(0, 180)}`);
+      return null;
+    }
+
+    const ct = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    let buf = null;
+    let mime = 'image/jpeg';
+
+    if (ct.startsWith('image/')) {
+      buf = Buffer.from(await res.arrayBuffer());
+      mime = ct;
+    } else {
+      const json = await res.json();
+      const b64Raw = json?.result?.image || json?.image || '';
+      if (!b64Raw || typeof b64Raw !== 'string') {
+        console.warn('[AI Image] Cloudflare Workers AI tidak mengembalikan field result.image.');
+        return null;
       }
+      const b64Clean = b64Raw.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').trim();
+      buf = Buffer.from(b64Clean, 'base64');
+    }
+
+    if (!buf || buf.length < 1000) {
+      console.warn('[AI Image] Cloudflare Workers AI mengembalikan buffer gambar terlalu kecil.');
+      return null;
+    }
+
+    const shortModel = cf.model.split('/').pop() || 'flux-1-schnell';
+    return saveGeneratedImageBuffer(buf, mime, 'cloudflare', `cloudflare-${shortModel}`, enhancedPrompt);
+  } catch (err) {
+    modelCooldownUntil.set(cdKey, Date.now() + 30 * 1000);
+    console.warn(`[AI Image] Cloudflare Workers AI error: ${err?.message || err}`);
+    return null;
+  }
+}
+
+async function tryHuggingFaceImage(enhancedPrompt, { width, height, fetchImpl }) {
+  const hf = getHuggingFaceImageConfig();
+  if (!hf) return null;
+  const cdKey = `img:hf:${hf.model}`;
+  if ((modelCooldownUntil.get(cdKey) || 0) > Date.now()) return null;
+
+  const url = `https://router.huggingface.co/hf-inference/models/${hf.model}`;
+  try {
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${hf.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'image/png',
+      },
+      body: JSON.stringify({
+        inputs: enhancedPrompt,
+        parameters: { width, height, num_inference_steps: 4 },
+      }),
+      signal: AbortSignal.timeout(28000),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      const cdMs = [401, 402, 403, 410, 429].includes(res.status) ? 15 * 60 * 1000 : 25 * 1000;
+      modelCooldownUntil.set(cdKey, Date.now() + cdMs);
+      console.warn(`[AI Image] Hugging Face Router gagal (HTTP ${res.status}): ${errText.slice(0, 180)}`);
+      return null;
+    }
+
+    const ct = (res.headers.get('content-type') || 'image/png').split(';')[0].trim().toLowerCase();
+    if (!ct.startsWith('image/')) {
+      console.warn(`[AI Image] Hugging Face Router mengembalikan content-type tidak valid: ${ct}`);
+      return null;
+    }
+
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 1000) return null;
+
+    const shortModel = (hf.model.split('/').pop() || 'flux').toLowerCase();
+    return saveGeneratedImageBuffer(buf, ct, 'huggingface', `huggingface-${shortModel}`, enhancedPrompt);
+  } catch (err) {
+    modelCooldownUntil.set(cdKey, Date.now() + 25 * 1000);
+    console.warn(`[AI Image] Hugging Face Router error: ${err?.message || err}`);
+    return null;
+  }
+}
+
+async function tryGeminiImage(enhancedPrompt) {
+  const client = getClient();
+  if (!client) return null;
+  for (const model of GEMINI_IMAGE_MODELS) {
+    const cdKey = `img:${model}`;
+    if ((modelCooldownUntil.get(cdKey) || 0) > Date.now()) continue;
+    const t0 = Date.now();
+    try {
+      const res = await client.models.generateContent({
+        model,
+        contents: enhancedPrompt,
+        config: {
+          responseModalities: ['IMAGE'],
+          abortSignal: AbortSignal.timeout(18000),
+        },
+      });
+      const parts = res.candidates?.[0]?.content?.parts || [];
+      const imgPart = parts.find((p) => p.inlineData?.data);
+      if (imgPart) {
+        const buf = Buffer.from(imgPart.inlineData.data, 'base64');
+        const mimeType = imgPart.inlineData.mimeType || 'image/png';
+        safeRecordAiLog({ provider: 'GEMINI', status: 'SUCCESS', latency_ms: Date.now() - t0, model });
+        return saveGeneratedImageBuffer(buf, mimeType, 'gemini', model, enhancedPrompt);
+      }
+    } catch (err) {
+      modelCooldownUntil.set(cdKey, Date.now() + getCooldownDuration(err, 'gemini'));
+      safeRecordAiLog({ provider: 'GEMINI', status: 'ERROR', latency_ms: Date.now() - t0, model });
     }
   }
+  return null;
+}
 
-  // 2. Free reliable fallback: Pollinations.ai (Flux)
-  const safeW = Math.max(256, Math.min(1280, Number(width) || 1024));
-  const safeH = Math.max(256, Math.min(1280, Number(height) || 1024));
+async function tryPollinationsImage(enhancedPrompt, { width, height, fetchImpl }) {
   const seed = Math.floor(Math.random() * 999999);
-  const pollUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(enhancedPrompt)}?width=${safeW}&height=${safeH}&nologo=true&seed=${seed}`;
+  const pollUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(enhancedPrompt)}?model=flux&width=${width}&height=${height}&nologo=true&enhance=false&seed=${seed}`;
+  const headers = {};
+  const apiKey = getPollinationsApiKey();
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
-  const res = await fetch(pollUrl, { signal: AbortSignal.timeout(25000) });
+  const res = await fetchImpl(pollUrl, { headers, signal: AbortSignal.timeout(28000) });
   if (!res.ok) {
     throw new Error(`Gagal membuat gambar AI (HTTP ${res.status}). Silakan coba lagi sebentar.`);
   }
@@ -2499,18 +2677,51 @@ export async function generateAiImage(rawPrompt, { width = 1024, height = 1024 }
   if (buf.length < 1000) {
     throw new Error('Gambar yang dihasilkan terlalu kecil atau rusak.');
   }
-  const ext = ct.includes('png') ? '.png' : ct.includes('webp') ? '.webp' : '.jpg';
-  const fileName = `${Date.now()}-pollinations${ext}`;
-  const filePath = path.join(GENERATED_UPLOADS_DIR, fileName);
-  fs.writeFileSync(filePath, buf);
-  pruneGeneratedImages(50);
+  return saveGeneratedImageBuffer(buf, ct, 'pollinations', 'pollinations-flux', enhancedPrompt);
+}
 
-  return {
-    buffer: buf,
-    mimeType: ct,
-    filePath,
-    relPath: `uploads/generated/${fileName}`,
-    provider: 'pollinations-flux',
-    enhancedPrompt,
-  };
+export async function generateAiImage(
+  rawPrompt,
+  { width = 1024, height = 1024, fetchImpl = globalThis.fetch, skipEnhance = false } = {}
+) {
+  const cleanPrompt = String(rawPrompt || '').trim();
+  if (!cleanPrompt) throw new Error('Deskripsi gambar tidak boleh kosong.');
+
+  if (typeof customImageGeneratorFn === 'function') {
+    const mocked = await customImageGeneratorFn(cleanPrompt, { width, height });
+    const buf = Buffer.isBuffer(mocked.buffer) ? mocked.buffer : Buffer.from(mocked.buffer || 'IMG');
+    return saveGeneratedImageBuffer(
+      buf,
+      mocked.mimeType || 'image/jpeg',
+      'ai-gen',
+      mocked.provider || 'mock',
+      mocked.enhancedPrompt || cleanPrompt
+    );
+  }
+
+  const safeW = Math.max(256, Math.min(1280, Number(width) || 1024));
+  const safeH = Math.max(256, Math.min(1280, Number(height) || 1024));
+  const enhancedPrompt = skipEnhance ? cleanPrompt : await enhanceImagePrompt(cleanPrompt);
+  const order = getImageProviderOrder();
+
+  let lastError = null;
+  for (const provider of order) {
+    try {
+      let out = null;
+      if (provider === 'cloudflare') {
+        out = await tryCloudflareImage(enhancedPrompt, { width: safeW, height: safeH, fetchImpl });
+      } else if (provider === 'huggingface') {
+        out = await tryHuggingFaceImage(enhancedPrompt, { width: safeW, height: safeH, fetchImpl });
+      } else if (provider === 'gemini') {
+        out = await tryGeminiImage(enhancedPrompt);
+      } else if (provider === 'pollinations') {
+        out = await tryPollinationsImage(enhancedPrompt, { width: safeW, height: safeH, fetchImpl });
+      }
+      if (out) return out;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw lastError || new Error('Semua engine pembuat gambar AI sedang tidak tersedia. Coba lagi sebentar.');
 }

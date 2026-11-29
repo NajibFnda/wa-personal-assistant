@@ -1402,4 +1402,135 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
       assert.equal(emojiRe.test(content), false, `Found prohibited emoji in ${rel}`);
     }
   });
+
+  it('14. Multi-Provider AI Image Generator Chain (Cloudflare FLUX -> HuggingFace FLUX -> Pollinations model=flux)', async () => {
+    const {
+      generateAiImage,
+      registerImageGenerator,
+      resetImageProviderCooldowns,
+      getImageProviderOrder,
+      getImageGeneratorStatus,
+    } = await import('../src/services/gemini.js');
+
+    // Save & restore env + mock generator safely
+    const savedEnv = {
+      CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID,
+      CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN,
+      CLOUDFLARE_IMAGE_MODEL: process.env.CLOUDFLARE_IMAGE_MODEL,
+      HF_TOKEN: process.env.HF_TOKEN,
+      POLLINATIONS_API_KEY: process.env.POLLINATIONS_API_KEY,
+      IMAGE_PROVIDER: process.env.IMAGE_PROVIDER,
+    };
+
+    const fakeJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(1500, 0x41)]);
+    const fakePng = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(1500, 0x42)]);
+
+    try {
+      // Disable global custom mock so the real provider chain executes with our mock fetchImpl
+      registerImageGenerator(null);
+      resetImageProviderCooldowns();
+
+      // 1. Default provider order & override
+      delete process.env.IMAGE_PROVIDER;
+      assert.deepEqual(getImageProviderOrder(), ['cloudflare', 'huggingface', 'gemini', 'pollinations']);
+      process.env.IMAGE_PROVIDER = 'huggingface';
+      assert.equal(getImageProviderOrder()[0], 'huggingface');
+      delete process.env.IMAGE_PROVIDER;
+
+      // 2. Cloudflare Workers AI FLUX success (JSON base64 -> detects JPEG & saves file)
+      process.env.CLOUDFLARE_ACCOUNT_ID = 'cf-acc-123';
+      process.env.CLOUDFLARE_API_TOKEN = 'cf-tok-xyz';
+      delete process.env.HF_TOKEN;
+
+      const statusCf = getImageGeneratorStatus();
+      assert.equal(statusCf.cloudflare.configured, true);
+      assert.equal(statusCf.huggingface.configured, false);
+
+      const seenCalls = [];
+      const cfFetch = async (url, init) => {
+        seenCalls.push({ url, init });
+        return new Response(
+          JSON.stringify({ success: true, result: { image: fakeJpeg.toString('base64') } }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      };
+
+      const cfRes = await generateAiImage('cute fluffy kitten holding a flower in both paws', {
+        fetchImpl: cfFetch,
+        skipEnhance: true,
+      });
+      assert.equal(cfRes.provider, 'cloudflare-flux-1-schnell');
+      assert.equal(cfRes.mimeType, 'image/jpeg');
+      assert.ok(fs.existsSync(cfRes.filePath));
+      assert.match(seenCalls[0].url, /api\.cloudflare\.com\/client\/v4\/accounts\/cf-acc-123\/ai\/run\/@cf\/black-forest-labs\/flux-1-schnell/);
+      assert.equal(seenCalls[0].init.headers.Authorization, 'Bearer cf-tok-xyz');
+      const cfBody = JSON.parse(seenCalls[0].init.body);
+      assert.equal(cfBody.steps, 6);
+
+      // 3. Fallback chain: Cloudflare 429 -> Hugging Face Router FLUX success (binary PNG)
+      resetImageProviderCooldowns();
+      process.env.HF_TOKEN = 'hf_test_token_123';
+      const fallbackUrls = [];
+      const hfFallbackFetch = async (url, init) => {
+        fallbackUrls.push({ url, auth: init?.headers?.Authorization });
+        if (url.includes('api.cloudflare.com')) {
+          return new Response(JSON.stringify({ errors: [{ message: 'rate limited' }] }), { status: 429 });
+        }
+        if (url.includes('router.huggingface.co')) {
+          return new Response(fakePng, { status: 200, headers: { 'content-type': 'image/png' } });
+        }
+        return new Response('unexpected', { status: 500 });
+      };
+
+      const hfRes = await generateAiImage('cute kitten holding rose', {
+        fetchImpl: hfFallbackFetch,
+        skipEnhance: true,
+      });
+      assert.equal(hfRes.provider, 'huggingface-flux.1-schnell');
+      assert.equal(hfRes.mimeType, 'image/png');
+      assert.ok(fallbackUrls.some((c) => c.url.includes('api.cloudflare.com')));
+      assert.ok(
+        fallbackUrls.some(
+          (c) =>
+            c.url.includes('router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell') &&
+            c.auth === 'Bearer hf_test_token_123'
+        )
+      );
+
+      // 4. Fallback to Pollinations with explicit model=flux&enhance=false&nologo=true
+      resetImageProviderCooldowns();
+      delete process.env.CLOUDFLARE_ACCOUNT_ID;
+      delete process.env.CLOUDFLARE_API_TOKEN;
+      delete process.env.HF_TOKEN;
+      let pollCapturedUrl = '';
+      const pollFetch = async (url) => {
+        pollCapturedUrl = url;
+        return new Response(fakeJpeg, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+      };
+      const pollRes = await generateAiImage('cute kitten holding a red rose tightly in both front paws', {
+        width: 768,
+        height: 768,
+        fetchImpl: pollFetch,
+        skipEnhance: true,
+      });
+      assert.equal(pollRes.provider, 'pollinations-flux');
+      assert.match(pollCapturedUrl, /image\.pollinations\.ai\/prompt\//);
+      assert.match(pollCapturedUrl, /[?&]model=flux(&|$)/);
+      assert.match(pollCapturedUrl, /[?&]enhance=false(&|$)/);
+      assert.match(pollCapturedUrl, /[?&]nologo=true(&|$)/);
+      assert.match(pollCapturedUrl, /[?&]width=768(&|$)/);
+    } finally {
+      resetImageProviderCooldowns();
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      registerImageGenerator(async (prompt) => ({
+        buffer: fakePng,
+        mimeType: 'image/png',
+        provider: 'mock-test',
+        enhancedPrompt: `enhanced: ${prompt}`,
+      }));
+    }
+  });
 });
