@@ -1195,6 +1195,24 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     assert.equal(exactIntent?.payload?.interval_menit, 15);
     assert.equal(exactIntent?.payload?.ulang_sampai_ok, true);
 
+    // Regression 2: "kirim alarm juga ke pacarku tiap jam 20.00 setiap hari ... pesannya ..." MUST NOT be hijacked by Rule 6C TAMBAH_JADWAL!
+    const exactUserMsg2 =
+      'kirim alarm juga ke pacarku tiap jam 20.00 setiap hari, hanya untuk memastikan aja dia udah hidupin api atau belum, alarm mati sampai dia jawab udah, pesannya "Sayaanggg apinya udah kamu hidupin belum sayaanggg?"';
+    const exactIntent2 = tryLocalFastIntent({ text: exactUserMsg2, hasMedia: false, now });
+    assert.equal(exactIntent2?.intent, 'KIRIM_ALARM_ORANG');
+    assert.equal(exactIntent2?.payload?.mode_jadwal, 'HARIAN');
+    assert.equal(exactIntent2?.payload?.jam, '20:00');
+    assert.equal(exactIntent2?.payload?.judul, 'Sayaanggg apinya udah kamu hidupin belum sayaanggg?');
+    assert.equal(exactIntent2?.payload?.ulang_sampai_ok, true);
+
+    // Regression 3: Conversational outbound phrasing to saved contact ("Yuna") must NEVER be hijacked as personal TAMBAH_JADWAL
+    const convOutbound = tryLocalFastIntent({
+      text: 'tolong dong nanti tiap malam jam 20.00 kirimin pengingat buat yuna supaya dia minum vitamin sampai dia jawab udah',
+      hasMedia: false,
+      now,
+    });
+    assert.notEqual(convOutbound?.intent, 'TAMBAH_JADWAL');
+
     // 3. Fire at 06:00 WIB next morning -> sends #1 to target & queues repeat for 06:10
     const beforeTarget = sentTargetMessages.length;
     const fired0600 = await checkOutboundAlarms(new Date('2026-11-29T06:00:00+07:00'));

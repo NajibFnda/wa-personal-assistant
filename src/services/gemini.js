@@ -1,6 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   aiLogRepo,
+  contactRepo,
   inferIsPresensi,
   inferRingLoud,
   normalizeCategory,
@@ -453,12 +454,12 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
     };
   }
 
-  // 2C. Outbound alarm to another contact/number (MUST run BEFORE CARI_VAULT so "kirim alarm ..." is never hijacked!)
-  const outboundLead = clean.match(
-    /(?:kirim(?:kan)?|pasang(?:kan)?|buat(?:kan)?)\s+(?:alarm|pengingat)\s+(?:ke|untuk)\s+([+\d][\d\-]{7,16}|[a-zA-Z][a-zA-Z0-9._-]{1,24})\b/i
-  ) || clean.match(
-    /(?:ingetin|ingatkan|bangunin)\s+([+\d][\d\-]{7,16}|pacar\w*|doi|dia)\b/i
-  );
+  // 2C. Outbound alarm to another contact/number (MUST run BEFORE CARI_VAULT & TAMBAH_JADWAL!)
+  const outboundLead =
+    clean.match(
+      /(?:kirim(?:kan|in)?|pasang(?:kan|in)?|buat(?:kan)?|bikin(?:in|kan)?)\s+(?:alarm|pengingat)(?:\s+(?:juga|lagi|baru|rutin|harian|otomatis|dong|ya|terus)){0,2}\s+(?:ke|untuk|buat)\s+([+\d][\d\-]{7,16}|[a-zA-Z][a-zA-Z0-9._-]{1,24})\b/i
+    ) ||
+    clean.match(/(?:ingetin|ingatkan|bangunin)\s+([+\d][\d\-]{7,16}|pacar\w*|doi|dia)\b/i);
   if (outboundLead && !/\b(tunda|snooze)\b/i.test(clean)) {
     const rawTarget = outboundLead[1].trim();
     const isNow = /\b(sekarang|langsung|saat\s+ini)\b/i.test(clean);
@@ -785,8 +786,29 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
     }
   }
 
-  // 6C. Natural Indonesian Add Schedule / Alarm ("Ingetin presensi tiap Selasa jam 07.50 matkul Sistem Terdistribusi", "Ingatkan aku jam 2 siang pakai ring", "Telpon aku besok jam 5 pagi bangun tidur")
+  // 6C. Natural Indonesian Add Schedule / Alarm for SELF ONLY
+  // NEVER hijack outbound alarms (addressed to pacar/contact/other phone) or long complex multi-clause sentences (let Groq/Gemini AI handle those!).
+  const savedContactNames = (() => {
+    try {
+      return contactRepo.list().map((c) => c.nama).filter(Boolean);
+    } catch {
+      return [];
+    }
+  })();
+  const mentionsSavedContact = savedContactNames.some((n) => {
+    const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?:ke|untuk|buat|ingetin|ingatkan|bangunin)\\s+${esc}\\b`, 'i').test(clean);
+  });
+  const looksLikeOutboundOrComplex =
+    mentionsSavedContact ||
+    /\b(kirim(?:kan|in)?\s+(?:alarm|pengingat)|(?:ke|untuk|buat)\s+(?:pacar\w*|doi|dia|[+]?0?8\d{7,}|62\d{7,})|dia\s+(?:balas|jawab)|sampai\s+(?:dia\s+)?(?:dibalas|dijawab|balas|jawab)|kontak|nomor\s+lain|orang\s+lain|pesannya)\b/i.test(
+      clean
+    ) ||
+    clean.length > 120 ||
+    /["“][^"”]+["”]/.test(clean);
+
   if (
+    !looksLikeOutboundOrComplex &&
     /\b(ingetin|ingatkan|jadwal|presensi|absen|alarm|telpon|telepon|bangunin)\b/i.test(clean) &&
     !/\b(tunda|snooze|(?:menit|mnt|jam)\s+lagi)\b/i.test(clean)
   ) {
@@ -1530,6 +1552,13 @@ function buildSystemInstruction(nowParts, lastReminder) {
   const reminderCtx = lastReminder
     ? `Pengingat terakhir yang dikirim bot: "${lastReminder.activityName || lastReminder.title}" pada ${lastReminder.timestamp || '-'}.`
     : 'Belum ada pengingat terakhir yang tersimpan.';
+  let savedContactsLine = 'Belum ada kontak tujuan tersimpan.';
+  try {
+    const names = contactRepo.list().map((c) => c.nama).filter(Boolean);
+    if (names.length) savedContactsLine = names.join(', ');
+  } catch {
+    // ignore
+  }
 
   return `Kamu adalah asisten pribadi cerdas berbahasa Indonesia yang terhubung dengan WhatsApp pengguna.
 Tugasmu adalah mengklasifikasikan intent pesan pengguna (dari teks, voice note, gambar/screenshot, atau PDF) dan mengekstrak data terstruktur dalam format JSON sesuai skema.
@@ -1540,9 +1569,11 @@ KONTEKS WAKTU SAAT INI (WIB / Asia/Jakarta):
 - Tanggal ISO (YYYY-MM-DD): ${nowParts.dateStr}
 - Jam saat ini (HH:MM): ${nowParts.timeStr}
 - ${reminderCtx}
+- Daftar nama kontak tujuan alarm (untuk KIRIM_ALARM_ORANG): ${savedContactsLine}
 
 ATURAN KLASIFIKASI INTENT:
-1. TAMBAH_JADWAL: Pengguna meminta diingatkan jadwal kuliah/presensi/kegiatan rutin mingguan ("tiap Selasa jam 07.50") atau alarm/pengingat sekali jalan ("besok jam 14.00 mulai percobaan Unet", "nanti jam 19.30 rapat", "pasang alarm jam 05.30"), atau mengirim screenshot KRS/jadwal kuliah.
+1. TAMBAH_JADWAL: KHUSUS untuk jadwal kuliah/presensi atau alarm milik PENGGUNA SENDIRI ("aku"/"saya") — rutin mingguan ("tiap Selasa jam 07.50") atau sekali jalan ("besok jam 14.00 mulai percobaan Unet", "nanti jam 19.30 rapat", "pasang alarm jam 05.30"), atau mengirim screenshot KRS/jadwal kuliah.
+   - PENTING: JANGAN PERNAH pakai TAMBAH_JADWAL jika pengguna meminta mengirim/membuat alarm UNTUK ORANG LAIN (seperti pacar/pacarku/doi/dia/nama kontak tersimpan/nomor HP lain, atau ada kalimat "kirim alarm ke...", "sampai dia jawab/balas...") — itu WAJIB masuk intent KIRIM_ALARM_ORANG!
    - Jika rutin mingguan: is_rutin = true, isi hari (Senin-Minggu) & jam (HH:MM).
    - Jika sekali jalan: is_rutin = false, isi tanggal (YYYY-MM-DD) & jam (HH:MM).
    - WAJIB BEDAKAN ALARM PRESENSI vs ALARM BIASA lewat field payload.is_presensi:
