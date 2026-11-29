@@ -1533,4 +1533,174 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
       }));
     }
   });
+
+  it('15. Mode Pacar VIP Terbatas: Sandboxed AI, Image Gen, Self/Owner Alarms, Bidirectional OK, & Zero-Leak Isolation', async () => {
+    const { contactRepo, outboundAlarmRepo, outboundPendingRepo } = await import('../src/config/db.js');
+    const {
+      isAllowedSender,
+      isVipSender,
+      handleVipMessageInput,
+      tryAcknowledgeOwnerOutboundPending,
+    } = await import('../src/services/whatsapp.js');
+    const { handleSlashCommand } = await import('../src/services/commands.js');
+    const { checkOutboundAlarms } = await import('../src/services/scheduler.js');
+
+    const now = new Date('2026-11-30T10:00:00+07:00');
+    const vipPhone = '6281299988877'; // contact 'pacar' created in Test 12
+    const ownerPhone = process.env.NOMOR_UTAMA;
+    const vipKey = { remoteJid: `${vipPhone}@s.whatsapp.net`, fromMe: false };
+    const strangerKey = { remoteJid: '6289990001112@s.whatsapp.net', fromMe: false };
+    const groupKey = { remoteJid: '120363000111@g.us', fromMe: false };
+    const fromMeVipKey = { remoteJid: `${vipPhone}@s.whatsapp.net`, fromMe: true };
+
+    // 1. Before enabling VIP: both owner whitelist and VIP check MUST reject pacar, stranger, group, fromMe
+    assert.equal(isAllowedSender(vipKey), false);
+    assert.equal(isVipSender(vipKey), false);
+    assert.equal(await handleVipMessageInput({ msgKey: vipKey, text: '/help', now }), null);
+
+    // 2. Owner enables VIP via /vip pacar on (and verify PATCH /api/contacts/:id works too)
+    const vipOn = await handleSlashCommand({ text: '/vip pacar on', now });
+    assert.match(vipOn.text, /Akses Bot VIP Diaktifkan/i);
+    assert.equal(isAllowedSender(vipKey), false); // Owner whitelist stays STRICT!
+    assert.equal(isVipSender(vipKey), true);
+    assert.equal(isVipSender(strangerKey), false);
+    assert.equal(isVipSender(groupKey), false);
+    assert.equal(isVipSender(fromMeVipKey), false);
+
+    // 3. VIP /help shows ONLY VIP features (never exposes owner private commands like /backup or /rk)
+    const vipHelp = await handleVipMessageInput({ msgKey: vipKey, text: '/help', now });
+    assert.match(vipHelp.text, /Generate Gambar AI/i);
+    assert.doesNotMatch(vipHelp.text, /\/backup|\/rk|\/vault/i);
+
+    // 4. ZERO-LEAK GUARD: VIP trying owner slash commands or private data queries MUST be strictly blocked
+    for (const privateCmd of ['/rk', '/v', '/p', '/backup', '/kontak', '/vip pacar off', '/t', '/j']) {
+      const res = await handleVipMessageInput({ msgKey: vipKey, text: privateCmd, now });
+      assert.match(res.text, /khusus untuk pemilik bot/i, `Expected block for ${privateCmd}`);
+    }
+    for (const privateProbe of [
+      'cek pengeluaran pacarku',
+      'lihat memori pacar',
+      'cek wishlist',
+      'cek vault',
+      'daftar kontak tujuan',
+    ]) {
+      const res = await handleVipMessageInput({ msgKey: vipKey, text: privateProbe, now });
+      assert.match(res.text, /bersifat pribadi milik pemilik bot/i, `Expected zero-leak refusal for "${privateProbe}"`);
+    }
+
+    // 5. VIP sets self-alarm ("ingetin aku 15 menit lagi minum vitamin sampai dibalas ok") -> created_by=vipPhone
+    const selfSet = await handleVipMessageInput({
+      msgKey: vipKey,
+      text: 'ingetin aku 15 menit lagi minum vitamin sampai dibalas ok',
+      now,
+    });
+    assert.match(selfSet.text, /Alarm Untukmu Dipasang/i);
+    assert.match(selfSet.text, /10:15 WIB/);
+
+    const vipSelfAlarm = outboundAlarmRepo
+      .listForVip(vipPhone)
+      .find((a) => a.target_nomor === vipPhone && a.created_by === vipPhone && a.jam === '10:15');
+    assert.ok(vipSelfAlarm, 'VIP self-alarm should exist with created_by=vipPhone');
+
+    // Fire VIP self-alarm at 10:15 -> delivered to vipPhone -> VIP replies "ok" -> stops WITHOUT spamming owner (notifyOwner=false)
+    const beforeTargetTexts = sentTargetMessages.length;
+    await checkOutboundAlarms(new Date('2026-11-30T10:15:00+07:00'));
+    assert.ok(sentTargetMessages.length > beforeTargetTexts);
+    assert.equal(sentTargetMessages[sentTargetMessages.length - 1].phone, vipPhone);
+    assert.match(sentTargetMessages[sentTargetMessages.length - 1].text, /minum vitamin/i);
+
+    const vipSelfOk = await handleVipMessageInput({
+      msgKey: vipKey,
+      text: 'ok',
+      now: new Date('2026-11-30T10:16:00+07:00'),
+    });
+    assert.match(vipSelfOk.text, /dihentikan/i);
+    assert.equal(vipSelfOk.notifyOwner, false, 'VIP self-alarm OK should not spam owner');
+    assert.equal(outboundPendingRepo.listActiveByPhone(vipPhone).length, 0);
+
+    // 6. VIP sends repeating alarm TO OWNER ("ingetin pacarku sekarang 'Jangan lupa makan siang' sampai dibalas ok")
+    const beforeOwnerAlarmTexts = sentTargetMessages.length;
+    const toOwnerRes = await handleVipMessageInput({
+      msgKey: vipKey,
+      text: "ingetin pacarku sekarang 'Jangan lupa makan siang' sampai dibalas ok",
+      now,
+    });
+    assert.match(toOwnerRes.text, /Pengingat Langsung Terkirim ke Pasanganmu/i);
+    assert.ok(sentTargetMessages.length > beforeOwnerAlarmTexts);
+    assert.equal(sentTargetMessages[sentTargetMessages.length - 1].phone, ownerPhone);
+    assert.match(sentTargetMessages[sentTargetMessages.length - 1].text, /Jangan lupa makan siang/);
+    assert.equal(outboundPendingRepo.listActiveByPhone(ownerPhone).length, 1);
+
+    // Owner replies "ok" -> stops pending & returns notification back to VIP creator!
+    const ownerAck = tryAcknowledgeOwnerOutboundPending('ok', new Date('2026-11-30T10:02:00+07:00'));
+    assert.ok(ownerAck);
+    assert.match(ownerAck.text, /dihentikan/i);
+    assert.equal(ownerAck.notifyCreators.length, 1);
+    assert.equal(ownerAck.notifyCreators[0].phone, vipPhone);
+    assert.equal(outboundPendingRepo.listActiveByPhone(ownerPhone).length, 0);
+
+    // 7. VIP generates AI image and sends directly to owner!
+    const beforeVipGenImgs = sentTargetImages.length;
+    const vipGenSend = await handleVipMessageInput({
+      msgKey: vipKey,
+      text: "buatkan gambar bunga matahari cerah lalu kirim ke pacarku dengan pesan 'Semangat ya!'",
+      now,
+    });
+    assert.ok(vipGenSend.imagePath && fs.existsSync(vipGenSend.imagePath));
+    assert.equal(sentTargetImages.length, beforeVipGenImgs + 1);
+    assert.equal(sentTargetImages[sentTargetImages.length - 1].phone, ownerPhone);
+    assert.match(sentTargetImages[sentTargetImages.length - 1].caption, /Semangat ya!/);
+
+    // 8. Isolation check: VIP CANNOT delete an alarm created by OWNER, CAN delete her own created alarm
+    const ownerCreatedForVip = outboundAlarmRepo.create({
+      target_nama: 'pacar',
+      target_nomor: vipPhone,
+      pesan: 'Alarm Rahasia Owner',
+      mode: 'HARIAN',
+      jam: '07:07',
+      created_by: 'OWNER',
+    });
+    const vipCreatedOwn = outboundAlarmRepo.create({
+      target_nama: 'pacar',
+      target_nomor: vipPhone,
+      pesan: 'Alarm Skincare Malam',
+      mode: 'HARIAN',
+      jam: '21:21',
+      created_by: vipPhone,
+    });
+
+    const tryDelOwner = await handleVipMessageInput({
+      msgKey: vipKey,
+      text: 'hapus alarm Alarm Rahasia Owner',
+      now,
+    });
+    assert.match(tryDelOwner.text, /tidak bisa dihapus/i);
+    assert.ok(outboundAlarmRepo.getById(ownerCreatedForVip.id), 'Owner alarm must still exist');
+
+    const tryDelOwn = await handleVipMessageInput({
+      msgKey: vipKey,
+      text: 'hapus alarm Alarm Skincare Malam',
+      now,
+    });
+    assert.match(tryDelOwn.text, /Jadwal dihapus/i);
+    assert.equal(outboundAlarmRepo.getById(vipCreatedOwn.id), undefined, 'VIP own alarm should be deleted');
+
+    // 9. Owner revokes VIP via PATCH /api/contacts/:id -> immediately Silent Drop again!
+    const pacarContact = contactRepo.findByNameOrNumber(vipPhone);
+    const patchOff = await fetch(`${baseUrl}/api/contacts/${pacarContact.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ can_use_bot: 0 }),
+    });
+    assert.equal(patchOff.status, 200);
+    assert.equal(isVipSender(vipKey), false);
+    assert.equal(await handleVipMessageInput({ msgKey: vipKey, text: '/help', now }), null);
+
+    // 10. Re-verify Zero-Emoji Policy across all frontend files after adding VIP Dashboard UI
+    const emojiRe = /\p{Extended_Pictographic}/u;
+    for (const rel of ['public/index.html', 'public/css/style.css', 'public/js/app.js']) {
+      const content = fs.readFileSync(path.join(process.cwd(), rel), 'utf8');
+      assert.equal(emojiRe.test(content), false, `Found prohibited emoji in ${rel}`);
+    }
+  });
 });

@@ -455,6 +455,7 @@ export async function triggerOutboundAlarmNow(
     interval_menit = 10,
     max_repeats = 20,
     media_path = '',
+    created_by = 'OWNER',
   },
   now = new Date()
 ) {
@@ -492,6 +493,7 @@ export async function triggerOutboundAlarmNow(
       max_repeats: maxRep,
       next_trigger_at: nextTarget.dateTimeStr,
       media_path: media_path || '',
+      created_by: created_by || 'OWNER',
     });
   }
 
@@ -527,6 +529,7 @@ export async function checkOutboundAlarms(now = new Date()) {
           interval_menit: item.interval_menit,
           max_repeats: item.max_repeats,
           media_path: item.media_path || '',
+          created_by: item.created_by || 'OWNER',
         },
         now
       );
@@ -565,12 +568,20 @@ export async function checkOutboundPending(now = new Date()) {
 
     if (nextCount > maxRepeats) {
       outboundPendingRepo.acknowledgeById(row.id, parts.dateTimeStr, 'AUTO_LIMIT');
-      await sendDualNotification(
-        `⏰ Alarm Nomor Lain Berakhir: ${row.target_nama}`,
-        `Pengingat berulang ke *${row.target_nama}* (\`${row.target_nomor}\`) untuk *"${row.pesan}"* dihentikan otomatis setelah ${maxRepeats}x kirim tanpa balasan "ok".`,
-        '/#jadwal',
-        { recordForSnooze: false, tag: `outbound-end-${row.id}` }
-      ).catch(() => {});
+      const isVipSelf = row.created_by && row.created_by !== 'OWNER' && row.target_nomor === row.created_by;
+      if (isVipSelf) {
+        await sendWhatsAppToTarget(
+          row.target_nomor,
+          `⏰ Pengingat berulang *"${row.pesan}"* dihentikan otomatis setelah ${maxRepeats}x kirim.`
+        ).catch(() => {});
+      } else {
+        await sendDualNotification(
+          `⏰ Alarm Nomor Lain Berakhir: ${row.target_nama}`,
+          `Pengingat berulang ke *${row.target_nama}* (\`${row.target_nomor}\`) untuk *"${row.pesan}"* dihentikan otomatis setelah ${maxRepeats}x kirim tanpa balasan "ok".`,
+          '/#jadwal',
+          { recordForSnooze: false, tag: `outbound-end-${row.id}` }
+        ).catch(() => {});
+      }
       emitDataChange('outbound', 'scheduler');
       triggered += 1;
       continue;

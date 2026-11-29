@@ -48,6 +48,7 @@ import {
 import { checkBudgetThresholds } from './budget.js';
 import {
   analyzeMessage,
+  analyzeVipMessage,
   generateAiImage,
   generateMonthlyPartnerRecap,
   generatePartnerIdeas,
@@ -63,6 +64,7 @@ import {
   registerWhatsAppSender,
   sendDualNotification,
   sendWhatsAppImageToTarget,
+  sendWhatsAppToTarget,
 } from './notifier.js';
 
 const AUTH_DIR = path.join(PROJECT_ROOT, 'auth_info_baileys');
@@ -1462,10 +1464,12 @@ export function handleTargetOkReply(msgKey, text, now = new Date()) {
 
   const first = acked[0];
   const msgSummary = acked.map((a) => `*"${a.pesan}"*`).join(', ');
+  const notifyOwner = acked.some((a) => !a.created_by || a.created_by === 'OWNER');
   return {
     targetPhone: senderPhone,
     targetNama: first.target_nama,
     ackedCount: acked.length,
+    notifyOwner,
     targetReply: '✅ Terima kasih sudah konfirmasi! Pengingat berulang sudah dihentikan.',
     ownerReport:
       `✅ *Alarm Nomor Lain Dikonfirmasi!*\n` +
@@ -1489,15 +1493,679 @@ async function processTargetOkMessage(rawMsg) {
     console.error('[WhatsApp] Failed replying target OK ack:', err?.message || err);
   }
 
+  if (outcome.notifyOwner !== false) {
+    try {
+      await sendDualNotification(
+        `✅ Konfirmasi Alarm: ${outcome.targetNama}`,
+        outcome.ownerReport,
+        '/#jadwal',
+        { recordForSnooze: false, tag: `outbound-ack-${outcome.targetPhone}-${Date.now()}` }
+      );
+    } catch (err) {
+      console.error('[WhatsApp] Failed sending owner ack report:', err?.message || err);
+    }
+  }
+}
+
+/* ==================== SANDBOXED VIP PARTNER MODE (ZERO-LEAK) ==================== */
+
+export function getVipNumbersFromEnv() {
+  const raw = [process.env.NOMOR_PACAR, process.env.VIP_NUMBERS].filter(Boolean).join(',');
+  if (!raw.trim()) return [];
+  return [...new Set(raw.split(/[,;\s]+/).map((s) => normalizeWaPhone(s)).filter(Boolean))];
+}
+
+/**
+ * Returns VIP profile if sender is an authorized VIP user (via contact.can_use_bot=1 or NOMOR_PACAR/VIP_NUMBERS),
+ * strictly rejecting owner, fromMe, groups, broadcasts, newsletters, and unknown numbers.
+ */
+export function getVipProfile(msgKey) {
+  const senderPhone = extractSenderPhone(msgKey);
+  if (!senderPhone) return null;
+
+  const ownerNum = getOwnerNumber();
+  if (ownerNum && senderPhone === ownerNum) return null;
+
+  const vipContact = contactRepo.findVipByPhone(senderPhone);
+  if (vipContact) {
+    return { phone: senderPhone, nama: vipContact.nama, source: 'contact' };
+  }
+
+  const envVips = getVipNumbersFromEnv();
+  if (envVips.includes(senderPhone)) {
+    const existing = contactRepo.findByNameOrNumber(senderPhone);
+    return { phone: senderPhone, nama: existing?.nama || 'Pacar', source: 'env' };
+  }
+
+  return null;
+}
+
+export function isVipSender(msgKey) {
+  return Boolean(getVipProfile(msgKey));
+}
+
+function buildVipHelpMessage(senderName = 'kamu') {
+  return [
+    `👋 *Halo ${senderName}! Berikut fitur yang bisa kamu pakai di bot ini:*`,
+    '',
+    '💬 *Chat & Asisten AI*',
+    '• Kirim teks, **Voice Note**, **Foto**, atau **PDF** untuk tanya apa saja, bantu tugas, atau rangkum dokumen.',
+    '',
+    '🎨 *Generate Gambar AI*',
+    '• *"Buatkan gambar kucing lucu pegang bunga"*',
+    '• *"Buatkan gambar kucing lucu pegang bunga lalu kirim ke pacarku dengan pesan \'Semangat!\'"*',
+    '• `/gambar <deskripsi>` atau `/gambar ke pacar | <deskripsi> | <pesan>`',
+    '',
+    '⏰ *Alarm & Pengingat*',
+    '• Untuk dirimu sendiri: *"Ingetin aku 15 menit lagi minum vitamin"* atau *"Pasang alarm tiap pagi jam 06:00 bangun sampai dibalas ok"*',
+    '• Kirim ke pasanganmu: *"Ingetin pacarku jam 20:00 makan malam"* atau *"Kirim foto ini ke pacarku dengan pesan \'Halo!\'"*',
+    '• `/ingetin <harian|hari|YYYY-MM-DD|15m> [HH:MM] | <pesan>`',
+    '• `/kirim <sekarang|harian|hari|YYYY-MM-DD|15m> [HH:MM] | <pesan>` _(kirim ke pasanganmu)_',
+    '• `/alarm` — Lihat daftar alarm & pengingatmu',
+    '• `/stop` _(atau balas `ok`)_ — Hentikan pengingat berulang yang sedang aktif',
+  ].join('\n');
+}
+
+function parseVipSlashSchedule(whenToken, jamToken, now = new Date()) {
+  const nowParts = getWibParts(now);
+  const wLower = String(whenToken || 'sekarang').trim().toLowerCase();
+
+  const delayM = wLower.match(/^(\d{1,3})(m|mnt|menit|j|jam|h)$/i);
+  if (delayM) {
+    const num = Number(delayM[1]);
+    const mins = /^[jh]/i.test(delayM[2]) ? num * 60 : num;
+    const target = addMinutesWib(Math.max(1, Math.min(1440, mins)), now);
+    return { mode: 'SEKALI', hari: target.hari, tanggal: target.dateStr, jam: target.timeStr };
+  }
+  if (wLower === 'sekarang' || wLower === 'now') {
+    return { mode: 'SEKARANG', hari: null, tanggal: null, jam: nowParts.timeStr };
+  }
+  if (wLower === 'harian' || wLower === 'daily') {
+    const cleanJam = normalizeJam(jamToken);
+    if (!cleanJam) return { error: 'Format jam belum valid. Contoh: `harian 06:00`' };
+    return { mode: 'HARIAN', hari: 'Setiap Hari', tanggal: null, jam: cleanJam };
+  }
+  if (normalizeDateStr(wLower)) {
+    const cleanJam = normalizeJam(jamToken);
+    if (!cleanJam) return { error: 'Format jam belum valid. Contoh: `2026-12-01 08:00`' };
+    const tanggal = normalizeDateStr(wLower);
+    return { mode: 'SEKALI', hari: getHariFromDateStr(tanggal), tanggal, jam: cleanJam };
+  }
+  if (normalizeHari(wLower)) {
+    const cleanJam = normalizeJam(jamToken);
+    if (!cleanJam) return { error: 'Format jam belum valid. Contoh: `senin 07:30`' };
+    return { mode: 'MINGGUAN', hari: normalizeHari(wLower), tanggal: null, jam: cleanJam };
+  }
+  if (normalizeJam(wLower)) {
+    const cleanJam = normalizeJam(wLower);
+    const tanggal = cleanJam <= nowParts.timeStr ? shiftDateStr(nowParts.dateStr, 1) : nowParts.dateStr;
+    return { mode: 'SEKALI', hari: getHariFromDateStr(tanggal), tanggal, jam: cleanJam };
+  }
+  return { error: 'Waktu belum dikenali. Gunakan `sekarang`, `15m`, `harian HH:MM`, `senin HH:MM`, atau `YYYY-MM-DD HH:MM`.' };
+}
+
+export async function handleVipSlashCommand({
+  text = '',
+  senderPhone,
+  senderName = 'Pacar',
+  mediaBuffer = null,
+  mediaType = null,
+  mimeType = null,
+  fileName = null,
+  now = new Date(),
+}) {
+  const clean = String(text || '').trim();
+  if (!clean.startsWith('/')) return null;
+
+  const firstSpace = clean.search(/\s/);
+  const cmd = (firstSpace === -1 ? clean.slice(1) : clean.slice(1, firstSpace)).toLowerCase();
+  const args = firstSpace === -1 ? '' : clean.slice(firstSpace + 1).trim();
+  const nowParts = getWibParts(now);
+
+  switch (cmd) {
+    case 'help':
+    case 'menu':
+    case 'start':
+      return { text: buildVipHelpMessage(senderName) };
+
+    case 'alarm': {
+      const alarms = outboundAlarmRepo.listForVip(senderPhone);
+      const pending = outboundPendingRepo.listActiveForVip(senderPhone);
+      const blocks = [];
+      if (pending.length) {
+        blocks.push(
+          `⏳ *Pengingat Berulang Aktif (${pending.length}):*\n` +
+            pending
+              .map((p, i) => {
+                const tujuan = p.target_nomor === senderPhone ? 'Dirimu sendiri' : 'Pasanganmu';
+                return `${i + 1}. Untuk *${tujuan}* — "${p.pesan}" (ulang ${p.next_trigger_at.slice(11, 16)} WIB, tiap ${p.interval_menit}m)`;
+              })
+              .join('\n')
+        );
+      }
+      if (alarms.length) {
+        blocks.push(
+          `⏰ *Daftar Alarm Terjadwal (${alarms.length}):*\n` +
+            alarms
+              .map((a, i) => {
+                const tujuan = a.target_nomor === senderPhone ? 'Dirimu sendiri' : 'Pasanganmu';
+                const when =
+                  a.mode === 'HARIAN'
+                    ? `Setiap Hari ${a.jam}`
+                    : a.mode === 'MINGGUAN'
+                      ? `Tiap ${a.hari} ${a.jam}`
+                      : `${a.tanggal} ${a.jam}`;
+                const rep = a.repeat_until_ok ? `ulang tiap ${a.interval_menit}m s/d OK` : '1x';
+                const tag = a.created_by === senderPhone ? '' : ' _(dari pasanganmu)_';
+                return `${i + 1}. *${tujuan}* — ${when} WIB (${rep})${tag}\n    "${a.pesan}"`;
+              })
+              .join('\n')
+        );
+      }
+      if (!blocks.length) {
+        return {
+          text: '⏰ Belum ada alarm aktif untukmu.\nCoba ketik: *"Ingetin aku 15 menit lagi minum air"* atau *"Ingetin aku tiap pagi jam 06:00 bangun"*.',
+        };
+      }
+      return { text: blocks.join('\n\n') };
+    }
+
+    case 'stop':
+    case 'ok': {
+      const stopped = outboundPendingRepo.acknowledgeForVip(senderPhone, nowParts.dateTimeStr, 'VIP');
+      if (!stopped.length) {
+        return { text: '✅ Tidak ada pengingat berulang yang sedang aktif saat ini.' };
+      }
+      emitDataChange('outbound', 'whatsapp');
+      return {
+        text: `✅ *${stopped.length} pengingat berulang dihentikan!*`,
+      };
+    }
+
+    case 'gambar':
+    case 'img': {
+      if (!args) {
+        return {
+          text:
+            '🎨 *Generate Gambar AI*\n' +
+            '• `/gambar <deskripsi>` — Buat gambar untukmu sendiri\n' +
+            '• `/gambar ke pacar | <deskripsi> [| pesan]` — Buat gambar lalu kirim ke pasanganmu',
+        };
+      }
+      const toOwnerMatch = args.match(/^ke\s+([^|\s]+)\s*\|\s*([\s\S]+)$/i);
+      if (toOwnerMatch) {
+        const ownerNum = getOwnerNumber();
+        if (!ownerNum) return { text: '⚠️ Nomor pemilik bot belum dikonfigurasi.' };
+        const [promptPart, captionPart] = toOwnerMatch[2].split('|').map((s) => s.trim());
+        if (!promptPart) {
+          return { text: 'Format: `/gambar ke pacar | <deskripsi gambar> [| pesan]`' };
+        }
+        const img = await generateAiImage(promptPart);
+        const ownerCaption = captionPart
+          ? `💌 *Dari ${senderName}:*\n${captionPart}`
+          : `💌 *Gambar AI dari ${senderName}*`;
+        await sendWhatsAppImageToTarget(ownerNum, img.filePath, ownerCaption);
+        return {
+          text:
+            `🎨 *Gambar AI Berhasil Dibuat & Dikirim ke Pasanganmu!*\n` +
+            `${captionPart ? `• Pesan: *${captionPart}*\n` : ''}` +
+            `• Engine: _${img.provider}_\n\n` +
+            `_Berikut pratinjau gambar yang terkirim:_`,
+          imagePath: img.filePath,
+        };
+      }
+
+      const img = await generateAiImage(args);
+      return {
+        text: `🎨 *Gambar AI Selesai!*\n• Prompt: _${args}_\n• Engine: _${img.provider}_`,
+        imagePath: img.filePath,
+      };
+    }
+
+    case 'ingetin':
+    case 'kirim': {
+      const toOwner = cmd === 'kirim';
+      const parts = args.split('|').map((s) => s.trim());
+      if (parts.length < 2 || !parts[0] || !parts[1]) {
+        return {
+          text: toOwner
+            ? 'Format: `/kirim <sekarang|15m|harian|hari|YYYY-MM-DD> [HH:MM] | <pesan> [| interval_menit]`\nContoh: `/kirim sekarang | Jangan lupa makan ya!`'
+            : 'Format: `/ingetin <15m|harian|hari|YYYY-MM-DD> [HH:MM] | <pesan> [| interval_menit]`\nContoh: `/ingetin harian 06:30 | Minum vitamin`',
+        };
+      }
+      const tokens = parts[0].split(/\s+/).filter(Boolean);
+      const parsed = parseVipSlashSchedule(tokens[0], tokens[1] || '', now);
+      if (parsed.error) return { text: parsed.error };
+
+      const rawPesan = parts[1];
+      const interval = parts[2] ? Math.max(2, Math.min(180, Number(parts[2]) || 10)) : 10;
+      const repeatFlag = Boolean(parts[2]);
+
+      const ownerNum = getOwnerNumber();
+      if (toOwner && !ownerNum) return { text: '⚠️ Nomor pemilik bot belum dikonfigurasi.' };
+
+      const targetNomor = toOwner ? ownerNum : senderPhone;
+      const targetNama = toOwner ? 'Pemilik' : senderName;
+      const finalPesan = toOwner ? `💌 *Dari ${senderName}:*\n${rawPesan}` : rawPesan;
+
+      let mediaPath = '';
+      if (mediaBuffer && mediaType === 'image') {
+        mediaPath = saveMediaBuffer(OUTBOUND_UPLOADS_DIR, 'uploads/outbound', mediaBuffer, mimeType, fileName || 'vip');
+      }
+
+      if (parsed.mode === 'SEKARANG') {
+        const { triggerOutboundAlarmNow } = await import('./scheduler.js');
+        await triggerOutboundAlarmNow(
+          {
+            target_nama: targetNama,
+            target_nomor: targetNomor,
+            pesan: finalPesan,
+            repeat_until_ok: repeatFlag ? 1 : 0,
+            interval_menit: interval,
+            max_repeats: 20,
+            media_path: mediaPath,
+            created_by: senderPhone,
+          },
+          now
+        );
+        return {
+          text: toOwner
+            ? `✅ *${mediaPath ? 'Gambar & ' : ''}Pesan Terkirim ke Pasanganmu!*\n• Pesan: "${rawPesan}"${repeatFlag ? `\n• Ulang tiap *${interval} menit* sampai dibalas *"ok"*.` : ''}`
+            : `✅ *Pengingat Terkirim!*\n• Pesan: "${rawPesan}"`,
+        };
+      }
+
+      const saved = outboundAlarmRepo.create({
+        target_nama: targetNama,
+        target_nomor: targetNomor,
+        pesan: finalPesan,
+        mode: parsed.mode,
+        hari: parsed.hari,
+        tanggal: parsed.tanggal,
+        jam: parsed.jam,
+        repeat_until_ok: repeatFlag ? 1 : 0,
+        interval_menit: interval,
+        max_repeats: 20,
+        media_path: mediaPath,
+        created_by: senderPhone,
+      });
+      emitDataChange('outbound', 'whatsapp');
+      const whenLabel =
+        saved.mode === 'HARIAN'
+          ? `Setiap Hari pukul ${saved.jam} WIB`
+          : saved.mode === 'MINGGUAN'
+            ? `Setiap ${saved.hari} pukul ${saved.jam} WIB`
+            : `${saved.tanggal} pukul ${saved.jam} WIB`;
+      return {
+        text:
+          `✅ *Alarm ${toOwner ? 'ke Pasanganmu' : 'Untukmu'} Tersimpan!*\n` +
+          `• Pesan: "${rawPesan}"\n` +
+          `• Jadwal: ${whenLabel}\n` +
+          `• Pengulangan: ${saved.repeat_until_ok ? `Tiap ${saved.interval_menit}m sampai dibalas "ok"` : '1x pengingat'}`,
+      };
+    }
+
+    default:
+      return {
+        text: `🔒 Perintah \`/${cmd}\` khusus untuk pemilik bot.\n\nKetik \`/help\` untuk melihat daftar perintah yang bisa kamu gunakan (Chat AI, Generate Gambar, & Alarm/Pengingat).`,
+      };
+  }
+}
+
+export async function executeVipIntent({
+  result,
+  rawText = '',
+  senderPhone,
+  senderName = 'Pacar',
+  mediaBuffer = null,
+  mediaType = null,
+  mimeType = null,
+  fileName = null,
+  now = new Date(),
+}) {
+  const intent = String(result?.intent || 'VIP_CHAT').toUpperCase();
+  const payload = result?.payload || {};
+  const nowParts = getWibParts(now);
+
+  switch (intent) {
+    case 'VIP_BLOCKED_PRIVATE':
+      return {
+        text:
+          result?.reply ||
+          '🔒 Maaf ya, data itu bersifat pribadi milik pemilik bot sehingga tidak bisa diakses. Aku bisa bantu kamu ngobrol/tanya AI, buat gambar AI, atau pasang alarm/pengingat!',
+      };
+
+    case 'VIP_CEK_ALARM': {
+      return handleVipSlashCommand({ text: '/alarm', senderPhone, senderName, now });
+    }
+
+    case 'VIP_HAPUS_ALARM': {
+      const keyword = String(payload.kata_kunci || '').trim().toLowerCase();
+      const stoppedPending = outboundPendingRepo.acknowledgeForVip(senderPhone, nowParts.dateTimeStr, 'VIP');
+      const allVipAlarms = outboundAlarmRepo.listForVip(senderPhone);
+
+      let deletedCount = 0;
+      let blockedOwnerAlarm = false;
+      const deletedLabels = [];
+
+      if (keyword && !/^(?:aktif|yang aktif|sekarang|berulang)$/.test(keyword)) {
+        const matches = allVipAlarms.filter((a) => {
+          const hay = `${a.pesan} ${a.jam} ${a.hari || ''} ${a.tanggal || ''}`.toLowerCase();
+          return hay.includes(keyword);
+        });
+        for (const m of matches) {
+          if (m.created_by === senderPhone) {
+            if (outboundAlarmRepo.removeByVip(m.id, senderPhone)) {
+              deletedCount += 1;
+              deletedLabels.push(`"${m.pesan}" (${m.jam} WIB)`);
+            }
+          } else {
+            blockedOwnerAlarm = true;
+          }
+        }
+      }
+
+      if (stoppedPending.length || deletedCount > 0) {
+        emitDataChange('outbound', 'whatsapp');
+        const parts = [];
+        if (stoppedPending.length) parts.push(`• ${stoppedPending.length} pengingat berulang aktif dihentikan.`);
+        if (deletedCount > 0) parts.push(`• Jadwal dihapus: ${deletedLabels.join(', ')}.`);
+        if (blockedOwnerAlarm) {
+          parts.push('• _(Catatan: alarm yang dipasang pasanganmu tidak bisa dihapus, cukup balas "ok" saat berbunyi.)_');
+        }
+        return { text: `✅ *Alarm Diperbarui:*\n${parts.join('\n')}` };
+      }
+
+      if (blockedOwnerAlarm) {
+        return {
+          text: '🔒 Alarm tersebut dipasang oleh pasanganmu sehingga tidak bisa dihapus. Kamu tetap bisa membalas *"ok"* saat alarmnya berbunyi untuk menghentikannya.',
+        };
+      }
+
+      return {
+        text: keyword
+          ? `Tidak menemukan alarm buatanmu dengan kata kunci *"${keyword}"*. Ketik \`/alarm\` untuk melihat daftar alarmmu.`
+          : '✅ Tidak ada pengingat berulang yang sedang aktif. Untuk menghapus jadwal buatanmu, sebutkan jam/pesannya (misal: *"hapus alarm minum vitamin"*).',
+      };
+    }
+
+    case 'VIP_GENERATE_GAMBAR': {
+      const promptGambar = String(payload.prompt_gambar || rawText || '').trim();
+      if (!promptGambar) {
+        return { text: 'Sebutkan gambar apa yang ingin dibuat ya, contoh: *"Buatkan gambar kucing lucu pegang bunga"*.' };
+      }
+      const img = await generateAiImage(promptGambar);
+      if (payload.kirim_ke_owner) {
+        const ownerNum = getOwnerNumber();
+        if (!ownerNum) return { text: '⚠️ Nomor pemilik bot belum dikonfigurasi.' };
+        const caption = String(payload.isi_catatan || '').trim();
+        const ownerCaption = caption
+          ? `💌 *Dari ${senderName}:*\n${caption}`
+          : `💌 *Gambar AI dari ${senderName}*`;
+        await sendWhatsAppImageToTarget(ownerNum, img.filePath, ownerCaption);
+        return {
+          text:
+            `🎨 *Gambar AI Berhasil Dibuat & Dikirim ke Pasanganmu!*\n` +
+            `${caption ? `• Pesan: *${caption}*\n` : ''}` +
+            `• Engine: _${img.provider}_\n\n` +
+            `_Berikut pratinjau gambar yang terkirim:_`,
+          imagePath: img.filePath,
+        };
+      }
+      return {
+        text: `🎨 *Gambar AI Selesai!*\n• Deskripsi: _${promptGambar}_\n• Engine: _${img.provider}_`,
+        imagePath: img.filePath,
+      };
+    }
+
+    case 'VIP_ALARM_DIRI':
+    case 'VIP_ALARM_OWNER': {
+      const toOwner = intent === 'VIP_ALARM_OWNER';
+      const ownerNum = getOwnerNumber();
+      if (toOwner && !ownerNum) {
+        return { text: '⚠️ Nomor pemilik bot belum dikonfigurasi.' };
+      }
+
+      const rawPesan = String(payload.pesan || '').trim() || (mediaType === 'image' ? 'Foto untukmu' : 'Pengingat');
+      const finalPesan = toOwner ? `💌 *Dari ${senderName}:*\n${rawPesan}` : rawPesan;
+      const targetNomor = toOwner ? ownerNum : senderPhone;
+      const targetNama = toOwner ? 'Pemilik' : senderName;
+
+      let mediaPath = '';
+      if (mediaBuffer && mediaType === 'image') {
+        mediaPath = saveMediaBuffer(OUTBOUND_UPLOADS_DIR, 'uploads/outbound', mediaBuffer, mimeType, fileName || 'vip');
+      }
+
+      let mode = String(payload.mode_jadwal || '').trim().toUpperCase();
+      let tanggal = normalizeDateStr(payload.tanggal);
+      let hari = payload.hari ? normalizeHari(payload.hari) : null;
+      let jam = normalizeJam(payload.jam);
+
+      const menitTunda = Number(payload.menit_tunda);
+      if (Number.isFinite(menitTunda) && menitTunda >= 1 && menitTunda <= 1440) {
+        const target = addMinutesWib(Math.round(menitTunda), now);
+        mode = 'SEKALI';
+        tanggal = target.dateStr;
+        hari = target.hari;
+        jam = target.timeStr;
+      }
+
+      if (!['SEKARANG', 'SEKALI', 'HARIAN', 'MINGGUAN'].includes(mode)) {
+        mode = jam ? 'SEKALI' : toOwner ? 'SEKARANG' : 'SEKALI';
+      }
+
+      const repeatFlag = payload.ulang_sampai_ok === true || Number(payload.ulang_sampai_ok) === 1 ? 1 : 0;
+      const interval = Math.max(2, Math.min(180, Math.round(Number(payload.interval_menit) || 10)));
+      const maxRep = Math.max(1, Math.min(60, Math.round(Number(payload.maks_ulang) || 20)));
+
+      if (mode === 'SEKARANG') {
+        if (mediaPath && !repeatFlag) {
+          const resolved = resolveUploadPath(mediaPath);
+          await sendWhatsAppImageToTarget(targetNomor, resolved, finalPesan);
+          return {
+            text: `✅ *Gambar & Pesan Terkirim ke Pasanganmu!*\n• Pesan: "${rawPesan}"`,
+          };
+        }
+        const { triggerOutboundAlarmNow } = await import('./scheduler.js');
+        await triggerOutboundAlarmNow(
+          {
+            target_nama: targetNama,
+            target_nomor: targetNomor,
+            pesan: finalPesan,
+            repeat_until_ok: repeatFlag,
+            interval_menit: interval,
+            max_repeats: maxRep,
+            media_path: mediaPath,
+            created_by: senderPhone,
+          },
+          now
+        );
+        return {
+          text:
+            `✅ *${mediaPath ? 'Gambar & ' : ''}Pengingat Langsung Terkirim ${toOwner ? 'ke Pasanganmu' : ''}!*\n` +
+            `• Pesan: "${rawPesan}"` +
+            (repeatFlag ? `\n• Akan diulang tiap *${interval} menit* sampai dibalas *"ok"*.` : ''),
+        };
+      }
+
+      if (!jam) {
+        return {
+          text: 'Jam pengingatnya belum jelas nih. Coba sebutkan waktunya ya, contoh: *"Ingetin aku 15 menit lagi..."* atau *"jam 07:00"*!',
+        };
+      }
+
+      if (mode === 'SEKALI' && !tanggal) {
+        tanggal = jam <= nowParts.timeStr ? shiftDateStr(nowParts.dateStr, 1) : nowParts.dateStr;
+      }
+
+      const saved = outboundAlarmRepo.create({
+        target_nama: targetNama,
+        target_nomor: targetNomor,
+        pesan: finalPesan,
+        mode,
+        hari,
+        tanggal,
+        jam,
+        repeat_until_ok: repeatFlag,
+        interval_menit: interval,
+        max_repeats: maxRep,
+        media_path: mediaPath,
+        created_by: senderPhone,
+      });
+      emitDataChange('outbound', 'whatsapp');
+
+      const whenLabel =
+        saved.mode === 'HARIAN'
+          ? `Setiap Hari pukul ${saved.jam} WIB`
+          : saved.mode === 'MINGGUAN'
+            ? `Setiap ${saved.hari} pukul ${saved.jam} WIB`
+            : `${saved.hari}, ${saved.tanggal} pukul ${saved.jam} WIB`;
+
+      return {
+        text:
+          `✅ *Alarm ${toOwner ? 'untuk Pasanganmu' : 'Untukmu'} Dipasang!*\n` +
+          `• Pesan: "${rawPesan}"\n` +
+          `• Jadwal: ${whenLabel}\n` +
+          `• Pengulangan: ${saved.repeat_until_ok ? `Tiap ${saved.interval_menit} menit sampai dibalas "ok"` : '1x pengingat'}` +
+          (mediaPath ? '\n• Lampiran: Foto tersimpan' : ''),
+      };
+    }
+
+    case 'VIP_CHAT':
+    default: {
+      const replyText = String(result?.reply || '').trim() || 'Halo! Ada yang bisa aku bantu? Ketik `/help` untuk lihat fitur ya.';
+      return { text: replyText };
+    }
+  }
+}
+
+export async function handleVipMessageInput({
+  msgKey,
+  text = '',
+  mediaBuffer = null,
+  mediaType = null,
+  mimeType = null,
+  fileName = null,
+  now = new Date(),
+}) {
+  const vip = getVipProfile(msgKey);
+  if (!vip) return null; // Strict Silent Drop
+
+  // 1. Check active repeating alarm "ok" reply FIRST when no media attached
+  if (!mediaType && text) {
+    const okOutcome = handleTargetOkReply(msgKey, text, now);
+    if (okOutcome) {
+      return {
+        text: okOutcome.targetReply,
+        notifyOwner: okOutcome.notifyOwner,
+        ownerReport: okOutcome.ownerReport,
+        targetNama: okOutcome.targetNama,
+        targetPhone: okOutcome.targetPhone,
+      };
+    }
+  }
+
+  // 2. Sandboxed VIP slash commands (0ms)
+  if (String(text || '').trim().startsWith('/')) {
+    return handleVipSlashCommand({
+      text,
+      senderPhone: vip.phone,
+      senderName: vip.nama,
+      mediaBuffer,
+      mediaType,
+      mimeType,
+      fileName,
+      now,
+    });
+  }
+
+  // 3. Sandboxed VIP fast-path + AI (Zero access to owner DB!)
+  const analysis = await analyzeVipMessage({
+    text,
+    mediaBuffer,
+    mimeType,
+    fileName,
+    senderName: vip.nama,
+    now,
+  });
+
+  return executeVipIntent({
+    result: analysis,
+    rawText: analysis.transcript || text,
+    senderPhone: vip.phone,
+    senderName: vip.nama,
+    mediaBuffer,
+    mediaType,
+    mimeType,
+    fileName,
+    now,
+  });
+}
+
+async function processVipMessage(rawMsg) {
+  const extracted = extractMessagePayload(rawMsg);
+  if (!extracted) return;
+
+  const replyJid = rawMsg.key.remoteJid;
+  let mediaBuffer = null;
+
   try {
-    await sendDualNotification(
-      `✅ Konfirmasi Alarm: ${outcome.targetNama}`,
-      outcome.ownerReport,
-      '/#jadwal',
-      { recordForSnooze: false, tag: `outbound-ack-${outcome.targetPhone}-${Date.now()}` }
-    );
+    if (extracted.mediaType) {
+      const unwrappedForDownload = {
+        ...rawMsg,
+        message: extracted.content,
+      };
+      mediaBuffer = await downloadMediaMessage(
+        unwrappedForDownload,
+        'buffer',
+        {},
+        {
+          logger: baileysLogger,
+          reuploadRequest: sock.updateMediaMessage,
+        }
+      );
+    }
+
+    const outcome = await handleVipMessageInput({
+      msgKey: rawMsg.key,
+      text: extracted.text,
+      mediaBuffer,
+      mediaType: extracted.mediaType,
+      mimeType: extracted.mimeType,
+      fileName: extracted.fileName,
+    });
+    if (!outcome) return;
+
+    if (outcome.imagePath) {
+      const imgBuf = fs.readFileSync(outcome.imagePath);
+      await sock.sendMessage(
+        replyJid,
+        { image: imgBuf, caption: outcome.text || '' },
+        { quoted: rawMsg }
+      );
+    } else if (outcome.text) {
+      await sock.sendMessage(replyJid, { text: outcome.text }, { quoted: rawMsg });
+    }
+
+    if (outcome.notifyOwner && outcome.ownerReport) {
+      await sendDualNotification(
+        `✅ Konfirmasi Alarm: ${outcome.targetNama || 'VIP'}`,
+        outcome.ownerReport,
+        '/#jadwal',
+        { recordForSnooze: false, tag: `outbound-ack-${outcome.targetPhone || 'vip'}-${Date.now()}` }
+      ).catch(() => {});
+    }
   } catch (err) {
-    console.error('[WhatsApp] Failed sending owner ack report:', err?.message || err);
+    console.error('[WhatsApp-VIP] Error handling VIP message:', err);
+    try {
+      await sock.sendMessage(
+        replyJid,
+        { text: `⚠️ Maaf ya, terjadi kendala saat memproses pesanmu: ${err?.message || 'Kesalahan internal'}` },
+        { quoted: rawMsg }
+      );
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -1518,6 +2186,47 @@ export function tryAcknowledgePendingPresensi(text, now = new Date()) {
   const names = acked.map((a) => `*${a.nama}* (${a.jam_awal} WIB)`).join(', ');
   return {
     text: `✅ *Presensi Dikonfirmasi!*\nPengingat berulang untuk ${names} sudah dihentikan. Semangat kuliahnya!`,
+  };
+}
+
+/**
+ * 0ms instant acknowledgment when the Owner replies "ok" to a repeating alarm sent TO the owner by a VIP partner.
+ */
+export function tryAcknowledgeOwnerOutboundPending(text, now = new Date()) {
+  const clean = String(text || '').trim();
+  if (!clean || (!PRESENSI_OK_RE.test(clean) && !TARGET_OK_RE.test(clean))) return null;
+
+  const ownerNum = getOwnerNumber();
+  if (!ownerNum) return null;
+
+  const active = outboundPendingRepo.listActiveByPhone(ownerNum);
+  if (!active.length) return null;
+
+  const nowParts = getWibParts(now);
+  const acked = outboundPendingRepo.acknowledgeByPhone(ownerNum, nowParts.dateTimeStr, 'OWNER');
+  if (!acked.length) return null;
+
+  emitDataChange('outbound', 'whatsapp');
+
+  const byCreator = new Map();
+  for (const row of acked) {
+    if (row.created_by && row.created_by !== 'OWNER' && row.created_by !== ownerNum) {
+      const list = byCreator.get(row.created_by) || [];
+      list.push(row.pesan);
+      byCreator.set(row.created_by, list);
+    }
+  }
+
+  const notifyCreators = [...byCreator.entries()].map(([phone, msgs]) => ({
+    phone,
+    text:
+      `✅ *Pasanganmu Sudah Membalas "ok"!*\n` +
+      `Pengingat berulang (${msgs.map((m) => `"${m.replace(/^💌\s*\*Dari [^:*]+:\*\s*\n?/i, '').trim()}"`).join(', ')}) sudah dihentikan otomatis (${nowParts.timeStr} WIB).`,
+  }));
+
+  return {
+    text: `✅ *Pengingat Dikonfirmasi!*\n${acked.length} pengingat berulang yang dikirim ke nomormu sudah dihentikan.`,
+    notifyCreators,
   };
 }
 
@@ -1558,9 +2267,24 @@ async function processAllowedMessage(rawMsg) {
       return;
     }
 
-    // 0ms Instant "ok" acknowledgment for active repeating presensi reminders
+    // 0ms Instant "ok" acknowledgment for active repeating presensi reminders & VIP alarms targeting owner
     if (!outcome && !extracted.mediaType) {
-      outcome = tryAcknowledgePendingPresensi(extracted.text);
+      const presensiAck = tryAcknowledgePendingPresensi(extracted.text);
+      const ownerOutAck = tryAcknowledgeOwnerOutboundPending(extracted.text);
+      if (ownerOutAck?.notifyCreators?.length) {
+        for (const c of ownerOutAck.notifyCreators) {
+          sendWhatsAppToTarget(c.phone, c.text).catch((err) => {
+            console.error('[WhatsApp] Failed notifying VIP creator of owner OK:', err?.message || err);
+          });
+        }
+      }
+      if (presensiAck && ownerOutAck) {
+        outcome = { text: `${presensiAck.text}\n\n${ownerOutAck.text}` };
+      } else if (presensiAck) {
+        outcome = presensiAck;
+      } else if (ownerOutAck) {
+        outcome = { text: ownerOutAck.text };
+      }
     }
 
     if (!outcome) {
@@ -1739,6 +2463,14 @@ export async function initWhatsApp() {
         if (isAllowedSender(msg.key)) {
           processAllowedMessage(msg).catch((err) => {
             console.error('[WhatsApp] Uncaught message handler error:', err);
+          });
+          continue;
+        }
+
+        // SANDBOXED VIP PARTNER MODE (AI Chat, Image Gen, Self/Owner Alarms — ZERO access to owner private data)
+        if (isVipSender(msg.key)) {
+          processVipMessage(msg).catch((err) => {
+            console.error('[WhatsApp-VIP] Uncaught VIP handler error:', err);
           });
           continue;
         }

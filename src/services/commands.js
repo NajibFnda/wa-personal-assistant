@@ -153,8 +153,9 @@ function buildHelpText() {
     '• `/ring [detik]` — Tes dering keras HP (`ntfy` Urgent + `[ALARM-RING]`)',
     '• `/ntfy` — Lihat topik rahasia & cara pasang aplikasi `ntfy`',
     '',
-    '📤 *Alarm & Gambar ke Nomor Lain*',
+    '📤 *Alarm, Gambar & Akses VIP Bot*',
     '• `/kontak` atau `/kontak <nama> <nomor>` — Lihat/simpan kontak tujuan',
+    '• `/vip` atau `/vip <kontak/no> <on|off>` — Atur izin Mode Pacar VIP Terbatas',
     '• `/kirim` — Lihat daftar alarm ke nomor lain & antrean aktif',
     '• `/kirim <kontak/no> <sekarang|harian|hari|YYYY-MM-DD> [HH:MM] | <pesan> [| interval_m]` _(bisa lampirkan foto)_',
     '• `/stopkirim [kontak/no]` — Hentikan pengingat berulang ke nomor lain',
@@ -1069,7 +1070,10 @@ export async function handleSlashCommand({
             text: '📇 Belum ada kontak tujuan tersimpan.\nSimpan dengan `/kontak pacar 08123456789` atau lewat Web Dashboard.',
           };
         }
-        const lines = list.map((c, i) => `${i + 1}. *${c.nama}* — \`${c.nomor}\`${c.catatan ? ` _(${c.catatan})_` : ''}`);
+        const lines = list.map(
+          (c, i) =>
+            `${i + 1}. *${c.nama}* — \`${c.nomor}\`${Number(c.can_use_bot) === 1 ? ' *[VIP Bot]*' : ''}${c.catatan ? ` _(${c.catatan})_` : ''}`
+        );
         return { text: `📇 *Daftar Kontak Tujuan (${list.length}):*\n\n${lines.join('\n')}` };
       }
 
@@ -1081,6 +1085,62 @@ export async function handleSlashCommand({
       emitDataChange('outbound', 'whatsapp');
       return {
         text: `✅ *Kontak Tersimpan:*\n• Nama: *${saved.nama}*\n• Nomor WA: \`${saved.nomor}\``,
+      };
+    }
+
+    case 'vip': {
+      if (!args) {
+        const vips = contactRepo.listVip();
+        const envVips = [process.env.NOMOR_PACAR, process.env.VIP_NUMBERS]
+          .filter(Boolean)
+          .join(',')
+          .split(',')
+          .map((s) => normalizeWaPhone(s))
+          .filter(Boolean);
+        const lines = vips.map((c, i) => `${i + 1}. *${c.nama}* (\`${c.nomor}\`) — _Aktif via Kontak_`);
+        for (const num of envVips) {
+          if (!vips.some((v) => v.nomor === num)) {
+            lines.push(`${lines.length + 1}. \`${num}\` — _Aktif via .env (NOMOR_PACAR)_`);
+          }
+        }
+        if (!lines.length) {
+          return {
+            text:
+              '🛡️ *Akses Bot VIP Terbatas (Kosong)*\nBelum ada kontak yang diberi akses bot VIP.\n\nAktifkan dengan: `/vip pacar on`\nMatikan dengan: `/vip pacar off`',
+          };
+        }
+        return {
+          text:
+            `🛡️ *Daftar Pengguna Bot VIP Terbatas (${lines.length}):*\n\n${lines.join('\n')}\n\n` +
+            `_Pengguna VIP hanya bisa chat AI, buat gambar AI, dan pasang alarm (diri sendiri / ke kamu). Seluruh data pribadimu tetap terkunci._\n` +
+            `Ubah izin: \`/vip <kontak/nomor> on|off\``,
+        };
+      }
+
+      const vMatch = args.match(/^(.+?)\s+(on|off|aktif|nonaktif|ya|tidak|1|0)$/i);
+      if (!vMatch) {
+        return {
+          text: 'Format: `/vip <nama kontak / nomor> <on|off>`\nContoh: `/vip pacar on` atau `/vip pacar off`',
+        };
+      }
+      const targetQuery = vMatch[1].trim();
+      const enable = /^(?:on|aktif|ya|1)$/i.test(vMatch[2].trim());
+      let updated = contactRepo.setVipAccess(targetQuery, enable);
+      if (!updated) {
+        const cleanNum = normalizeWaPhone(targetQuery);
+        if (cleanNum) {
+          updated = contactRepo.upsert({ nama: cleanNum, nomor: cleanNum, can_use_bot: enable ? 1 : 0 });
+        } else {
+          return {
+            text: `Kontak *"${targetQuery}"* belum ditemukan. Simpan dulu dengan \`/kontak ${targetQuery} 0812xxxxxxxx\`.`,
+          };
+        }
+      }
+      emitDataChange('outbound', 'whatsapp');
+      return {
+        text: enable
+          ? `✅ *Akses Bot VIP Diaktifkan!*\n• Pengguna: *${updated.nama}* (\`${updated.nomor}\`)\n• Izin: Chat AI, Generate Gambar AI, Alarm Diri Sendiri & Kirim Alarm ke Kamu.\n• Privasi: Seluruh data pribadimu (Keuangan, Memori, Wishlist, Vault, Jadwal, Tugas) tetap 100% terkunci.`
+          : `🔒 *Akses Bot VIP Dimatikan!*\n• Pengguna: *${updated.nama}* (\`${updated.nomor}\`) kini kembali dibatasi hanya untuk membalas "ok" saat ada alarm aktif.`,
       };
     }
 

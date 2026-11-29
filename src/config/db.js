@@ -252,6 +252,9 @@ ensureColumn('quick_reminders', 'ring_loud', 'INTEGER DEFAULT 0');
 ensureColumn('presensi_pending', 'ring_loud', 'INTEGER DEFAULT 0');
 ensureColumn('outbound_alarms', 'media_path', "TEXT DEFAULT ''");
 ensureColumn('outbound_pending', 'media_path', "TEXT DEFAULT ''");
+ensureColumn('target_contacts', 'can_use_bot', 'INTEGER DEFAULT 0');
+ensureColumn('outbound_alarms', 'created_by', "TEXT DEFAULT 'OWNER'");
+ensureColumn('outbound_pending', 'created_by', "TEXT DEFAULT 'OWNER'");
 ensureColumn('memori_pacar', 'deskripsi', "TEXT DEFAULT ''");
 ensureColumn('momen_wishlist', 'notif_days', "TEXT DEFAULT ''");
 ensureColumn('momen_wishlist', 'notif_jam', "TEXT DEFAULT ''");
@@ -2216,19 +2219,55 @@ export const contactRepo = {
     return null;
   },
 
-  upsert({ nama, nomor, catatan = '' }) {
+  upsert({ nama, nomor, catatan = '', can_use_bot }) {
     const cleanNama = String(nama || '').trim();
     const cleanNomor = normalizeWaPhone(nomor);
     if (!cleanNama) throw new Error('Nama kontak wajib diisi.');
     if (!cleanNomor) throw new Error('Nomor WhatsApp tidak valid (gunakan format 08... atau 628...).');
+    const existing = db.prepare('SELECT * FROM target_contacts WHERE nomor = ?').get(cleanNomor);
+    const vipFlag =
+      can_use_bot !== undefined && can_use_bot !== null && can_use_bot !== ''
+        ? can_use_bot === true || Number(can_use_bot) === 1
+          ? 1
+          : 0
+        : existing
+          ? Number(existing.can_use_bot) || 0
+          : 0;
     db.prepare(`
-      INSERT INTO target_contacts (nama, nomor, catatan)
-      VALUES (?, ?, ?)
+      INSERT INTO target_contacts (nama, nomor, catatan, can_use_bot)
+      VALUES (?, ?, ?, ?)
       ON CONFLICT(nomor) DO UPDATE SET
         nama = excluded.nama,
-        catatan = excluded.catatan
-    `).run(cleanNama, cleanNomor, String(catatan || '').trim());
+        catatan = excluded.catatan,
+        can_use_bot = excluded.can_use_bot
+    `).run(cleanNama, cleanNomor, String(catatan || '').trim(), vipFlag);
     return db.prepare('SELECT * FROM target_contacts WHERE nomor = ?').get(cleanNomor);
+  },
+
+  setVipAccess(idOrQuery, enabled) {
+    const asNum = Number(idOrQuery);
+    const target =
+      Number.isInteger(asNum) && asNum > 0 && String(idOrQuery).trim() === String(asNum)
+        ? this.getById(asNum)
+        : this.findByNameOrNumber(idOrQuery);
+    if (!target) return null;
+    const flag = enabled === true || Number(enabled) === 1 ? 1 : 0;
+    db.prepare('UPDATE target_contacts SET can_use_bot = ? WHERE id = ?').run(flag, target.id);
+    return this.getById(target.id);
+  },
+
+  listVip() {
+    return db
+      .prepare('SELECT * FROM target_contacts WHERE can_use_bot = 1 ORDER BY lower(nama) ASC, id ASC')
+      .all();
+  },
+
+  findVipByPhone(nomor) {
+    const clean = normalizeWaPhone(nomor);
+    if (!clean) return null;
+    return db
+      .prepare('SELECT * FROM target_contacts WHERE nomor = ? AND can_use_bot = 1')
+      .get(clean) || null;
   },
 
   remove(id) {
@@ -2264,6 +2303,7 @@ export const outboundAlarmRepo = {
     max_repeats = 20,
     aktif = 1,
     media_path = '',
+    created_by = 'OWNER',
   }) {
     const cleanNomor = normalizeWaPhone(target_nomor);
     const cleanPesan = String(pesan || '').trim();
@@ -2300,12 +2340,13 @@ export const outboundAlarmRepo = {
     const maxRep = Number.isFinite(rawMax) ? Math.max(1, Math.min(60, Math.round(rawMax))) : 20;
     const aktifFlag = aktif === false || Number(aktif) === 0 ? 0 : 1;
     const cleanMedia = String(media_path || '').trim();
+    const cleanCreator = String(created_by || 'OWNER').trim() || 'OWNER';
 
     const res = db
       .prepare(
         `INSERT INTO outbound_alarms
-          (target_nama, target_nomor, pesan, mode, hari, tanggal, jam, repeat_until_ok, interval_menit, max_repeats, aktif, media_path)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          (target_nama, target_nomor, pesan, mode, hari, tanggal, jam, repeat_until_ok, interval_menit, max_repeats, aktif, media_path, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         cleanNama,
@@ -2319,7 +2360,8 @@ export const outboundAlarmRepo = {
         interval,
         maxRep,
         aktifFlag,
-        cleanMedia
+        cleanMedia,
+        cleanCreator
       );
     return this.getById(res.lastInsertRowid);
   },
@@ -2409,6 +2451,25 @@ export const outboundAlarmRepo = {
     return res.changes > 0;
   },
 
+  listForVip(vipPhone) {
+    const clean = normalizeWaPhone(vipPhone);
+    if (!clean) return [];
+    return db
+      .prepare(
+        'SELECT * FROM outbound_alarms WHERE aktif = 1 AND (target_nomor = ? OR created_by = ?) ORDER BY jam ASC, id DESC'
+      )
+      .all(clean, clean);
+  },
+
+  removeByVip(id, vipPhone) {
+    const clean = normalizeWaPhone(vipPhone);
+    if (!clean) return false;
+    const res = db
+      .prepare('DELETE FROM outbound_alarms WHERE id = ? AND created_by = ?')
+      .run(Number(id), clean);
+    return res.changes > 0;
+  },
+
   getDueAlarms(hari, tanggal, jam) {
     const rows = db
       .prepare('SELECT * FROM outbound_alarms WHERE aktif = 1 AND jam = ? ORDER BY id ASC')
@@ -2442,6 +2503,16 @@ export const outboundPendingRepo = {
       .all(clean);
   },
 
+  listActiveForVip(vipPhone) {
+    const clean = normalizeWaPhone(vipPhone);
+    if (!clean) return [];
+    return db
+      .prepare(
+        'SELECT * FROM outbound_pending WHERE acknowledged = 0 AND (target_nomor = ? OR created_by = ?) ORDER BY id ASC'
+      )
+      .all(clean, clean);
+  },
+
   getById(id) {
     return db.prepare('SELECT * FROM outbound_pending WHERE id = ?').get(Number(id));
   },
@@ -2457,6 +2528,7 @@ export const outboundPendingRepo = {
     max_repeats = 20,
     next_trigger_at,
     media_path = '',
+    created_by = 'OWNER',
   }) {
     const cleanNomor = normalizeWaPhone(target_nomor);
     const cleanPesan = String(pesan || '').trim();
@@ -2465,6 +2537,7 @@ export const outboundPendingRepo = {
     const cleanNext = normalizeDeadline(next_trigger_at);
     const interval = Math.max(2, Math.min(180, Math.round(Number(interval_menit) || 10)));
     const maxRep = Math.max(1, Math.min(60, Math.round(Number(max_repeats) || 20)));
+    const cleanCreator = String(created_by || 'OWNER').trim() || 'OWNER';
     if (!cleanNomor || !cleanPesan || !cleanNext) {
       throw new Error('Data antrean alarm nomor lain tidak valid.');
     }
@@ -2479,8 +2552,8 @@ export const outboundPendingRepo = {
     const res = db
       .prepare(
         `INSERT INTO outbound_pending
-          (alarm_id, target_nama, target_nomor, pesan, tanggal, jam_awal, interval_menit, max_repeats, next_trigger_at, repeat_count, acknowledged, media_path)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)`
+          (alarm_id, target_nama, target_nomor, pesan, tanggal, jam_awal, interval_menit, max_repeats, next_trigger_at, repeat_count, acknowledged, media_path, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)`
       )
       .run(
         alarm_id ? Number(alarm_id) : null,
@@ -2492,7 +2565,8 @@ export const outboundPendingRepo = {
         interval,
         maxRep,
         cleanNext,
-        String(media_path || '').trim()
+        String(media_path || '').trim(),
+        cleanCreator
       );
     return this.getById(res.lastInsertRowid);
   },
@@ -2532,6 +2606,16 @@ export const outboundPendingRepo = {
     db.prepare(
       'UPDATE outbound_pending SET acknowledged = 1, acknowledged_by = ?, acknowledged_at = ? WHERE acknowledged = 0 AND target_nomor = ?'
     ).run(String(ackBy || 'TARGET'), String(ackAt || ''), clean);
+    return active;
+  },
+
+  acknowledgeForVip(vipPhone, ackAt = getWibParts().dateTimeStr, ackBy = 'VIP') {
+    const active = this.listActiveForVip(vipPhone);
+    if (!active.length) return [];
+    const clean = normalizeWaPhone(vipPhone);
+    db.prepare(
+      'UPDATE outbound_pending SET acknowledged = 1, acknowledged_by = ?, acknowledged_at = ? WHERE acknowledged = 0 AND (target_nomor = ? OR created_by = ?)'
+    ).run(String(ackBy || 'VIP'), String(ackAt || ''), clean, clean);
     return active;
   },
 

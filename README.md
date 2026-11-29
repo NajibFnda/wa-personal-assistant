@@ -10,9 +10,10 @@ Asisten pribadi multimodal 24/7 berbasis **WhatsApp Bot (`@whiskeysockets/bailey
   1. **0ms Slash Commands & Local Fast-Path** — perintah deterministik diproses instan tanpa latensi jaringan.
   2. **Groq Primary + Whisper STT** — respon super cepat (`< 1 detik`) dan transkripsi Voice Note akurat (`whisper-large-v3-turbo`).
   3. **Google Gemini (`gemini-3.8-flash`)** — multimodal native (PDF, gambar/struk/KRS, teks) dengan hedged fallback chain otomatis & pencatatan telemetri ke SQLite.
-- **Zero-Leak Single-User Security:**
-  - Strict whitelist hanya untuk `NOMOR_UTAMA` (`fromMe === false`); seluruh pesan grup, broadcast, newsletter, dan nomor asing langsung diabaikan (*Silent Drop*).
-  - Pengecualian sempit *zero-leak* hanya aktif untuk menerima balasan `"ok"` dari nomor tujuan yang sedang memiliki alarm aktif (`outbound_pending`), tanpa pernah membuka akses AI atau data pribadi pemilik.
+- **Zero-Leak Single-User Security + Mode Pacar VIP Terbatas:**
+  - Strict whitelist utama hanya untuk `NOMOR_UTAMA` (`fromMe === false`); seluruh pesan grup, broadcast, newsletter, dan nomor asing langsung diabaikan (*Silent Drop*).
+  - **Mode Pacar VIP Terbatas (Opsional via `/vip <kontak> on`, Dashboard, atau `NOMOR_PACAR`):** Pasanganmu bisa chat AI (teks/foto/PDF/Voice Note), generate gambar AI, serta memasang alarm/pengingat untuk dirinya sendiri maupun kirim ke nomormu — dengan sandbox terisolasi yang **100% mengunci** seluruh data pribadimu (Keuangan, Vault, Memori & Wishlist, Jadwal Kuliah, Tugas, Catatan, Backup).
+  - Pengecualian sempit *zero-leak* tetap aktif untuk menerima balasan `"ok"` dari nomor tujuan alarm aktif (`outbound_pending`), tanpa pernah membuka akses AI bagi nomor non-VIP.
   - Opsional kunci akses Web Dashboard dengan `WEB_PIN` (`HttpOnly` cookie) + **Security Audit Logs** (IP, perkiraan lokasi, perangkat, dan notifikasi WA saat PIN salah).
 - **Web Dashboard PWA (macOS Sonoma Light & Dark Mode):**
   - Desain bersih ala **macOS Sonoma** lengkap dengan toggle **Mode Terang / Gelap** di top bar (persisten via `localStorage`).
@@ -211,10 +212,10 @@ pm2 startup
 
 ## Pengujian Otomatis
 
-Seluruh 14 suite pengujian berjalan pada database SQLite sementara yang terisolasi (tidak menyentuh `assistant.db` produksi):
+Seluruh 15 suite pengujian berjalan pada database SQLite sementara yang terisolasi (tidak menyentuh `assistant.db` produksi):
 
 ```bash
 npm test
 ```
 
-Mencakup pengujian Strict Whitelist & Silent Drop, Jadwal/Presensi berulang 20m & pemisahan Alarm Biasa, Tugas Anti-SKS, Memori & Wishlist/Momen, Morning Briefing/Vault/Keuangan/Backup, SSE & `WEB_PIN`, Slash Commands, Power Features (Budget/CSV/Habits/Focus/Spotlight), Study Notes/AI Telemetry/Smart Date & Gift/Calendar `.ics`, Zero-Emoji Frontend Policy, Dering Keras (`ntfy` Priority 5 + `[ALARM-RING]`), Alarm & Kirim Gambar ke Nomor Lain (*repeat-until-ok* & Zero-Leak), serta rantai AI Image Generator multi-provider (Cloudflare Workers AI FLUX → Hugging Face Router → Pollinations `model=flux`).
+Mencakup pengujian Strict Whitelist & Silent Drop, Jadwal/Presensi berulang 20m & pemisahan Alarm Biasa, Tugas Anti-SKS, Memori & Wishlist/Momen, Morning Briefing/Vault/Keuangan/Backup, SSE & `WEB_PIN`, Slash Commands, Power Features (Budget/CSV/Habits/Focus/Spotlight), Study Notes/AI Telemetry/Smart Date & Gift/Calendar `.ics`, Zero-Emoji Frontend Policy, Dering Keras (`ntfy` Priority 5 + `[ALARM-RING]`), Alarm & Kirim Gambar ke Nomor Lain (*repeat-until-ok* & Zero-Leak), rantai AI Image Generator multi-provider (Cloudflare Workers AI FLUX → Hugging Face Router → Pollinations `model=flux`), serta **Mode Pacar VIP Terbatas** (Zero-Leak sandbox, self/owner alarms, bidirectional `"ok"`, & toggle `/vip`).

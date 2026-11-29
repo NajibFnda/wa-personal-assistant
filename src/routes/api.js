@@ -1156,6 +1156,21 @@ router.post('/contacts', (req, res) => {
   }
 });
 
+router.patch('/contacts/:id', (req, res) => {
+  try {
+    const body = req.body || {};
+    if (body.can_use_bot === undefined) {
+      return res.status(400).json({ error: 'Field can_use_bot wajib diisi.' });
+    }
+    const updated = contactRepo.setVipAccess(req.params.id, body.can_use_bot);
+    if (!updated) return res.status(404).json({ error: 'Kontak tidak ditemukan.' });
+    emitDataChange('outbound', 'api');
+    return res.json(updated);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
 router.delete('/contacts/:id', (req, res) => {
   const deleted = contactRepo.remove(req.params.id);
   if (!deleted) return res.status(404).json({ error: 'Kontak tidak ditemukan.' });

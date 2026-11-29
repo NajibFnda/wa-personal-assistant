@@ -1152,6 +1152,11 @@ function renderOutboundAlarms() {
         <td>
           <strong>${escapeHtml(a.target_nama)}</strong>
           <div class="text-xs muted mono">${escapeHtml(a.target_nomor)}</div>
+          ${
+            a.created_by && a.created_by !== 'OWNER'
+              ? '<span class="badge badge-info" style="margin-top:4px;display:inline-flex;align-items:center;gap:4px;"><i data-lucide="shield-check" class="icon-12"></i>Dibuat via VIP</span>'
+              : ''
+          }
         </td>
         <td style="max-width:260px;">
           <div style="display:flex;align-items:center;gap:8px;">
@@ -1274,18 +1279,55 @@ function renderContactsList() {
   }
   wrap.innerHTML = state.outboundContacts
     .map(
-      (c) => `
+      (c) => {
+        const isVip = Number(c.can_use_bot) === 1;
+        return `
       <div class="mini-item">
         <div>
-          <div class="fw-600 text-sm">${escapeHtml(c.nama)}</div>
-          <div class="text-xs muted mono">${escapeHtml(c.nomor)}${c.catatan ? ` • ${escapeHtml(c.catatan)}` : ''}</div>
+          <div class="fw-600 text-sm" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span>${escapeHtml(c.nama)}</span>
+            ${
+              isVip
+                ? '<span class="badge badge-success" style="font-size:10px;display:inline-flex;align-items:center;gap:4px;"><i data-lucide="shield-check" class="icon-12"></i>VIP Bot</span>'
+                : ''
+            }
+          </div>
+          <div class="text-xs muted mono">${escapeHtml(c.nomor)}${c.catatan ? ` - ${escapeHtml(c.catatan)}` : ''}</div>
         </div>
-        <button class="icon-btn danger" type="button" data-del-contact="${c.id}" title="Hapus Kontak" aria-label="Hapus Kontak">
-          <i data-lucide="trash-2" class="icon-14"></i>
-        </button>
-      </div>`
+        <div style="display:flex;align-items:center;gap:10px;">
+          <label class="switch" title="Izinkan kontak ini memakai Bot WA (Mode VIP Terbatas)">
+            <input type="checkbox" ${isVip ? 'checked' : ''} data-toggle-vip="${c.id}" />
+            <span class="slider"></span>
+          </label>
+          <button class="icon-btn danger" type="button" data-del-contact="${c.id}" title="Hapus Kontak" aria-label="Hapus Kontak">
+            <i data-lucide="trash-2" class="icon-14"></i>
+          </button>
+        </div>
+      </div>`;
+      }
     )
     .join('');
+
+  wrap.querySelectorAll('[data-toggle-vip]').forEach((cb) => {
+    cb.addEventListener('change', async () => {
+      try {
+        await api(`/api/contacts/${cb.dataset.toggleVip}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ can_use_bot: cb.checked ? 1 : 0 }),
+        });
+        toast(
+          cb.checked
+            ? 'Akses Bot VIP Terbatas diaktifkan untuk kontak ini.'
+            : 'Akses Bot VIP dinonaktifkan.',
+          'success'
+        );
+        loadOutbound();
+      } catch (err) {
+        cb.checked = !cb.checked;
+        toast(err.message, 'error');
+      }
+    });
+  });
 
   wrap.querySelectorAll('[data-del-contact]').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -3345,6 +3387,7 @@ function bindFormsAndActions() {
           nama: $('#contact-nama').value.trim(),
           nomor: $('#contact-nomor').value.trim(),
           catatan: $('#contact-catatan').value.trim(),
+          can_use_bot: $('#contact-vip')?.checked ? 1 : 0,
         }),
       });
       $('#form-contact').reset();

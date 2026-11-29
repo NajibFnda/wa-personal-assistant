@@ -13,6 +13,7 @@ import {
 } from '../config/db.js';
 import {
   HARI_ID,
+  addMinutesWib,
   getWibParts,
   normalizeDateStr,
   normalizeHari,
@@ -2724,4 +2725,503 @@ export async function generateAiImage(
   }
 
   throw lastError || new Error('Semua engine pembuat gambar AI sedang tidak tersedia. Coba lagi sebentar.');
+}
+
+/* ==================== SANDBOXED VIP PARTNER MODE (ZERO-LEAK AI & FAST-PATH) ==================== */
+
+const VIP_INTENTS = [
+  'VIP_CHAT',
+  'VIP_ALARM_DIRI',
+  'VIP_ALARM_OWNER',
+  'VIP_CEK_ALARM',
+  'VIP_HAPUS_ALARM',
+  'VIP_GENERATE_GAMBAR',
+  'VIP_BLOCKED_PRIVATE',
+];
+
+const VIP_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    intent: {
+      type: Type.STRING,
+      enum: VIP_INTENTS,
+    },
+    reply: { type: Type.STRING },
+    payload: {
+      type: Type.OBJECT,
+      properties: {
+        pesan: { type: Type.STRING },
+        mode_jadwal: { type: Type.STRING },
+        hari: { type: Type.STRING },
+        tanggal: { type: Type.STRING },
+        jam: { type: Type.STRING },
+        menit_tunda: { type: Type.NUMBER },
+        ulang_sampai_ok: { type: Type.BOOLEAN },
+        interval_menit: { type: Type.NUMBER },
+        maks_ulang: { type: Type.NUMBER },
+        kata_kunci: { type: Type.STRING },
+        prompt_gambar: { type: Type.STRING },
+        kirim_ke_owner: { type: Type.BOOLEAN },
+        isi_catatan: { type: Type.STRING },
+      },
+    },
+  },
+  required: ['intent', 'reply'],
+};
+
+const VIP_GROQ_JSON_HINT = `
+Balas HANYA dalam JSON valid (tanpa markdown code fence) dengan format:
+{
+  "intent": "${VIP_INTENTS.join('|')}",
+  "reply": "Balasan ramah bahasa Indonesia untuk pengguna VIP",
+  "payload": {
+    "pesan": "isi pesan alarm/pengingat",
+    "mode_jadwal": "SEKARANG|SEKALI|HARIAN|MINGGUAN",
+    "hari": "Senin|Selasa|Rabu|Kamis|Jumat|Sabtu|Minggu",
+    "tanggal": "YYYY-MM-DD",
+    "jam": "HH:MM",
+    "menit_tunda": 15,
+    "ulang_sampai_ok": false,
+    "interval_menit": 10,
+    "maks_ulang": 20,
+    "kata_kunci": "kata kunci alarm yang mau dihapus",
+    "prompt_gambar": "deskripsi gambar AI",
+    "kirim_ke_owner": false,
+    "isi_catatan": "caption gambar yang dikirim ke pasangan"
+  }
+}`;
+
+const VIP_OWNER_ALIAS_PATTERN =
+  '(?:pacar(?:ku)?|sayang(?:ku)?|ayang(?:ku)?|ay|doi|pasangan(?:ku)?|pemilik|owner|mas|abang|kakak)';
+
+function parseVipClock(str) {
+  const m = String(str || '').match(
+    /(?:(?:pukul|jam)\s*)?(\d{1,2})(?:[.:](\d{2}))?\s*(pagi|siang|sore|malam|malem|subuh)?\b/i
+  );
+  if (!m) return null;
+  let hh = Number(m[1]);
+  const mm = m[2] !== undefined ? Number(m[2]) : 0;
+  const period = (m[3] || '').toLowerCase();
+  if (!Number.isFinite(hh) || !Number.isFinite(mm) || hh > 24 || mm > 59) return null;
+  if (m[2] === undefined && !period && !/(?:pukul|jam)\s*\d{1,2}\b/i.test(m[0])) return null;
+  if (period === 'siang' && hh >= 1 && hh <= 5) hh += 12;
+  else if ((period === 'sore' || period === 'malam' || period === 'malem') && hh >= 1 && hh <= 11) hh += 12;
+  else if (period === 'pagi' && hh === 12) hh = 0;
+  if (hh === 24) hh = 0;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+function parseVipDelayMinutes(str) {
+  const m = String(str || '').match(/\b(\d+(?:[.,]\d+)?)\s*(menit|mnt|jam)\s*(?:lagi|dari\s+sekarang|ke\s+depan)\b/i);
+  if (!m) return null;
+  const val = Number(m[1].replace(',', '.'));
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const unit = m[2].toLowerCase();
+  const mins = unit === 'jam' ? Math.round(val * 60) : Math.round(val);
+  return mins >= 1 && mins <= 1440 ? mins : null;
+}
+
+function extractVipQuotedMessage(str) {
+  const dbl = String(str || '').match(/["“]([^"”]+)["”]/);
+  if (dbl && dbl[1].trim()) return dbl[1].trim();
+  const sgl = String(str || '').match(/(?:^|\s)['‘]([^'’]{2,})['’](?:\s|$|[.,!?])/);
+  if (sgl && sgl[1].trim()) return sgl[1].trim();
+  return null;
+}
+
+function parseVipAlarmDetails(raw, now = new Date()) {
+  const nowParts = getWibParts(now);
+  const repeatUntilOk =
+    /\b(?:sampai\s+(?:di\s*)?(?:balas|bls|jawab|konfirmasi|bilang|ketik)\s*(?:ok|oke|udah|sudah)|ulang(?:i)?\s+(?:terus|tiap)|interval\s+(?:pengulangan\s+)?\d+)\b/i.test(
+      raw
+    );
+  const intervalMatch =
+    raw.match(/\b(?:interval(?:\s+pengulangan)?|tiap|setiap|per)\s+(\d{1,3})\s*(?:menit|mnt|m\b)/i) ||
+    raw.match(/\b(\d{1,3})\s*(?:menit|mnt)\s+sekali\b/i);
+  const intervalMenit = intervalMatch ? Math.max(2, Math.min(180, Number(intervalMatch[1]) || 10)) : 10;
+
+  const delayMin = parseVipDelayMinutes(raw);
+  if (delayMin) {
+    const target = addMinutesWib(delayMin, now);
+    return {
+      mode_jadwal: 'SEKALI',
+      tanggal: target.dateStr,
+      jam: target.timeStr,
+      hari: target.hari,
+      menit_tunda: delayMin,
+      ulang_sampai_ok: repeatUntilOk,
+      interval_menit: intervalMenit,
+    };
+  }
+
+  const isDaily = /\b(?:setiap|tiap)\s+(?:hari|pagi|siang|sore|malam|malem|subuh)\b|\bharian\b/i.test(raw);
+  const weeklyDayMatch = raw.match(/\b(?:setiap|tiap)\s+(?:hari\s+)?(senin|selasa|rabu|kamis|jumat|jum'at|sabtu|minggu)\b/i);
+  const jam = parseVipClock(raw);
+  const relDate = resolveRelativeIndonesianDate(raw, now);
+
+  let mode_jadwal = 'SEKALI';
+  let hari = null;
+  let tanggal = relDate || nowParts.dateStr;
+
+  if (isDaily) {
+    mode_jadwal = 'HARIAN';
+    hari = 'Setiap Hari';
+    tanggal = null;
+  } else if (weeklyDayMatch) {
+    mode_jadwal = 'MINGGUAN';
+    hari = normalizeHari(weeklyDayMatch[1]);
+    tanggal = null;
+  } else if (!jam && !relDate) {
+    mode_jadwal = 'SEKARANG';
+    tanggal = null;
+  } else if (jam && !relDate && jam <= nowParts.timeStr) {
+    // If user mentions a clock earlier than current WIB time without date, schedule for tomorrow
+    tanggal = shiftDateStr(nowParts.dateStr, 1);
+  }
+
+  return {
+    mode_jadwal,
+    hari,
+    tanggal,
+    jam: jam || nowParts.timeStr,
+    menit_tunda: null,
+    ulang_sampai_ok: repeatUntilOk,
+    interval_menit: intervalMenit,
+  };
+}
+
+function cleanVipReminderMessage(raw) {
+  const quoted = extractVipQuotedMessage(raw);
+  if (quoted) return quoted;
+
+  const afterPesan = raw.match(
+    /(?:dengan\s+pesan|pesannya|pesan|isinya|buat\s+ingetin|untuk\s+ingetin|bilang(?:\s+ke\s+dia)?)\s*[:=-]?\s*["“']?([^"”'\n]+?)["”']?(?:\s+(?:tiap|setiap|besok|lusa|jam|pukul|sampai|interval|ulangi)\b|$)/i
+  );
+  if (afterPesan && afterPesan[1].trim().length >= 2) return afterPesan[1].trim();
+
+  let cleaned = String(raw || '')
+    .replace(
+      new RegExp(
+        `^(?:tolong\\s+|coba\\s+|bisa\\s+|plis\\s+|please\\s+)?(?:kirim(?:kan)?\\s+(?:alarm|pengingat|pesan|foto|gambar)(?:\\s+ini)?|pasang(?:kan)?\\s+alarm|buat(?:kan)?\\s+alarm|set\\s+alarm|ingetin|ingatkan|remind)\\s*(?:aku|saya|gw|gue|me|ke\\s+${VIP_OWNER_ALIAS_PATTERN}|${VIP_OWNER_ALIAS_PATTERN})?\\s*`,
+        'i'
+      ),
+      ''
+    )
+    .replace(/\b(?:sekarang(?:\s+juga)?|hari\s+ini|besok|lusa|harian)\b/gi, ' ')
+    .replace(/\b(?:setiap|tiap)\s+(?:hari\s+)?(?:pagi|siang|sore|malam|malem|subuh|hari|senin|selasa|rabu|kamis|jumat|jum'at|sabtu|minggu)\b/gi, ' ')
+    .replace(/\b\d+(?:[.,]\d+)?\s*(?:menit|mnt|jam)\s*(?:lagi|dari\s+sekarang|ke\s+depan)\b/gi, ' ')
+    .replace(/\b(?:mulai\s+(?:dari\s+)?)?(?:pukul|jam)\s*\d{1,2}(?:[.:]\d{2})?\s*(?:pagi|siang|sore|malam|malem|subuh|wib)?\b/gi, ' ')
+    .replace(/\bsampai\s+(?:di\s*)?(?:balas|bls|jawab|konfirmasi|bilang|ketik)\s*(?:ok|oke|udah|sudah)\b/gi, ' ')
+    .replace(/\b(?:interval(?:\s+pengulangan)?|ulangi(?:\s+tiap)?)\s+[^,.\n]*/gi, ' ')
+    .replace(/^(?:untuk|buat|biar|supaya|agar|kalau|kalo|tentang|dengan\s+pesan|pesan)\s+/i, '')
+    .replace(/^[,.\-:\s]+|[,.\-:\s]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return cleaned || 'Pengingat';
+}
+
+/**
+ * 0ms Sandboxed Local Fast-Path strictly for VIP partner messages.
+ * NEVER touches any owner private repositories.
+ */
+export function tryLocalVipFastIntent({ text = '', hasMedia = false, now = new Date() }) {
+  const raw = String(text || '').trim();
+  if (!raw) return null;
+
+  // Rule V0: Explicit owner-private data lookup / mutation block (Zero-Leak Guard)
+  const isOwnerPrivateProbe =
+    /^(?:cek|lihat|tampilkan|buka|daftar|list|rekap|cari|hapus|export|download|ambil|kirim)\s+(?:data\s+)?(?:pengeluaran|pemasukan|keuangan|saldo|budget|vault|brankas|memori|wishlist|momen(?:\s+spesial)?|catatan\s+kuliah|jadwal\s+kuliah|tugas(?:\s+kuliah)?|habit|kebiasaan|fokus|backup|database|db|kontak(?:\s+tujuan)?)\b/i.test(
+      raw
+    ) ||
+    /\b(?:pengeluaran|pemasukan|keuangan|saldo|vault|brankas|memori|wishlist|momen|backup|kontak)\s+(?:pacar|pacarku|sayang|dia|pemilik|owner)\b/i.test(
+      raw
+    ) ||
+    /\b(?:siapa\s+aja|daftar)\s+kontak\b/i.test(raw);
+  if (isOwnerPrivateProbe) {
+    return {
+      intent: 'VIP_BLOCKED_PRIVATE',
+      reply:
+        'Maaf ya, data itu bersifat pribadi milik pemilik bot sehingga tidak bisa diakses. Aku bisa bantu kamu ngobrol/tanya AI, buat gambar AI, atau pasang alarm untuk kamu maupun kirim pengingat ke pasanganmu!',
+      payload: {},
+    };
+  }
+
+  // Rule V1: Generate AI Image (for self OR send to owner)
+  const genImgMatch = raw.match(
+    /^(?:tolong\s+|coba\s+|bisa\s+)?(?:buatkan|buatin|bikin|bikinin|generate|create|lukis|lukiskan|gambar|gambarkan)\s+(?:aku\s+|saya\s+)?(?:sebuah\s+|satu\s+)?(?:gambar|foto|ilustrasi|lukisan|image|picture)\s+([\s\S]+)$/i
+  );
+  if (genImgMatch && !hasMedia) {
+    let body = genImgMatch[1].trim();
+    const sendToOwnerRe = new RegExp(
+      `(?:\\s+(?:lalu|terus|trus|dan|langsung|kemudian))?\\s+kirim(?:kan)?\\s+(?:ke\\s+)?(${VIP_OWNER_ALIAS_PATTERN})([\\s\\S]*)$`,
+      'i'
+    );
+    const sendMatch = body.match(sendToOwnerRe);
+    let kirimKeOwner = false;
+    let caption = '';
+    if (sendMatch) {
+      kirimKeOwner = true;
+      body = body.slice(0, sendMatch.index).trim();
+      const tail = String(sendMatch[2] || '').trim();
+      const quoted = extractVipQuotedMessage(tail);
+      if (quoted) {
+        caption = quoted;
+      } else {
+        const capM = tail.match(/(?:dengan\s+pesan|pesannya|pesan|caption|tulis(?:an)?)\s*[:=-]?\s*([\s\S]+)$/i);
+        if (capM) caption = capM[1].replace(/^["“']+|["”']+$/g, '').trim();
+      }
+    }
+    const promptGambar = body.replace(/^tentang\s+|^berupa\s+/i, '').trim();
+    if (promptGambar.length >= 2) {
+      return {
+        intent: 'VIP_GENERATE_GAMBAR',
+        reply: kirimKeOwner
+          ? 'Siap, sedang membuat gambar AI dan langsung mengirimkannya ke pasanganmu...'
+          : 'Siap, sedang membuat gambar AI sesuai permintaanmu...',
+        payload: {
+          prompt_gambar: promptGambar,
+          kirim_ke_owner: kirimKeOwner,
+          isi_catatan: caption,
+        },
+      };
+    }
+  }
+
+  // Rule V2: Send attached photo to owner (immediate or scheduled)
+  if (
+    hasMedia &&
+    new RegExp(
+      `(?:kirim(?:kan)?|kasih|teruskan)\\s+(?:foto|gambar|ini)?\\s*(?:ini\\s+)?ke\\s+${VIP_OWNER_ALIAS_PATTERN}\\b`,
+      'i'
+    ).test(raw)
+  ) {
+    const details = parseVipAlarmDetails(raw, now);
+    const pesan = extractVipQuotedMessage(raw) || cleanVipReminderMessage(raw);
+    return {
+      intent: 'VIP_ALARM_OWNER',
+      reply: 'Siap, gambar untuk pasanganmu sedang diproses!',
+      payload: {
+        ...details,
+        pesan: pesan === 'Pengingat' ? '' : pesan,
+        ulang_sampai_ok: details.mode_jadwal === 'SEKARANG' ? details.ulang_sampai_ok : details.ulang_sampai_ok,
+      },
+    };
+  }
+
+  // Rule V3: Check VIP's own alarms
+  if (
+    /^(?:cek|lihat|daftar|list|tampilkan)\s+(?:semua\s+)?(?:alarm|pengingat)(?:ku| saya| aku| yang aktif)?$/i.test(raw) ||
+    /^(?:alarm|pengingat)(?:ku)?$/i.test(raw)
+  ) {
+    return {
+      intent: 'VIP_CEK_ALARM',
+      reply: 'Berikut daftar alarm & pengingatmu:',
+      payload: {},
+    };
+  }
+
+  // Rule V4: Cancel/Delete/Stop VIP's own alarms
+  const delAlarmMatch = raw.match(
+    /^(?:tolong\s+)?(?:hapus|batalkan|batal|matikan|matin|stop|hentikan)\s+(?:semua\s+)?(?:alarm|pengingat)(?:\s+(.+))?$/i
+  );
+  if (delAlarmMatch) {
+    return {
+      intent: 'VIP_HAPUS_ALARM',
+      reply: 'Siap, memproses penghentian/penghapusan alarm...',
+      payload: {
+        kata_kunci: String(delAlarmMatch[1] || '').trim(),
+      },
+    };
+  }
+
+  // Rule V5: Send alarm / reminder / message to Owner
+  const toOwnerRe = new RegExp(
+    `(?:kirim(?:kan)?\\s+(?:alarm|pengingat|pesan)(?:\\s+(?:juga|dong|ya))?\\s+ke\\s+${VIP_OWNER_ALIAS_PATTERN}|(?:ingetin|ingatkan|bangunin|bangunkan)\\s+${VIP_OWNER_ALIAS_PATTERN})\\b`,
+    'i'
+  );
+  if (toOwnerRe.test(raw)) {
+    const details = parseVipAlarmDetails(raw, now);
+    const pesan = cleanVipReminderMessage(raw);
+    return {
+      intent: 'VIP_ALARM_OWNER',
+      reply: 'Siap, pengingat untuk pasanganmu langsung diproses!',
+      payload: {
+        ...details,
+        pesan,
+      },
+    };
+  }
+
+  // Rule V6: Set alarm / reminder for VIP herself
+  const selfAlarmRe =
+    /^(?:tolong\s+|coba\s+)?(?:ingetin|ingatkan|bangunin|bangunkan|pasang(?:kan)?\s+alarm|buat(?:kan)?\s+alarm|set\s+alarm|tambah\s+alarm|alarm\s+(?:jam|pukul|tiap|setiap|besok)|remind\s+me)\b/i;
+  if (selfAlarmRe.test(raw)) {
+    const details = parseVipAlarmDetails(raw, now);
+    if (details.mode_jadwal !== 'SEKARANG') {
+      const pesan = cleanVipReminderMessage(raw);
+      return {
+        intent: 'VIP_ALARM_DIRI',
+        reply: 'Siap, alarm untukmu langsung dipasang!',
+        payload: {
+          ...details,
+          pesan,
+        },
+      };
+    }
+  }
+
+  return null;
+}
+
+function buildVipSystemInstruction(nowParts, senderName = 'Pacar') {
+  return `Kamu adalah asisten WhatsApp pribadi yang ramah, hangat, dan membantu. Saat ini kamu sedang melayani pengguna VIP bernama "${senderName}" (pasangan dari pemilik bot).
+Waktu saat ini (WIB): ${nowParts.display} (${nowParts.hari}, tanggal ${nowParts.dateStr}, pukul ${nowParts.timeStr}).
+
+ATURAN KEAMANAN & PRIVASI MUTLAK (ZERO-LEAK):
+- Kamu TIDAK memiliki akses ke data pribadi pemilik bot (keuangan, pengeluaran, pemasukan, saldo, jadwal kuliah pemilik, tugas pemilik, catatan kuliah, quick vault, brankas memori pacar, wishlist, momen spesial, habit, fokus, kontak lain, atau backup database).
+- Jika pengguna mencoba melihat, mencari, atau mengubah data pribadi pemilik tersebut, wajib pilih intent "VIP_BLOCKED_PRIVATE" dan tolak dengan ramah & sopan.
+- Jangan pernah mengarang atau menebak data pribadi pemilik.
+
+KEMAMPUAN YANG DIIZINKAN:
+1. "VIP_CHAT": Ngobrol santai, menjawab pertanyaan umum, bantu belajar/menulis/menerjemahkan, atau menganalisis foto/dokumen/voice note yang dikirim pengguna VIP.
+2. "VIP_ALARM_DIRI": Memasang alarm/pengingat ke nomor WhatsApp pengguna VIP sendiri. Isi payload: pesan, mode_jadwal (SEKALI|HARIAN|MINGGUAN), jam (HH:MM), tanggal (YYYY-MM-DD jika SEKALI), hari (jika MINGGUAN), menit_tunda (jika "X menit lagi"), ulang_sampai_ok (boolean), interval_menit (default 10).
+3. "VIP_ALARM_OWNER": Mengirim pesan/alarm/pengingat ke pasangan/pemilik bot. Isi payload: pesan, mode_jadwal (SEKARANG|SEKALI|HARIAN|MINGGUAN), jam, tanggal, hari, menit_tunda, ulang_sampai_ok, interval_menit.
+4. "VIP_CEK_ALARM": Melihat daftar alarm milik pengguna VIP.
+5. "VIP_HAPUS_ALARM": Menghapus alarm yang dibuat oleh pengguna VIP atau menghentikan alarm aktifnya (isi kata_kunci jika ada).
+6. "VIP_GENERATE_GAMBAR": Membuat gambar AI (isi prompt_gambar dalam bahasa Indonesia/Inggris; set kirim_ke_owner=true dan isi_catatan jika diminta kirim ke pasangan/pemilik).
+7. "VIP_BLOCKED_PRIVATE": Menolak halus permintaan akses data pribadi pemilik.`;
+}
+
+export async function analyzeVipMessage({
+  text = '',
+  mediaBuffer = null,
+  mimeType = null,
+  fileName = null,
+  senderName = 'Pacar',
+  now = new Date(),
+}) {
+  const nowParts = getWibParts(now);
+  const cleanMime = (mimeType || '').split(';')[0].trim().toLowerCase();
+  let effectiveText = String(text || '').trim();
+  const hasImage = Boolean(mediaBuffer && cleanMime.startsWith('image/'));
+  const hasAudio = Boolean(mediaBuffer && cleanMime.startsWith('audio/'));
+
+  // 1. Transcribe Voice Note via Groq Whisper first
+  if (hasAudio && isGroqConfigured()) {
+    const transcript = await transcribeAudioWithGroq(mediaBuffer, cleanMime, fileName || 'voice.ogg');
+    if (transcript) {
+      effectiveText = effectiveText ? `${effectiveText}\n${transcript}` : transcript;
+    }
+  }
+
+  // 2. 0ms Sandboxed Local Fast-Path
+  const localHit = tryLocalVipFastIntent({
+    text: effectiveText,
+    hasMedia: Boolean(mediaBuffer),
+    now,
+  });
+  if (localHit) {
+    return { ...localHit, transcript: hasAudio ? effectiveText : undefined };
+  }
+
+  const promptText =
+    effectiveText ||
+    (hasImage
+      ? 'Tolong jelaskan isi gambar ini dengan ramah dan jelas.'
+      : cleanMime === 'application/pdf'
+        ? 'Tolong ringkas isi dokumen PDF ini dengan jelas.'
+        : 'Halo!');
+
+  const sysPrompt = buildVipSystemInstruction(nowParts, senderName);
+  const groqReady = isGroqConfigured();
+  const geminiReady = isGeminiApiConfigured();
+
+  // Prefer Groq for text & images (ultra-fast), Gemini for PDFs or fallback
+  const tryGroqVip = async (isFallback = false) => {
+    const isVision = hasImage;
+    const userContent = isVision
+      ? [
+          { type: 'text', text: promptText },
+          {
+            type: 'image_url',
+            image_url: { url: `data:${cleanMime};base64,${mediaBuffer.toString('base64')}` },
+          },
+        ]
+      : promptText;
+    const raw = await callGroqChat({
+      messages: [
+        { role: 'system', content: `${sysPrompt}\n${VIP_GROQ_JSON_HINT}` },
+        { role: 'user', content: userContent },
+      ],
+      chain: isVision ? GROQ_VISION_CHAIN : GROQ_TEXT_CHAIN,
+      jsonMode: true,
+      temperature: 0.3,
+      maxTokens: 900,
+      isFallback,
+    });
+    return parseJsonIntentResult(raw, 'Groq-VIP');
+  };
+
+  const tryGeminiVip = async (isFallback = false) => {
+    const client = getClient();
+    if (!client) throw new Error('GEMINI_API_KEY belum dikonfigurasi.');
+    const parts = [];
+    if (mediaBuffer && cleanMime && isGeminiSupportedMime(cleanMime) && !(hasAudio && effectiveText)) {
+      parts.push({
+        inlineData: {
+          data: mediaBuffer.toString('base64'),
+          mimeType: cleanMime,
+        },
+      });
+    }
+    parts.push({ text: promptText });
+    const response = await generateWithFallback(
+      client,
+      (model) => ({
+        model,
+        contents: [{ role: 'user', parts }],
+        config: {
+          systemInstruction: sysPrompt,
+          responseMimeType: 'application/json',
+          responseSchema: VIP_RESPONSE_SCHEMA,
+          temperature: 0.3,
+        },
+      }),
+      { isFallback }
+    );
+    return parseJsonIntentResult(response.text, 'Gemini-VIP');
+  };
+
+  const canUseGroq = groqReady && (!mediaBuffer || hasImage || (hasAudio && Boolean(effectiveText)));
+
+  if (canUseGroq) {
+    try {
+      const res = await tryGroqVip(false);
+      return { ...res, transcript: hasAudio ? effectiveText : undefined };
+    } catch (err) {
+      console.warn('[VIP AI] Groq error, falling back to Gemini:', err?.message || err);
+      if (geminiReady) {
+        const res = await tryGeminiVip(true);
+        return { ...res, transcript: hasAudio ? effectiveText : undefined };
+      }
+    }
+  } else if (geminiReady) {
+    try {
+      const res = await tryGeminiVip(false);
+      return { ...res, transcript: hasAudio ? effectiveText : undefined };
+    } catch (err) {
+      console.warn('[VIP AI] Gemini error, falling back to Groq:', err?.message || err);
+      if (groqReady) {
+        const res = await tryGroqVip(true);
+        return { ...res, transcript: hasAudio ? effectiveText : undefined };
+      }
+    }
+  }
+
+  return {
+    intent: 'VIP_CHAT',
+    reply: 'Maaf ya, layanan AI sedang sibuk sebentar. Coba kirim lagi sebentar lagi, atau ketik /help untuk melihat perintah cepat!',
+    payload: {},
+  };
 }
