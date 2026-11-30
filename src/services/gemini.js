@@ -1440,6 +1440,82 @@ function parseJsonIntentResult(rawText, providerLabel = 'AI') {
   };
 }
 
+export function parseVipJsonIntentResult(rawText, providerLabel = 'VIP-AI') {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) {
+    throw new Error(`${providerLabel} tidak mengembalikan respons JSON.`);
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    const jsonMatch = trimmed.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) {
+      // If model replied with plain friendly text instead of JSON, treat cleanly as VIP_CHAT
+      return {
+        intent: 'VIP_CHAT',
+        reply: trimmed,
+        payload: {},
+      };
+    }
+    parsed = JSON.parse(jsonMatch[0]);
+  }
+
+  const rawReply = String(parsed.reply || parsed.reply_message || parsed.message || '').trim();
+  return {
+    intent: VIP_INTENTS.includes(parsed.intent) ? parsed.intent : 'VIP_CHAT',
+    reply: rawReply,
+    payload: parsed.payload && typeof parsed.payload === 'object' ? parsed.payload : {},
+  };
+}
+
+function buildUserPromptWithQuote(promptText, quotedText = '') {
+  const cleanQuote = String(quotedText || '').trim().slice(0, 400);
+  if (!cleanQuote) return promptText;
+  return `[Pesan sebelumnya yang sedang dibalas/di-quote pengguna]: "${cleanQuote}"\n\n[Balasan terbaru pengguna]: ${promptText}`;
+}
+
+function formatGroqHistoryMessages(chatHistory = []) {
+  const out = [];
+  for (const item of Array.isArray(chatHistory) ? chatHistory.slice(-12) : []) {
+    const content = String(item?.content || '').trim().slice(0, 500);
+    if (!content) continue;
+    const role = item.role === 'assistant' ? 'assistant' : 'user';
+    if (out.length && out[out.length - 1].role === role) {
+      out[out.length - 1].content += `\n${content}`;
+    } else {
+      out.push({ role, content });
+    }
+  }
+  return out;
+}
+
+function formatGeminiHistoryContents(chatHistory = [], currentUserParts = []) {
+  const turns = [];
+  for (const item of Array.isArray(chatHistory) ? chatHistory.slice(-12) : []) {
+    const content = String(item?.content || '').trim().slice(0, 500);
+    if (!content) continue;
+    const role = item.role === 'assistant' ? 'model' : 'user';
+    if (turns.length && turns[turns.length - 1].role === role) {
+      turns[turns.length - 1].parts[0].text += `\n${content}`;
+    } else {
+      turns.push({ role, parts: [{ text: content }] });
+    }
+  }
+  if (turns.length && turns[0].role === 'model') {
+    turns.unshift({ role: 'user', parts: [{ text: '(Konteks chat sebelumnya)' }] });
+  }
+  if (turns.length && turns[turns.length - 1].role === 'user') {
+    const prevText = turns.pop().parts[0].text;
+    const mergedParts = [{ text: `${prevText}\n` }, ...currentUserParts];
+    turns.push({ role: 'user', parts: mergedParts });
+  } else {
+    turns.push({ role: 'user', parts: currentUserParts });
+  }
+  return turns;
+}
+
 async function callGroqChat({
   messages,
   chain = GROQ_TEXT_CHAIN,
@@ -1600,6 +1676,7 @@ async function analyzeWithGroq({
   imageMimeType = null,
   nowParts,
   lastReminder,
+  chatHistory = [],
   isFallback = false,
 }) {
   const systemPrompt = `${buildSystemInstruction(nowParts, lastReminder)}\n${GROQ_JSON_SCHEMA_HINT}`;
@@ -1617,9 +1694,11 @@ async function analyzeWithGroq({
       ]
     : promptText;
 
+  const historyMsgs = formatGroqHistoryMessages(chatHistory);
   const rawText = await callGroqChat({
     messages: [
       { role: 'system', content: systemPrompt },
+      ...historyMsgs,
       { role: 'user', content: userContent },
     ],
     chain: isVision ? GROQ_VISION_CHAIN : GROQ_TEXT_CHAIN,
@@ -1638,6 +1717,7 @@ async function analyzeWithGemini({
   mimeType = null,
   nowParts,
   lastReminder,
+  chatHistory = [],
   isFallback = false,
 }) {
   const client = getClient();
@@ -1657,11 +1737,12 @@ async function analyzeWithGemini({
   }
   parts.push({ text: promptText });
 
+  const contents = formatGeminiHistoryContents(chatHistory, parts);
   const response = await generateWithFallback(
     client,
     (model) => ({
       model,
-      contents: [{ role: 'user', parts }],
+      contents,
       config: {
         systemInstruction: buildSystemInstruction(nowParts, lastReminder),
         responseMimeType: 'application/json',
@@ -1789,6 +1870,8 @@ export async function analyzeMessage({
   mimeType = null,
   fileName = null,
   lastReminder = null,
+  quotedText = '',
+  chatHistory = [],
   now = new Date(),
 }) {
   // 1. 0ms Local Fast-Path for deterministic commands
@@ -1850,6 +1933,7 @@ export async function analyzeMessage({
   if (!promptText) {
     promptText = 'Analisis media lampiran ini dan tentukan intent serta data terstruktur yang paling tepat.';
   }
+  promptText = buildUserPromptWithQuote(promptText, quotedText);
 
   const errors = [];
 
@@ -1865,6 +1949,7 @@ export async function analyzeMessage({
           mimeType: effectiveMimeType,
           nowParts,
           lastReminder,
+          chatHistory,
           isFallback: false,
         });
       } catch (err) {
@@ -1877,6 +1962,7 @@ export async function analyzeMessage({
           promptText,
           nowParts,
           lastReminder,
+          chatHistory,
           isFallback: geminiTried,
         });
       } catch (err) {
@@ -1899,6 +1985,7 @@ export async function analyzeMessage({
           imageMimeType: canUseGroqImage ? effectiveMimeType : null,
           nowParts,
           lastReminder,
+          chatHistory,
           isFallback: false,
         });
       } catch (err) {
@@ -1914,6 +2001,7 @@ export async function analyzeMessage({
           mimeType: effectiveMimeType,
           nowParts,
           lastReminder,
+          chatHistory,
           isFallback: groqTried,
         });
       } catch (err) {
@@ -3075,8 +3163,13 @@ export function tryLocalVipFastIntent({ text = '', hasMedia = false, now = new D
 }
 
 function buildVipSystemInstruction(nowParts, senderName = 'Pacar') {
-  return `Kamu adalah asisten WhatsApp pribadi yang ramah, hangat, dan membantu. Saat ini kamu sedang melayani pengguna VIP bernama "${senderName}" (pasangan dari pemilik bot).
+  return `Kamu adalah asisten WhatsApp pribadi yang hangat, ramah, santai, dan luwes. Saat ini kamu sedang mengobrol dengan pengguna VIP bernama "${senderName}" (pasangan dari pemilik bot).
 Waktu saat ini (WIB): ${nowParts.display} (${nowParts.hari}, tanggal ${nowParts.dateStr}, pukul ${nowParts.timeStr}).
+
+GAYA BICARA & KONTEKS PERCAKAPAN:
+- Selalu baca riwayat percakapan sebelumnya dan pesan yang sedang di-quote/dibalas agar balasanmu terasa nyambung, natural, hangat, dan mengalir seperti teman ngobrol yang asyik!
+- JANGAN pernah membalas kaku seperti template "Halo! Ada yang bisa aku bantu? Ketik /help...".
+- Kamu adalah asisten bot milik pasangannya (bukan pasangannya langsung). Panggil dia secara ramah dan sopan ("kamu" / sapaan santai) — JANGAN memanggil dia "sayang" atau "ayang". Jika dia membalas ucapan manis, rasa terima kasih, atau kata-kata sayang untuk pesan/gambar yang sebelumnya dikirim oleh pasangannya lewat bot, tanggapi dengan hangat & ceria (misalnya ikut senang gambarnya disukai / mendoakan harinya lancar), dan boleh sesekali tawarkan secara natural apakah dia mau menitipkan pesan balik ke pasangannya.
 
 ATURAN KEAMANAN & PRIVASI MUTLAK (ZERO-LEAK):
 - Kamu TIDAK memiliki akses ke data pribadi pemilik bot (keuangan, pengeluaran, pemasukan, saldo, jadwal kuliah pemilik, tugas pemilik, catatan kuliah, quick vault, brankas memori pacar, wishlist, momen spesial, habit, fokus, kontak lain, atau backup database).
@@ -3084,9 +3177,9 @@ ATURAN KEAMANAN & PRIVASI MUTLAK (ZERO-LEAK):
 - Jangan pernah mengarang atau menebak data pribadi pemilik.
 
 KEMAMPUAN YANG DIIZINKAN:
-1. "VIP_CHAT": Ngobrol santai, menjawab pertanyaan umum, bantu belajar/menulis/menerjemahkan, atau menganalisis foto/dokumen/voice note yang dikirim pengguna VIP.
+1. "VIP_CHAT": Ngobrol santai, menanggapi balasan/ucapan terima kasih/curhat secara natural, menjawab pertanyaan umum, bantu belajar/menulis/menerjemahkan, atau menganalisis foto/dokumen/voice note yang dikirim pengguna VIP. Selalu isi field "reply" dengan jawaban lengkap & hangat.
 2. "VIP_ALARM_DIRI": Memasang alarm/pengingat ke nomor WhatsApp pengguna VIP sendiri. Isi payload: pesan, mode_jadwal (SEKALI|HARIAN|MINGGUAN), jam (HH:MM), tanggal (YYYY-MM-DD jika SEKALI), hari (jika MINGGUAN), menit_tunda (jika "X menit lagi"), ulang_sampai_ok (boolean), interval_menit (default 10).
-3. "VIP_ALARM_OWNER": Mengirim pesan/alarm/pengingat ke pasangan/pemilik bot. Isi payload: pesan, mode_jadwal (SEKARANG|SEKALI|HARIAN|MINGGUAN), jam, tanggal, hari, menit_tunda, ulang_sampai_ok, interval_menit.
+3. "VIP_ALARM_OWNER": Mengirim pesan/alarm/pengingat ke pasangan/pemilik bot (termasuk jika dia minta titip/teruskan pesan ke pasangannya). Isi payload: pesan, mode_jadwal (SEKARANG|SEKALI|HARIAN|MINGGUAN), jam, tanggal, hari, menit_tunda, ulang_sampai_ok, interval_menit.
 4. "VIP_CEK_ALARM": Melihat daftar alarm milik pengguna VIP.
 5. "VIP_HAPUS_ALARM": Menghapus alarm yang dibuat oleh pengguna VIP atau menghentikan alarm aktifnya (isi kata_kunci jika ada).
 6. "VIP_GENERATE_GAMBAR": Membuat gambar AI (isi prompt_gambar dalam bahasa Indonesia/Inggris; set kirim_ke_owner=true dan isi_catatan jika diminta kirim ke pasangan/pemilik).
@@ -3099,6 +3192,8 @@ export async function analyzeVipMessage({
   mimeType = null,
   fileName = null,
   senderName = 'Pacar',
+  quotedText = '',
+  chatHistory = [],
   now = new Date(),
 }) {
   const nowParts = getWibParts(now);
@@ -3125,13 +3220,14 @@ export async function analyzeVipMessage({
     return { ...localHit, transcript: hasAudio ? effectiveText : undefined };
   }
 
-  const promptText =
+  const basePrompt =
     effectiveText ||
     (hasImage
       ? 'Tolong jelaskan isi gambar ini dengan ramah dan jelas.'
       : cleanMime === 'application/pdf'
         ? 'Tolong ringkas isi dokumen PDF ini dengan jelas.'
         : 'Halo!');
+  const promptText = buildUserPromptWithQuote(basePrompt, quotedText);
 
   const sysPrompt = buildVipSystemInstruction(nowParts, senderName);
   const groqReady = isGroqConfigured();
@@ -3149,18 +3245,20 @@ export async function analyzeVipMessage({
           },
         ]
       : promptText;
+    const historyMsgs = formatGroqHistoryMessages(chatHistory);
     const raw = await callGroqChat({
       messages: [
         { role: 'system', content: `${sysPrompt}\n${VIP_GROQ_JSON_HINT}` },
+        ...historyMsgs,
         { role: 'user', content: userContent },
       ],
       chain: isVision ? GROQ_VISION_CHAIN : GROQ_TEXT_CHAIN,
       jsonMode: true,
-      temperature: 0.3,
+      temperature: 0.45,
       maxTokens: 900,
       isFallback,
     });
-    return parseJsonIntentResult(raw, 'Groq-VIP');
+    return parseVipJsonIntentResult(raw, 'Groq-VIP');
   };
 
   const tryGeminiVip = async (isFallback = false) => {
@@ -3176,21 +3274,22 @@ export async function analyzeVipMessage({
       });
     }
     parts.push({ text: promptText });
+    const contents = formatGeminiHistoryContents(chatHistory, parts);
     const response = await generateWithFallback(
       client,
       (model) => ({
         model,
-        contents: [{ role: 'user', parts }],
+        contents,
         config: {
           systemInstruction: sysPrompt,
           responseMimeType: 'application/json',
           responseSchema: VIP_RESPONSE_SCHEMA,
-          temperature: 0.3,
+          temperature: 0.45,
         },
       }),
       { isFallback }
     );
-    return parseJsonIntentResult(response.text, 'Gemini-VIP');
+    return parseVipJsonIntentResult(response.text, 'Gemini-VIP');
   };
 
   const canUseGroq = groqReady && (!mediaBuffer || hasImage || (hasAudio && Boolean(effectiveText)));

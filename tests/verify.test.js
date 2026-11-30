@@ -1696,7 +1696,52 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     assert.equal(isVipSender(vipKey), false);
     assert.equal(await handleVipMessageInput({ msgKey: vipKey, text: '/help', now }), null);
 
-    // 10. Re-verify Zero-Emoji Policy across all frontend files after adding VIP Dashboard UI
+    // 10. Regression checks: parseVipJsonIntentResult, quoted message extraction, & isolated per-user chat_history
+    const { parseVipJsonIntentResult } = await import('../src/services/gemini.js');
+    const { extractMessagePayload } = await import('../src/services/whatsapp.js');
+    const { chatHistoryRepo } = await import('../src/config/db.js');
+
+    const parsedVipChat = parseVipJsonIntentResult(
+      JSON.stringify({ intent: 'VIP_CHAT', reply: 'Sama-sama yaa! Seneng deh kalau gambarnya bikin mood kamu naik lagi!' }),
+      'Groq-VIP'
+    );
+    assert.equal(parsedVipChat.intent, 'VIP_CHAT');
+    assert.match(parsedVipChat.reply, /Sama-sama yaa/i);
+
+    const parsedVipAlarm = parseVipJsonIntentResult(
+      JSON.stringify({ intent: 'VIP_ALARM_DIRI', reply: 'Siap dipasang!', payload: { jam: '07:00', pesan: 'Minum air' } }),
+      'Gemini-VIP'
+    );
+    assert.equal(parsedVipAlarm.intent, 'VIP_ALARM_DIRI');
+    assert.equal(parsedVipAlarm.payload.jam, '07:00');
+
+    const quotedImgMsg = extractMessagePayload({
+      message: {
+        extendedTextMessage: {
+          text: 'makasii yaa',
+          contextInfo: {
+            quotedMessage: {
+              imageMessage: { caption: 'Jangan sedih ya, lihat gambar lucu ini biar seneng lagi!' },
+            },
+          },
+        },
+      },
+    });
+    assert.equal(quotedImgMsg.text, 'makasii yaa');
+    assert.equal(quotedImgMsg.quotedText, '[Foto] Jangan sedih ya, lihat gambar lucu ini biar seneng lagi!');
+
+    // Strict history isolation between owner and VIP
+    chatHistoryRepo.clear('owner');
+    chatHistoryRepo.clear(`vip:${vipPhone}`);
+    chatHistoryRepo.append('owner', 'user', 'Data rahasia pengeluaran 500rb');
+    chatHistoryRepo.append(`vip:${vipPhone}`, 'assistant', '[Gambar yang dikirim bot]: Jangan sedih ya!');
+    chatHistoryRepo.append(`vip:${vipPhone}`, 'user', 'makasii yaa');
+    const vipHist = chatHistoryRepo.getRecent(`vip:${vipPhone}`);
+    assert.equal(vipHist.length, 2);
+    assert.equal(vipHist.some((h) => h.content.includes('500rb')), false);
+    assert.match(vipHist[0].content, /Jangan sedih ya/);
+
+    // 11. Re-verify Zero-Emoji Policy across all frontend files after adding VIP Dashboard UI
     const emojiRe = /\p{Extended_Pictographic}/u;
     for (const rel of ['public/index.html', 'public/css/style.css', 'public/js/app.js']) {
       const content = fs.readFileSync(path.join(process.cwd(), rel), 'utf8');

@@ -235,6 +235,16 @@ db.exec(`
     acknowledged_at TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
+
+  CREATE TABLE IF NOT EXISTS chat_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_key TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_chat_history_key ON chat_history (chat_key, id DESC);
 `);
 
 // Non-destructive column migrations for existing databases
@@ -2651,6 +2661,54 @@ export const pushRepo = {
 
   removeByEndpoint(endpoint) {
     db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(endpoint);
+  },
+};
+
+/* ==================== ISOLATED CONVERSATION HISTORY (PER USER) ==================== */
+export const chatHistoryRepo = {
+  append(chatKey, role, content, { maxKeep = 20, nowMs = Date.now() } = {}) {
+    const cleanKey = String(chatKey || '').trim();
+    const cleanRole = role === 'assistant' ? 'assistant' : 'user';
+    const cleanContent = String(content || '').trim().slice(0, 700);
+    if (!cleanKey || !cleanContent) return null;
+
+    const res = db
+      .prepare('INSERT INTO chat_history (chat_key, role, content, created_at_ms) VALUES (?, ?, ?, ?)')
+      .run(cleanKey, cleanRole, cleanContent, Number(nowMs) || Date.now());
+
+    // Prune older turns strictly within this chat_key
+    db.prepare(
+      `DELETE FROM chat_history
+       WHERE chat_key = ?
+         AND id NOT IN (
+           SELECT id FROM chat_history WHERE chat_key = ? ORDER BY id DESC LIMIT ?
+         )`
+    ).run(cleanKey, cleanKey, Math.max(4, Math.min(50, Number(maxKeep) || 20)));
+
+    return db.prepare('SELECT * FROM chat_history WHERE id = ?').get(res.lastInsertRowid);
+  },
+
+  getRecent(chatKey, { limit = 12, maxAgeMs = 12 * 60 * 60 * 1000, nowMs = Date.now() } = {}) {
+    const cleanKey = String(chatKey || '').trim();
+    if (!cleanKey) return [];
+    const cutoff = (Number(nowMs) || Date.now()) - Math.max(60 * 1000, Number(maxAgeMs) || 12 * 60 * 60 * 1000);
+    const rows = db
+      .prepare(
+        `SELECT role, content, created_at_ms
+         FROM chat_history
+         WHERE chat_key = ? AND created_at_ms >= ?
+         ORDER BY id DESC
+         LIMIT ?`
+      )
+      .all(cleanKey, cutoff, Math.max(1, Math.min(30, Number(limit) || 12)));
+    return rows.reverse();
+  },
+
+  clear(chatKey) {
+    const cleanKey = String(chatKey || '').trim();
+    if (!cleanKey) return 0;
+    const res = db.prepare('DELETE FROM chat_history WHERE chat_key = ?').run(cleanKey);
+    return res.changes;
   },
 };
 

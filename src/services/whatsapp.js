@@ -14,6 +14,7 @@ import {
   PROJECT_ROOT,
   VAULT_UPLOADS_DIR,
   catatanRepo,
+  chatHistoryRepo,
   contactRepo,
   focusRepo,
   habitRepo,
@@ -136,7 +137,13 @@ export async function sendTextToOwner(text) {
   if (!sock || waState.status !== 'connected') {
     throw new Error('WhatsApp belum terhubung.');
   }
-  return sock.sendMessage(jid, { text });
+  const res = await sock.sendMessage(jid, { text });
+  try {
+    chatHistoryRepo.append('owner', 'assistant', text);
+  } catch {
+    // ignore history error
+  }
+  return res;
 }
 
 export async function sendTextToNumber(phoneNumber, text) {
@@ -145,7 +152,15 @@ export async function sendTextToNumber(phoneNumber, text) {
   if (!sock || waState.status !== 'connected') {
     throw new Error('WhatsApp belum terhubung.');
   }
-  return sock.sendMessage(`${clean}@s.whatsapp.net`, { text });
+  const res = await sock.sendMessage(`${clean}@s.whatsapp.net`, { text });
+  try {
+    const ownerNum = getOwnerNumber();
+    const key = ownerNum && clean === ownerNum ? 'owner' : `vip:${clean}`;
+    chatHistoryRepo.append(key, 'assistant', text);
+  } catch {
+    // ignore history error
+  }
+  return res;
 }
 
 export async function sendImageToNumber(phoneNumber, imagePathOrBuffer, caption = '') {
@@ -157,10 +172,22 @@ export async function sendImageToNumber(phoneNumber, imagePathOrBuffer, caption 
   const imageBuf = Buffer.isBuffer(imagePathOrBuffer)
     ? imagePathOrBuffer
     : fs.readFileSync(String(imagePathOrBuffer));
-  return sock.sendMessage(`${clean}@s.whatsapp.net`, {
+  const cleanCaption = String(caption || '');
+  const res = await sock.sendMessage(`${clean}@s.whatsapp.net`, {
     image: imageBuf,
-    caption: String(caption || ''),
+    caption: cleanCaption,
   });
+  try {
+    const ownerNum = getOwnerNumber();
+    const key = ownerNum && clean === ownerNum ? 'owner' : `vip:${clean}`;
+    const histLine = cleanCaption
+      ? `[Gambar yang dikirim bot]: ${cleanCaption}`
+      : '[Bot baru mengirimkan sebuah gambar]';
+    chatHistoryRepo.append(key, 'assistant', histLine);
+  } catch {
+    // ignore history error
+  }
+  return res;
 }
 
 export function resolveOutboundTarget(query) {
@@ -209,7 +236,34 @@ function unwrapMessageContent(message) {
   return message;
 }
 
-function extractMessagePayload(rawMsg) {
+function extractQuotedMessageText(content) {
+  if (!content) return '';
+  const ctx =
+    content.extendedTextMessage?.contextInfo ||
+    content.imageMessage?.contextInfo ||
+    content.documentMessage?.contextInfo ||
+    content.audioMessage?.contextInfo ||
+    content.videoMessage?.contextInfo;
+  const quoted = unwrapMessageContent(ctx?.quotedMessage);
+  if (!quoted) return '';
+  if (quoted.conversation) return String(quoted.conversation).trim();
+  if (quoted.extendedTextMessage?.text) return String(quoted.extendedTextMessage.text).trim();
+  if (quoted.imageMessage) {
+    const cap = String(quoted.imageMessage.caption || '').trim();
+    return cap ? `[Foto] ${cap}` : '[Foto]';
+  }
+  if (quoted.videoMessage) {
+    const cap = String(quoted.videoMessage.caption || '').trim();
+    return cap ? `[Video] ${cap}` : '[Video]';
+  }
+  if (quoted.documentMessage) {
+    const cap = String(quoted.documentMessage.caption || quoted.documentMessage.fileName || '').trim();
+    return cap ? `[Dokumen] ${cap}` : '[Dokumen]';
+  }
+  return '';
+}
+
+export function extractMessagePayload(rawMsg) {
   const content = unwrapMessageContent(rawMsg.message);
   if (!content) return null;
 
@@ -240,7 +294,8 @@ function extractMessagePayload(rawMsg) {
     return null;
   }
 
-  return { content, text: text.trim(), mediaType, mimeType, fileName };
+  const quotedText = extractQuotedMessageText(content);
+  return { content, text: text.trim(), quotedText, mediaType, mimeType, fileName };
 }
 
 function extensionFromMime(mimeType, fallbackFileName = '') {
@@ -1682,6 +1737,12 @@ export async function handleVipSlashCommand({
       };
     }
 
+    case 'reset':
+    case 'clear': {
+      chatHistoryRepo.clear(`vip:${senderPhone}`);
+      return { text: '🧹 Riwayat obrolanmu sudah dibersihkan. Yuk mulai topik baru!' };
+    }
+
     case 'gambar':
     case 'img': {
       if (!args) {
@@ -2033,7 +2094,9 @@ export async function executeVipIntent({
 
     case 'VIP_CHAT':
     default: {
-      const replyText = String(result?.reply || '').trim() || 'Halo! Ada yang bisa aku bantu? Ketik `/help` untuk lihat fitur ya.';
+      const replyText =
+        String(result?.reply || result?.reply_message || '').trim() ||
+        'Halo! Ada yang bisa aku bantu? Ketik `/help` untuk lihat fitur ya.';
       return { text: replyText };
     }
   }
@@ -2042,6 +2105,7 @@ export async function executeVipIntent({
 export async function handleVipMessageInput({
   msgKey,
   text = '',
+  quotedText = '',
   mediaBuffer = null,
   mediaType = null,
   mimeType = null,
@@ -2051,10 +2115,27 @@ export async function handleVipMessageInput({
   const vip = getVipProfile(msgKey);
   if (!vip) return null; // Strict Silent Drop
 
+  const vipChatKey = `vip:${vip.phone}`;
+  const nowMs = now.getTime();
+  const recordVipTurn = (userText, assistantText) => {
+    try {
+      const uLine = quotedText
+        ? `[Membalas: "${quotedText.slice(0, 180)}"] ${userText || '(media)'}`
+        : userText || (mediaType ? `[${mediaType}]` : '');
+      if (uLine.trim()) chatHistoryRepo.append(vipChatKey, 'user', uLine, { nowMs });
+      if (assistantText && String(assistantText).trim()) {
+        chatHistoryRepo.append(vipChatKey, 'assistant', assistantText, { nowMs: nowMs + 1 });
+      }
+    } catch {
+      // ignore history errors
+    }
+  };
+
   // 1. Check active repeating alarm "ok" reply FIRST when no media attached
   if (!mediaType && text) {
     const okOutcome = handleTargetOkReply(msgKey, text, now);
     if (okOutcome) {
+      recordVipTurn(text, okOutcome.targetReply);
       return {
         text: okOutcome.targetReply,
         notifyOwner: okOutcome.notifyOwner,
@@ -2067,7 +2148,7 @@ export async function handleVipMessageInput({
 
   // 2. Sandboxed VIP slash commands (0ms)
   if (String(text || '').trim().startsWith('/')) {
-    return handleVipSlashCommand({
+    const slashOut = await handleVipSlashCommand({
       text,
       senderPhone: vip.phone,
       senderName: vip.nama,
@@ -2077,19 +2158,26 @@ export async function handleVipMessageInput({
       fileName,
       now,
     });
+    if (slashOut?.text && !/^\/(?:reset|clear)\b/i.test(String(text).trim())) {
+      recordVipTurn(text, slashOut.text);
+    }
+    return slashOut;
   }
 
-  // 3. Sandboxed VIP fast-path + AI (Zero access to owner DB!)
+  // 3. Sandboxed VIP fast-path + AI with isolated chat history & quoted context (Zero access to owner DB!)
+  const chatHistory = chatHistoryRepo.getRecent(vipChatKey, { limit: 12, nowMs });
   const analysis = await analyzeVipMessage({
     text,
     mediaBuffer,
     mimeType,
     fileName,
     senderName: vip.nama,
+    quotedText,
+    chatHistory,
     now,
   });
 
-  return executeVipIntent({
+  const outcome = await executeVipIntent({
     result: analysis,
     rawText: analysis.transcript || text,
     senderPhone: vip.phone,
@@ -2100,6 +2188,8 @@ export async function handleVipMessageInput({
     fileName,
     now,
   });
+  recordVipTurn(analysis.transcript || text, outcome?.text || '');
+  return outcome;
 }
 
 async function processVipMessage(rawMsg) {
@@ -2129,6 +2219,7 @@ async function processVipMessage(rawMsg) {
     const outcome = await handleVipMessageInput({
       msgKey: rawMsg.key,
       text: extracted.text,
+      quotedText: extracted.quotedText,
       mediaBuffer,
       mediaType: extracted.mediaType,
       mimeType: extracted.mimeType,
@@ -2288,12 +2379,15 @@ async function processAllowedMessage(rawMsg) {
     }
 
     if (!outcome) {
+      const ownerHistory = chatHistoryRepo.getRecent('owner', { limit: 12 });
       const analysis = await analyzeMessage({
         text: extracted.text,
         mediaBuffer,
         mimeType: extracted.mimeType,
         fileName: extracted.fileName,
         lastReminder: getLastReminder(),
+        quotedText: extracted.quotedText,
+        chatHistory: ownerHistory,
       });
 
       outcome = await executeIntent({
@@ -2304,6 +2398,16 @@ async function processAllowedMessage(rawMsg) {
         mimeType: extracted.mimeType,
         fileName: extracted.fileName,
       });
+    }
+
+    try {
+      const ownerInputLine = extracted.quotedText
+        ? `[Membalas: "${extracted.quotedText.slice(0, 180)}"] ${extracted.text || '(media)'}`
+        : extracted.text || (extracted.mediaType ? `[${extracted.mediaType}]` : '');
+      if (ownerInputLine.trim()) chatHistoryRepo.append('owner', 'user', ownerInputLine);
+      if (outcome?.text) chatHistoryRepo.append('owner', 'assistant', outcome.text);
+    } catch {
+      // ignore history errors
     }
 
     if (outcome.documentPath) {
