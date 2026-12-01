@@ -2,7 +2,14 @@ import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import {
+  PROJECT_ROOT,
+  PRIMARY_DB_PATH,
+  PRIMARY_UPLOADS_DIR,
+  getUserDbPath,
+  getUserUploadsDir,
+} from './masterDb.js';
+import { getCurrentUserId } from './userContext.js';
 import {
   getDaysUntilMoment,
   getHariFromDateStr,
@@ -14,40 +21,53 @@ import {
   shiftDateStr,
 } from '../utils/time.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-export const PROJECT_ROOT = path.resolve(__dirname, '../..');
-export const DB_PATH = process.env.DB_PATH
-  ? path.resolve(process.env.DB_PATH)
-  : path.join(PROJECT_ROOT, 'assistant.db');
-export const UPLOADS_DIR = process.env.UPLOADS_DIR
-  ? path.resolve(process.env.UPLOADS_DIR)
-  : path.join(PROJECT_ROOT, 'uploads');
+export { PROJECT_ROOT };
+export const DB_PATH = PRIMARY_DB_PATH;
+export const UPLOADS_DIR = PRIMARY_UPLOADS_DIR;
 export const MEMORI_UPLOADS_DIR = path.join(UPLOADS_DIR, 'memori');
 export const VAULT_UPLOADS_DIR = path.join(UPLOADS_DIR, 'vault');
 export const OUTBOUND_UPLOADS_DIR = path.join(UPLOADS_DIR, 'outbound');
 export const GENERATED_UPLOADS_DIR = path.join(UPLOADS_DIR, 'generated');
 
-export function resolveUploadPath(relPath) {
+export function getActiveDbPath(userId = getCurrentUserId()) {
+  return getUserDbPath(userId);
+}
+
+export function getActiveUploadsDir(sub = '', userId = getCurrentUserId()) {
+  const base = getUserUploadsDir(userId);
+  if (!sub) return base;
+  const full = path.join(base, sub);
+  fs.mkdirSync(full, { recursive: true });
+  return full;
+}
+
+export function resolveUploadPath(relPath, userId = getCurrentUserId()) {
   if (!relPath) return null;
   const normalized = String(relPath).replace(/\\/g, '/').replace(/^\/+/, '');
+  const baseUploads = path.resolve(getUserUploadsDir(userId));
   if (normalized.startsWith('uploads/')) {
-    return path.resolve(UPLOADS_DIR, normalized.slice('uploads/'.length));
+    const resolved = path.resolve(baseUploads, normalized.slice('uploads/'.length));
+    if (resolved !== baseUploads && !resolved.startsWith(baseUploads + path.sep)) {
+      return null;
+    }
+    return resolved;
   }
-  return path.resolve(PROJECT_ROOT, normalized);
+  const resolved = path.resolve(PROJECT_ROOT, normalized);
+  if (!resolved.startsWith(baseUploads + path.sep)) {
+    return null;
+  }
+  return resolved;
 }
 
-for (const dir of [UPLOADS_DIR, MEMORI_UPLOADS_DIR, VAULT_UPLOADS_DIR, OUTBOUND_UPLOADS_DIR, GENERATED_UPLOADS_DIR]) {
-  fs.mkdirSync(dir, { recursive: true });
-}
+// Ensure User #1 directories exist on boot
+getUserUploadsDir(1);
 
-export const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+function initializeUserDatabase(conn) {
+  conn.pragma('journal_mode = WAL');
+  conn.pragma('foreign_keys = ON');
 
-// Initialize PRD schema + internal persistent app_state table
-db.exec(`
+  // Initialize PRD schema + internal persistent app_state table
+  conn.exec(`
   CREATE TABLE IF NOT EXISTS jadwal (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     nama TEXT NOT NULL,
@@ -247,29 +267,81 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_chat_history_key ON chat_history (chat_key, id DESC);
 `);
 
-// Non-destructive column migrations for existing databases
-function ensureColumn(table, column, definition) {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all();
-  if (!cols.some((c) => c.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  // Non-destructive column migrations for existing databases
+  const ensureColumn = (table, column, definition) => {
+    const cols = conn.prepare(`PRAGMA table_info(${table})`).all();
+    if (!cols.some((c) => c.name === column)) {
+      conn.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  };
+
+  ensureColumn('jadwal', 'repeat_until_ok', 'INTEGER DEFAULT 1');
+  ensureColumn('jadwal', 'repeat_interval_min', 'INTEGER DEFAULT 20');
+  ensureColumn('jadwal', 'ring_loud', 'INTEGER DEFAULT 0');
+  ensureColumn('quick_reminders', 'ring_loud', 'INTEGER DEFAULT 0');
+  ensureColumn('presensi_pending', 'ring_loud', 'INTEGER DEFAULT 0');
+  ensureColumn('outbound_alarms', 'media_path', "TEXT DEFAULT ''");
+  ensureColumn('outbound_pending', 'media_path', "TEXT DEFAULT ''");
+  ensureColumn('target_contacts', 'can_use_bot', 'INTEGER DEFAULT 0');
+  ensureColumn('outbound_alarms', 'created_by', "TEXT DEFAULT 'OWNER'");
+  ensureColumn('outbound_pending', 'created_by', "TEXT DEFAULT 'OWNER'");
+  ensureColumn('memori_pacar', 'deskripsi', "TEXT DEFAULT ''");
+  ensureColumn('momen_wishlist', 'notif_days', "TEXT DEFAULT ''");
+  ensureColumn('momen_wishlist', 'notif_jam', "TEXT DEFAULT ''");
+  ensureColumn('momen_wishlist', 'ulang', "TEXT DEFAULT 'TAHUNAN'");
+  ensureColumn('pengeluaran', 'tipe', "TEXT DEFAULT 'PENGELUARAN'");
+}
+
+const userDbPool = new Map();
+
+export function getDbForUser(userId = getCurrentUserId()) {
+  const uid = Math.max(1, Math.round(Number(userId) || 1));
+  let conn = userDbPool.get(uid);
+  if (conn && conn.open) return conn;
+  conn = new Database(getUserDbPath(uid));
+  initializeUserDatabase(conn);
+  userDbPool.set(uid, conn);
+  return conn;
+}
+
+export function closeUserDb(userId) {
+  const uid = Math.max(1, Math.round(Number(userId) || 1));
+  const conn = userDbPool.get(uid);
+  if (conn) {
+    try {
+      conn.close();
+    } catch {
+      // ignore
+    }
+    userDbPool.delete(uid);
   }
 }
 
-ensureColumn('jadwal', 'repeat_until_ok', 'INTEGER DEFAULT 1');
-ensureColumn('jadwal', 'repeat_interval_min', 'INTEGER DEFAULT 20');
-ensureColumn('jadwal', 'ring_loud', 'INTEGER DEFAULT 0');
-ensureColumn('quick_reminders', 'ring_loud', 'INTEGER DEFAULT 0');
-ensureColumn('presensi_pending', 'ring_loud', 'INTEGER DEFAULT 0');
-ensureColumn('outbound_alarms', 'media_path', "TEXT DEFAULT ''");
-ensureColumn('outbound_pending', 'media_path', "TEXT DEFAULT ''");
-ensureColumn('target_contacts', 'can_use_bot', 'INTEGER DEFAULT 0');
-ensureColumn('outbound_alarms', 'created_by', "TEXT DEFAULT 'OWNER'");
-ensureColumn('outbound_pending', 'created_by', "TEXT DEFAULT 'OWNER'");
-ensureColumn('memori_pacar', 'deskripsi', "TEXT DEFAULT ''");
-ensureColumn('momen_wishlist', 'notif_days', "TEXT DEFAULT ''");
-ensureColumn('momen_wishlist', 'notif_jam', "TEXT DEFAULT ''");
-ensureColumn('momen_wishlist', 'ulang', "TEXT DEFAULT 'TAHUNAN'");
-ensureColumn('pengeluaran', 'tipe', "TEXT DEFAULT 'PENGELUARAN'");
+export function closeAllUserDbs() {
+  for (const [uid, conn] of userDbPool.entries()) {
+    try {
+      conn.close();
+    } catch {
+      // ignore
+    }
+    userDbPool.delete(uid);
+  }
+}
+
+// Initialize primary User #1 DB immediately on startup
+getDbForUser(1);
+
+// Dynamic per-user SQLite Proxy (automatically routes every repo query to active AsyncLocalStorage userId)
+export const db = new Proxy(
+  {},
+  {
+    get(_target, prop) {
+      const conn = getDbForUser();
+      const val = conn[prop];
+      return typeof val === 'function' ? val.bind(conn) : val;
+    },
+  }
+);
 
 export function normalizeRecurrence(input) {
   const up = String(input || '').trim().toUpperCase();
@@ -282,10 +354,12 @@ export const MACRODROID_RING_TAG = '[ALARM-RING]';
 export const DEFAULT_NTFY_SERVER = 'https://ntfy.sh';
 
 export function getOrCreateNtfyTopic() {
-  const envTopic = String(process.env.NTFY_TOPIC || '')
-    .trim()
-    .replace(/[^a-zA-Z0-9_-]/g, '');
-  if (envTopic.length >= 6) return envTopic;
+  if (getCurrentUserId() === 1) {
+    const envTopic = String(process.env.NTFY_TOPIC || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '');
+    if (envTopic.length >= 6) return envTopic;
+  }
 
   const saved = stateRepo.get('ntfy_topic');
   if (saved && /^[a-zA-Z0-9_-]{6,64}$/.test(saved)) return saved;
@@ -1098,8 +1172,8 @@ export const memoriRepo = {
     let media_path = existing.media_path;
     if (fields.media_path !== undefined) {
       if (existing.media_path && existing.media_path !== fields.media_path) {
-        const oldAbs = path.join(PROJECT_ROOT, existing.media_path);
-        if (oldAbs.startsWith(UPLOADS_DIR) && fs.existsSync(oldAbs)) {
+        const oldAbs = resolveUploadPath(existing.media_path);
+        if (oldAbs && fs.existsSync(oldAbs)) {
           try {
             fs.unlinkSync(oldAbs);
           } catch {
@@ -1121,8 +1195,8 @@ export const memoriRepo = {
     if (!existing) return false;
     const res = db.prepare('DELETE FROM memori_pacar WHERE id = ?').run(Number(id));
     if (res.changes > 0 && existing.media_path) {
-      const absPath = path.join(PROJECT_ROOT, existing.media_path);
-      if (absPath.startsWith(UPLOADS_DIR) && fs.existsSync(absPath)) {
+      const absPath = resolveUploadPath(existing.media_path);
+      if (absPath && fs.existsSync(absPath)) {
         try {
           fs.unlinkSync(absPath);
         } catch {
@@ -1399,8 +1473,8 @@ export const vaultRepo = {
     if (!existing) return false;
     const res = db.prepare('DELETE FROM vault WHERE id = ?').run(Number(id));
     if (res.changes > 0 && existing.tipe === 'FILE' && existing.konten) {
-      const absPath = path.join(PROJECT_ROOT, existing.konten);
-      if (absPath.startsWith(UPLOADS_DIR) && fs.existsSync(absPath)) {
+      const absPath = resolveUploadPath(existing.konten);
+      if (absPath && fs.existsSync(absPath)) {
         try {
           fs.unlinkSync(absPath);
         } catch {
@@ -2031,8 +2105,10 @@ export const aiLogRepo = {
 
 /* ==================== FITUR 4: CALENDAR FEED TOKEN ==================== */
 export function getCalendarFeedToken() {
-  const envTok = (process.env.CALENDAR_TOKEN || '').trim();
-  if (envTok) return envTok;
+  if (getCurrentUserId() === 1) {
+    const envTok = (process.env.CALENDAR_TOKEN || '').trim();
+    if (envTok) return envTok;
+  }
   let stored = stateRepo.get('calendar_feed_token');
   if (!stored) {
     stored = crypto.randomBytes(12).toString('hex');

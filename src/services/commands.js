@@ -1,13 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  MEMORI_UPLOADS_DIR,
-  OUTBOUND_UPLOADS_DIR,
-  VAULT_UPLOADS_DIR,
   auditRepo,
   catatanRepo,
   contactRepo,
   focusRepo,
+  getActiveUploadsDir,
   habitRepo,
   inferIsPresensi,
   inferRingLoud,
@@ -245,7 +243,7 @@ export async function handleSlashCommand({
 
       let mediaPath = null;
       if (mediaBuffer && mediaType === 'image') {
-        mediaPath = saveMediaFile(MEMORI_UPLOADS_DIR, 'uploads/memori', mediaBuffer, mimeType, fileName || 'memori');
+        mediaPath = saveMediaFile(getActiveUploadsDir('memori'), 'uploads/memori', mediaBuffer, mimeType, fileName || 'memori');
       }
 
       const saved = memoriRepo.create({
@@ -390,7 +388,7 @@ export async function handleSlashCommand({
         const key =
           args ||
           (fileName ? path.basename(fileName, path.extname(fileName)) : `File ${nowParts.dateStr} ${nowParts.timeStr}`);
-        const relPath = saveMediaFile(VAULT_UPLOADS_DIR, 'uploads/vault', mediaBuffer, mimeType, fileName || key);
+        const relPath = saveMediaFile(getActiveUploadsDir('vault'), 'uploads/vault', mediaBuffer, mimeType, fileName || key);
         const saved = vaultRepo.create({
           kata_kunci: key,
           konten: relPath,
@@ -1212,7 +1210,7 @@ export async function handleSlashCommand({
 
       let mediaPath = '';
       if (mediaBuffer && mediaType === 'image') {
-        mediaPath = saveMediaFile(OUTBOUND_UPLOADS_DIR, 'uploads/outbound', mediaBuffer, mimeType, fileName || 'outbound');
+        mediaPath = saveMediaFile(getActiveUploadsDir('outbound'), 'uploads/outbound', mediaBuffer, mimeType, fileName || 'outbound');
       }
 
       if (whenToken === 'sekarang' || whenToken === 'now') {

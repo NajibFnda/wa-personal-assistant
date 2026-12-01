@@ -11,14 +11,12 @@ import path from 'node:path';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import {
-  MEMORI_UPLOADS_DIR,
-  OUTBOUND_UPLOADS_DIR,
   PROJECT_ROOT,
-  VAULT_UPLOADS_DIR,
   catatanRepo,
   chatHistoryRepo,
   contactRepo,
   focusRepo,
+  getActiveUploadsDir,
   habitRepo,
   inferIsPresensi,
   inferRingLoud,
@@ -36,6 +34,8 @@ import {
   vaultRepo,
   wishlistRepo,
 } from '../config/db.js';
+import { getUserAuthDir, userRepo } from '../config/masterDb.js';
+import { getCurrentUserId, runWithUserContext } from '../config/userContext.js';
 import {
   addMinutesWib,
   formatCountdown,
@@ -70,28 +70,38 @@ import {
   sendWhatsAppToTarget,
 } from './notifier.js';
 
-const AUTH_DIR = path.join(PROJECT_ROOT, 'auth_info_baileys');
 const baileysLogger = pino({ level: 'silent' });
+const sessions = new Map(); // userId -> { sock, reconnectTimer, reconnectAttempts, isInitializing, waState }
 
-let sock = null;
-let reconnectTimer = null;
-let reconnectAttempts = 0;
-let isInitializing = false;
-
-const waState = {
-  status: 'disconnected', // 'disconnected' | 'connecting' | 'qr' | 'connected'
-  qrCodeDataUrl: null,
-  connectedPhone: null,
-  lastConnectedAt: null,
-  lastError: null,
-};
-
-export function getOwnerNumber() {
-  return String(process.env.NOMOR_UTAMA || '').replace(/\D/g, '');
+function getSession(userId = getCurrentUserId()) {
+  const uid = Math.max(1, Math.round(Number(userId) || 1));
+  let s = sessions.get(uid);
+  if (!s) {
+    s = {
+      userId: uid,
+      sock: null,
+      reconnectTimer: null,
+      reconnectAttempts: 0,
+      isInitializing: false,
+      waState: {
+        status: 'disconnected', // 'disconnected' | 'connecting' | 'qr' | 'connected'
+        qrCodeDataUrl: null,
+        connectedPhone: null,
+        lastConnectedAt: null,
+        lastError: null,
+      },
+    };
+    sessions.set(uid, s);
+  }
+  return s;
 }
 
-export function getOwnerJid() {
-  const num = getOwnerNumber();
+export function getOwnerNumber(userId = getCurrentUserId()) {
+  return userRepo.getOwnerPhoneForUser(userId);
+}
+
+export function getOwnerJid(userId = getCurrentUserId()) {
+  const num = getOwnerNumber(userId);
   return num ? `${num}@s.whatsapp.net` : null;
 }
 
@@ -99,7 +109,7 @@ export function getOwnerJid() {
  * PRD Section 2.2 Strict Single-User Whitelist & Silent Drop check.
  * Rejects all non-owner private chats, groups, broadcasts, newsletters, and fromMe messages.
  */
-export function isAllowedSender(msgKey, nomorUtama = process.env.NOMOR_UTAMA) {
+export function isAllowedSender(msgKey, nomorUtama = getOwnerNumber()) {
   const cleanNomor = String(nomorUtama || '').replace(/\D/g, '');
   if (!cleanNomor) return false;
   if (!msgKey || msgKey.fromMe !== false) return false;
@@ -123,23 +133,25 @@ export function isAllowedSender(msgKey, nomorUtama = process.env.NOMOR_UTAMA) {
   return false;
 }
 
-export function getWhatsAppStatus() {
+export function getWhatsAppStatus(userId = getCurrentUserId()) {
+  const s = getSession(userId);
+  const ownerNum = getOwnerNumber(userId);
   return {
-    ...waState,
-    ownerConfigured: Boolean(getOwnerNumber()),
-    ownerMasked: getOwnerNumber()
-      ? `${getOwnerNumber().slice(0, 4)}****${getOwnerNumber().slice(-3)}`
-      : null,
+    ...s.waState,
+    ownerConfigured: Boolean(ownerNum),
+    ownerMasked: ownerNum ? `${ownerNum.slice(0, 4)}****${ownerNum.slice(-3)}` : null,
   };
 }
 
 export async function sendTextToOwner(text) {
-  const jid = getOwnerJid();
-  if (!jid) throw new Error('NOMOR_UTAMA belum dikonfigurasi di .env');
-  if (!sock || waState.status !== 'connected') {
+  const uid = getCurrentUserId();
+  const s = getSession(uid);
+  const jid = getOwnerJid(uid);
+  if (!jid) throw new Error('NOMOR_UTAMA belum dikonfigurasi pada akun ini.');
+  if (!s.sock || s.waState.status !== 'connected') {
     throw new Error('WhatsApp belum terhubung.');
   }
-  const res = await sock.sendMessage(jid, { text });
+  const res = await s.sock.sendMessage(jid, { text });
   try {
     chatHistoryRepo.append('owner', 'assistant', text);
   } catch {
@@ -149,14 +161,16 @@ export async function sendTextToOwner(text) {
 }
 
 export async function sendTextToNumber(phoneNumber, text) {
+  const uid = getCurrentUserId();
+  const s = getSession(uid);
   const clean = normalizeWaPhone(phoneNumber);
   if (!clean) throw new Error('Nomor WhatsApp tujuan tidak valid.');
-  if (!sock || waState.status !== 'connected') {
+  if (!s.sock || s.waState.status !== 'connected') {
     throw new Error('WhatsApp belum terhubung.');
   }
-  const res = await sock.sendMessage(`${clean}@s.whatsapp.net`, { text });
+  const res = await s.sock.sendMessage(`${clean}@s.whatsapp.net`, { text });
   try {
-    const ownerNum = getOwnerNumber();
+    const ownerNum = getOwnerNumber(uid);
     const key = ownerNum && clean === ownerNum ? 'owner' : `vip:${clean}`;
     chatHistoryRepo.append(key, 'assistant', text);
   } catch {
@@ -166,21 +180,23 @@ export async function sendTextToNumber(phoneNumber, text) {
 }
 
 export async function sendImageToNumber(phoneNumber, imagePathOrBuffer, caption = '') {
+  const uid = getCurrentUserId();
+  const s = getSession(uid);
   const clean = normalizeWaPhone(phoneNumber);
   if (!clean) throw new Error('Nomor WhatsApp tujuan tidak valid.');
-  if (!sock || waState.status !== 'connected') {
+  if (!s.sock || s.waState.status !== 'connected') {
     throw new Error('WhatsApp belum terhubung.');
   }
   const imageBuf = Buffer.isBuffer(imagePathOrBuffer)
     ? imagePathOrBuffer
     : fs.readFileSync(String(imagePathOrBuffer));
   const cleanCaption = String(caption || '');
-  const res = await sock.sendMessage(`${clean}@s.whatsapp.net`, {
+  const res = await s.sock.sendMessage(`${clean}@s.whatsapp.net`, {
     image: imageBuf,
     caption: cleanCaption,
   });
   try {
-    const ownerNum = getOwnerNumber();
+    const ownerNum = getOwnerNumber(uid);
     const key = ownerNum && clean === ownerNum ? 'owner' : `vip:${clean}`;
     const histLine = cleanCaption
       ? `[Gambar yang dikirim bot]: ${cleanCaption}`
@@ -207,13 +223,15 @@ export function resolveOutboundTarget(query) {
 }
 
 export async function sendDocumentToOwner(filePath, fileName, caption = '', mimetype = 'application/octet-stream') {
-  const jid = getOwnerJid();
-  if (!jid) throw new Error('NOMOR_UTAMA belum dikonfigurasi di .env');
-  if (!sock || waState.status !== 'connected') {
+  const uid = getCurrentUserId();
+  const s = getSession(uid);
+  const jid = getOwnerJid(uid);
+  if (!jid) throw new Error('NOMOR_UTAMA belum dikonfigurasi pada akun ini.');
+  if (!s.sock || s.waState.status !== 'connected') {
     throw new Error('WhatsApp belum terhubung.');
   }
   const buffer = fs.readFileSync(filePath);
-  return sock.sendMessage(jid, {
+  return s.sock.sendMessage(jid, {
     document: buffer,
     fileName,
     mimetype,
@@ -704,7 +722,7 @@ export async function executeIntent({
     case 'SIMPAN_MEMORI': {
       let mediaPath = null;
       if (mediaBuffer && mediaType === 'image') {
-        mediaPath = saveMediaBuffer(MEMORI_UPLOADS_DIR, 'uploads/memori', mediaBuffer, mimeType, fileName || 'memori');
+        mediaPath = saveMediaBuffer(getActiveUploadsDir('memori'), 'uploads/memori', mediaBuffer, mimeType, fileName || 'memori');
       }
       const tanggal = normalizeDateStr(payload.tanggal) || nowParts.dateStr;
       const hari = normalizeHari(payload.hari) || getHariFromDateStr(tanggal);
@@ -903,7 +921,7 @@ export async function executeIntent({
       const kataKunci = resolveVaultKeyword(payload, rawText, fileName);
 
       if (mediaBuffer && (mediaType === 'document' || mediaType === 'image' || mediaType === 'audio')) {
-        const relPath = saveMediaBuffer(VAULT_UPLOADS_DIR, 'uploads/vault', mediaBuffer, mimeType, fileName || kataKunci);
+        const relPath = saveMediaBuffer(getActiveUploadsDir('vault'), 'uploads/vault', mediaBuffer, mimeType, fileName || kataKunci);
         const saved = vaultRepo.create({
           kata_kunci: kataKunci,
           konten: relPath,
@@ -1187,7 +1205,7 @@ export async function executeIntent({
 
       let mediaPath = '';
       if (mediaBuffer && mediaType === 'image') {
-        mediaPath = saveMediaBuffer(OUTBOUND_UPLOADS_DIR, 'uploads/outbound', mediaBuffer, mimeType, fileName || 'outbound');
+        mediaPath = saveMediaBuffer(getActiveUploadsDir('outbound'), 'uploads/outbound', mediaBuffer, mimeType, fileName || 'outbound');
       }
 
       if (modeRaw === 'SEKARANG') {
@@ -1545,7 +1563,10 @@ async function processTargetOkMessage(rawMsg) {
   if (!outcome) return; // Strict Silent Drop
 
   try {
-    await sock.sendMessage(rawMsg.key.remoteJid, { text: outcome.targetReply }, { quoted: rawMsg });
+    const activeSock = getSession().sock;
+    if (activeSock) {
+      await activeSock.sendMessage(rawMsg.key.remoteJid, { text: outcome.targetReply }, { quoted: rawMsg });
+    }
   } catch (err) {
     console.error('[WhatsApp] Failed replying target OK ack:', err?.message || err);
   }
@@ -1567,6 +1588,7 @@ async function processTargetOkMessage(rawMsg) {
 /* ==================== SANDBOXED VIP PARTNER MODE (ZERO-LEAK) ==================== */
 
 export function getVipNumbersFromEnv() {
+  if (getCurrentUserId() !== 1) return [];
   const raw = [process.env.NOMOR_PACAR, process.env.VIP_NUMBERS].filter(Boolean).join(',');
   if (!raw.trim()) return [];
   return [...new Set(raw.split(/[,;\s]+/).map((s) => normalizeWaPhone(s)).filter(Boolean))];
@@ -1813,7 +1835,7 @@ export async function handleVipSlashCommand({
 
       let mediaPath = '';
       if (mediaBuffer && mediaType === 'image') {
-        mediaPath = saveMediaBuffer(OUTBOUND_UPLOADS_DIR, 'uploads/outbound', mediaBuffer, mimeType, fileName || 'vip');
+        mediaPath = saveMediaBuffer(getActiveUploadsDir('outbound'), 'uploads/outbound', mediaBuffer, mimeType, fileName || 'vip');
       }
 
       if (parsed.mode === 'SEKARANG') {
@@ -1996,7 +2018,7 @@ export async function executeVipIntent({
 
       let mediaPath = '';
       if (mediaBuffer && mediaType === 'image') {
-        mediaPath = saveMediaBuffer(OUTBOUND_UPLOADS_DIR, 'uploads/outbound', mediaBuffer, mimeType, fileName || 'vip');
+        mediaPath = saveMediaBuffer(getActiveUploadsDir('outbound'), 'uploads/outbound', mediaBuffer, mimeType, fileName || 'vip');
       }
 
       let mode = String(payload.mode_jadwal || '').trim().toUpperCase();
@@ -2198,6 +2220,8 @@ async function processVipMessage(rawMsg) {
   const extracted = extractMessagePayload(rawMsg);
   if (!extracted) return;
 
+  const activeSock = getSession().sock;
+  if (!activeSock) return;
   const replyJid = rawMsg.key.remoteJid;
   let mediaBuffer = null;
 
@@ -2213,7 +2237,7 @@ async function processVipMessage(rawMsg) {
         {},
         {
           logger: baileysLogger,
-          reuploadRequest: sock.updateMediaMessage,
+          reuploadRequest: activeSock.updateMediaMessage,
         }
       );
     }
@@ -2231,13 +2255,13 @@ async function processVipMessage(rawMsg) {
 
     if (outcome.imagePath) {
       const imgBuf = fs.readFileSync(outcome.imagePath);
-      await sock.sendMessage(
+      await activeSock.sendMessage(
         replyJid,
         { image: imgBuf, caption: outcome.text || '' },
         { quoted: rawMsg }
       );
     } else if (outcome.text) {
-      await sock.sendMessage(replyJid, { text: outcome.text }, { quoted: rawMsg });
+      await activeSock.sendMessage(replyJid, { text: outcome.text }, { quoted: rawMsg });
     }
 
     if (outcome.notifyOwner && outcome.ownerReport) {
@@ -2251,7 +2275,7 @@ async function processVipMessage(rawMsg) {
   } catch (err) {
     console.error('[WhatsApp-VIP] Error handling VIP message:', err);
     try {
-      await sock.sendMessage(
+      await activeSock.sendMessage(
         replyJid,
         { text: `⚠️ Maaf ya, terjadi kendala saat memproses pesanmu: ${err?.message || 'Kesalahan internal'}` },
         { quoted: rawMsg }
@@ -2327,6 +2351,8 @@ async function processAllowedMessage(rawMsg) {
   const extracted = extractMessagePayload(rawMsg);
   if (!extracted) return;
 
+  const activeSock = getSession().sock;
+  if (!activeSock) return;
   const replyJid = rawMsg.key.remoteJid;
   let mediaBuffer = null;
 
@@ -2342,7 +2368,7 @@ async function processAllowedMessage(rawMsg) {
         {},
         {
           logger: baileysLogger,
-          reuploadRequest: sock.updateMediaMessage,
+          reuploadRequest: activeSock.updateMediaMessage,
         }
       );
     }
@@ -2414,7 +2440,7 @@ async function processAllowedMessage(rawMsg) {
 
     if (outcome.documentPath) {
       const docBuf = fs.readFileSync(outcome.documentPath);
-      await sock.sendMessage(
+      await activeSock.sendMessage(
         replyJid,
         {
           document: docBuf,
@@ -2426,7 +2452,7 @@ async function processAllowedMessage(rawMsg) {
       );
     } else if (outcome.imagePath) {
       const imgBuf = fs.readFileSync(outcome.imagePath);
-      await sock.sendMessage(
+      await activeSock.sendMessage(
         replyJid,
         {
           image: imgBuf,
@@ -2435,7 +2461,7 @@ async function processAllowedMessage(rawMsg) {
         { quoted: rawMsg }
       );
     } else if (outcome.text) {
-      await sock.sendMessage(replyJid, { text: outcome.text }, { quoted: rawMsg });
+      await activeSock.sendMessage(replyJid, { text: outcome.text }, { quoted: rawMsg });
     }
   } catch (err) {
     console.error('[WhatsApp] Error handling message:', err);
@@ -2447,7 +2473,7 @@ async function processAllowedMessage(rawMsg) {
       // keep plain message
     }
     try {
-      await sock.sendMessage(
+      await activeSock.sendMessage(
         replyJid,
         {
           text: `⚠️ Maaf, terjadi kendala saat memproses pesanmu: ${readableError}`,
@@ -2480,38 +2506,45 @@ async function resolveLatestWaVersion() {
   return undefined;
 }
 
-export async function initWhatsApp({ resetBackoff = false } = {}) {
-  if (isInitializing) return;
-  isInitializing = true;
+export async function initWhatsApp({ userId = getCurrentUserId(), resetBackoff = false } = {}) {
+  const uid = Math.max(1, Math.round(Number(userId) || 1));
+  const user = userRepo.getById(uid);
+  if (!user || !user.is_active) return;
+
+  const s = getSession(uid);
+  if (s.isInitializing) return;
+  s.isInitializing = true;
 
   if (resetBackoff) {
-    reconnectAttempts = 0;
+    s.reconnectAttempts = 0;
   }
 
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
+  if (s.reconnectTimer) {
+    clearTimeout(s.reconnectTimer);
+    s.reconnectTimer = null;
   }
 
-  // Safely close any previous socket instance so stale close events cannot interfere
-  if (sock) {
+  // Safely close any previous socket instance for this user
+  if (s.sock) {
     try {
-      sock.end(undefined);
+      s.sock.end(undefined);
     } catch {
       // ignore
     }
-    sock = null;
+    s.sock = null;
   }
 
-  try {
-    waState.status = 'connecting';
-    waState.lastError = null;
-    fs.mkdirSync(AUTH_DIR, { recursive: true });
+  const authDir = getUserAuthDir(uid);
 
-    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  try {
+    s.waState.status = 'connecting';
+    s.waState.lastError = null;
+    fs.mkdirSync(authDir, { recursive: true });
+
+    const { state, saveCreds } = await useMultiFileAuthState(authDir);
     const version = await resolveLatestWaVersion();
     if (version) {
-      console.log(`[WhatsApp] Menggunakan versi WA Web: ${version.join('.')}`);
+      console.log(`[WhatsApp #${uid}] Menggunakan versi WA Web: ${version.join('.')}`);
     }
 
     const currentSock = makeWASocket({
@@ -2522,7 +2555,7 @@ export async function initWhatsApp({ resetBackoff = false } = {}) {
       markOnlineOnConnect: false,
       syncFullHistory: false,
     });
-    sock = currentSock;
+    s.sock = currentSock;
 
     registerWhatsAppSender(sendTextToOwner);
     registerTargetWhatsAppSender(sendTextToNumber);
@@ -2531,32 +2564,34 @@ export async function initWhatsApp({ resetBackoff = false } = {}) {
     currentSock.ev.on('creds.update', saveCreds);
 
     currentSock.ev.on('connection.update', async (update) => {
-      if (currentSock !== sock) return; // ignore events from superseded sockets
+      if (currentSock !== s.sock) return; // ignore events from superseded sockets
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
-        reconnectAttempts = 0;
-        waState.status = 'qr';
-        waState.lastError = null;
+        s.reconnectAttempts = 0;
+        s.waState.status = 'qr';
+        s.waState.lastError = null;
         try {
-          waState.qrCodeDataUrl = await QRCode.toDataURL(qr, {
+          s.waState.qrCodeDataUrl = await QRCode.toDataURL(qr, {
             width: 300,
             margin: 2,
           });
         } catch (err) {
-          console.error('[WhatsApp] Failed to encode QR DataURL:', err.message);
+          console.error(`[WhatsApp #${uid}] Failed to encode QR DataURL:`, err.message);
         }
-        console.log('[WhatsApp] QR Code siap discan melalui Web Dashboard.');
+        console.log(`[WhatsApp #${uid}] QR Code siap discan melalui Web Dashboard.`);
+        emitDataChange('status', 'system', { userId: uid });
       }
 
       if (connection === 'open') {
-        reconnectAttempts = 0;
-        waState.status = 'connected';
-        waState.qrCodeDataUrl = null;
-        waState.lastError = null;
-        waState.lastConnectedAt = getWibParts().display;
-        waState.connectedPhone = currentSock.user?.id ? currentSock.user.id.split(':')[0] : null;
-        console.log(`[WhatsApp] Terhubung sebagai ${waState.connectedPhone || 'bot'}`);
+        s.reconnectAttempts = 0;
+        s.waState.status = 'connected';
+        s.waState.qrCodeDataUrl = null;
+        s.waState.lastError = null;
+        s.waState.lastConnectedAt = getWibParts().display;
+        s.waState.connectedPhone = currentSock.user?.id ? currentSock.user.id.split(':')[0] : null;
+        console.log(`[WhatsApp #${uid}] Terhubung sebagai ${s.waState.connectedPhone || 'bot'}`);
+        emitDataChange('status', 'system', { userId: uid });
       }
 
       if (connection === 'close') {
@@ -2565,104 +2600,146 @@ export async function initWhatsApp({ resetBackoff = false } = {}) {
           lastDisconnect?.error?.statusCode;
         const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
 
-        waState.status = 'disconnected';
-        waState.qrCodeDataUrl = null;
-        waState.connectedPhone = null;
-        waState.lastError = loggedOut
+        s.waState.status = 'disconnected';
+        s.waState.qrCodeDataUrl = null;
+        s.waState.connectedPhone = null;
+        s.waState.lastError = loggedOut
           ? 'Sesi WhatsApp logout. Silakan scan ulang QR Code.'
           : lastDisconnect?.error?.message || `Koneksi terputus (kode ${statusCode || 'unknown'})`;
+        emitDataChange('status', 'system', { userId: uid });
+
+        const latestUser = userRepo.getById(uid);
+        if (!latestUser || !latestUser.is_active) {
+          return;
+        }
 
         if (loggedOut) {
-          console.warn(`[WhatsApp] Session logged out (kode ${statusCode}). Clearing auth folder and restarting QR flow...`);
+          console.warn(`[WhatsApp #${uid}] Session logged out (kode ${statusCode}). Clearing auth folder...`);
           try {
-            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+            fs.rmSync(authDir, { recursive: true, force: true });
           } catch {
             // ignore
           }
-          reconnectAttempts = 0;
-          reconnectTimer = setTimeout(() => {
-            initWhatsApp().catch(() => {});
-          }, 2500);
+          s.reconnectAttempts = 0;
+          if (uid === 1) {
+            s.reconnectTimer = setTimeout(() => {
+              initWhatsApp({ userId: uid }).catch(() => {});
+            }, 2500);
+          }
         } else {
-          reconnectAttempts += 1;
-          const delayMs = Math.min(30000, 2000 * Math.pow(1.5, reconnectAttempts - 1));
+          s.reconnectAttempts += 1;
+          const delayMs = Math.min(30000, 2000 * Math.pow(1.5, s.reconnectAttempts - 1));
           console.log(
-            `[WhatsApp] Koneksi terputus (kode ${statusCode || 'unknown'}): ${waState.lastError}. Reconnecting in ${Math.round(delayMs / 1000)}s...`
+            `[WhatsApp #${uid}] Koneksi terputus (kode ${statusCode || 'unknown'}): ${s.waState.lastError}. Reconnecting in ${Math.round(delayMs / 1000)}s...`
           );
-          reconnectTimer = setTimeout(() => {
-            initWhatsApp().catch(() => {});
+          s.reconnectTimer = setTimeout(() => {
+            initWhatsApp({ userId: uid }).catch(() => {});
           }, delayMs);
         }
       }
     });
 
     currentSock.ev.on('messages.upsert', async (upsert) => {
-      if (currentSock !== sock) return;
+      if (currentSock !== s.sock) return;
       if (upsert.type !== 'notify') return;
 
       for (const msg of upsert.messages || []) {
         if (!msg.message) continue;
 
-        // STRICT SINGLE-USER WHITELIST + SILENT DROP (PRD Section 2.2)
-        if (isAllowedSender(msg.key)) {
-          processAllowedMessage(msg).catch((err) => {
-            console.error('[WhatsApp] Uncaught message handler error:', err);
-          });
-          continue;
-        }
+        runWithUserContext(uid, () => {
+          // STRICT SINGLE-USER WHITELIST + SILENT DROP (scoped to user #uid)
+          if (isAllowedSender(msg.key)) {
+            processAllowedMessage(msg).catch((err) => {
+              console.error(`[WhatsApp #${uid}] Uncaught message handler error:`, err);
+            });
+            return;
+          }
 
-        // SANDBOXED VIP PARTNER MODE (AI Chat, Image Gen, Self/Owner Alarms — ZERO access to owner private data)
-        if (isVipSender(msg.key)) {
-          processVipMessage(msg).catch((err) => {
-            console.error('[WhatsApp-VIP] Uncaught VIP handler error:', err);
-          });
-          continue;
-        }
+          // SANDBOXED VIP GUEST MODE (scoped strictly to user #uid's own VIP contacts)
+          if (isVipSender(msg.key)) {
+            processVipMessage(msg).catch((err) => {
+              console.error(`[WhatsApp-VIP #${uid}] Uncaught VIP handler error:`, err);
+            });
+            return;
+          }
 
-        // NARROW ZERO-LEAK EXCEPTION: Only allow active outbound alarm targets to reply "ok" to stop their own reminder
-        processTargetOkMessage(msg).catch((err) => {
-          console.error('[WhatsApp] Uncaught target ok handler error:', err);
+          // NARROW ZERO-LEAK EXCEPTION: active outbound targets replying "ok"
+          processTargetOkMessage(msg).catch((err) => {
+            console.error(`[WhatsApp #${uid}] Uncaught target ok handler error:`, err);
+          });
         });
       }
     });
   } catch (err) {
-    waState.status = 'disconnected';
-    waState.lastError = err.message;
-    console.error('[WhatsApp] Initialization failed:', err.message);
-    reconnectTimer = setTimeout(() => {
-      initWhatsApp().catch(() => {});
+    s.waState.status = 'disconnected';
+    s.waState.lastError = err.message;
+    console.error(`[WhatsApp #${uid}] Initialization failed:`, err.message);
+    s.reconnectTimer = setTimeout(() => {
+      initWhatsApp({ userId: uid }).catch(() => {});
     }, 10000);
   } finally {
-    isInitializing = false;
+    s.isInitializing = false;
   }
 }
 
-export async function logoutWhatsApp() {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
+export async function stopWhatsAppSession(userId = getCurrentUserId(), { clearAuth = false } = {}) {
+  const uid = Math.max(1, Math.round(Number(userId) || 1));
+  const s = getSession(uid);
+  if (s.reconnectTimer) {
+    clearTimeout(s.reconnectTimer);
+    s.reconnectTimer = null;
   }
   try {
-    if (sock) {
-      await sock.logout().catch(() => {});
-      sock.end(undefined);
+    if (s.sock) {
+      if (clearAuth) {
+        await s.sock.logout().catch(() => {});
+      }
+      s.sock.end(undefined);
     }
   } catch {
     // ignore
   }
-  sock = null;
-  try {
-    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-  } catch {
-    // ignore
+  s.sock = null;
+  s.reconnectAttempts = 0;
+  s.waState.status = 'disconnected';
+  s.waState.qrCodeDataUrl = null;
+  s.waState.connectedPhone = null;
+  s.waState.lastError = null;
+  if (clearAuth) {
+    try {
+      fs.rmSync(getUserAuthDir(uid), { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
   }
-  reconnectAttempts = 0;
-  waState.status = 'disconnected';
-  waState.qrCodeDataUrl = null;
-  waState.connectedPhone = null;
-  waState.lastError = null;
+}
 
+export async function logoutWhatsApp(userId = getCurrentUserId()) {
+  const uid = Math.max(1, Math.round(Number(userId) || 1));
+  await stopWhatsAppSession(uid, { clearAuth: true });
   setTimeout(() => {
-    initWhatsApp({ resetBackoff: true }).catch(() => {});
+    initWhatsApp({ userId: uid, resetBackoff: true }).catch(() => {});
   }, 1000);
+}
+
+/**
+ * Boot primary Admin WhatsApp session plus any active secondary user who has already linked creds.json.
+ * Users who have not scanned QR yet stay lazy (0 MB RAM) until they click Reconnect/Scan QR in Dashboard.
+ */
+export async function initAllWhatsAppSessions() {
+  const activeUsers = userRepo.listActive();
+  let delayMs = 0;
+  for (const user of activeUsers) {
+    const authDir = getUserAuthDir(user.id);
+    const hasSavedCreds = fs.existsSync(path.join(authDir, 'creds.json'));
+    if (user.id === 1 || hasSavedCreds) {
+      const startDelay = delayMs;
+      delayMs += 1500;
+      setTimeout(() => {
+        initWhatsApp({ userId: user.id }).catch((err) => {
+          console.error(`[WhatsApp #${user.id}] Startup init error:`, err?.message || err);
+        });
+      }, startDelay);
+    }
+  }
 }

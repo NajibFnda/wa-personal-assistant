@@ -7,6 +7,8 @@ node_modules/
 *.key
 
 # Runtime data & sessions
+data/
+.master_key
 assistant.db
 assistant.db-shm
 assistant.db-wal

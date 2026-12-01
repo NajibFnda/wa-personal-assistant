@@ -25,26 +25,83 @@
   <script src="https://unpkg.com/lucide@latest" defer></script>
 </head>
 <body>
-  <!-- Optional PIN Lock Overlay -->
+  <!-- Multi-User Auth / Admin PIN Modal -->
   <div id="pin-overlay" class="pin-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="pin-title">
-    <div class="pin-card">
+    <div class="pin-card auth-card">
       <div class="pin-icon-wrap">
-        <i data-lucide="lock" class="icon-24"></i>
+        <i data-lucide="shield-check" class="icon-24"></i>
       </div>
-      <h2 id="pin-title">Dashboard Terkunci</h2>
-      <p class="muted">Masukkan PIN akses untuk membuka Personal Assistant.</p>
-      <form id="pin-form" class="stack-md">
-        <input id="pin-input" type="password" inputmode="numeric" autocomplete="current-password" placeholder="Masukkan PIN akses..." required />
+      <h2 id="pin-title">Masuk Personal Assistant</h2>
+      <p class="muted text-sm">Masuk ke akun pribadimu (BYOK) atau daftar akun baru dengan kode undangan.</p>
+
+      <div class="auth-tabs" role="tablist">
+        <button id="auth-tab-login" class="auth-tab active" type="button" data-auth-mode="login">Masuk Akun</button>
+        <button id="auth-tab-pin" class="auth-tab" type="button" data-auth-mode="pin">PIN Pemilik</button>
+        <button id="auth-tab-register" class="auth-tab" type="button" data-auth-mode="register">Daftar Akun</button>
+      </div>
+
+      <!-- Mode 1: Username + Password Login -->
+      <form id="login-form" class="stack-md">
+        <label class="field text-left">
+          <span>Username</span>
+          <input id="login-username" type="text" autocomplete="username" placeholder="Contoh: raka" required />
+        </label>
+        <label class="field text-left">
+          <span>Password</span>
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="Masukkan password..." required />
+        </label>
+        <p id="login-error" class="form-error hidden"></p>
+        <button type="submit" class="btn btn-primary btn-full">
+          <i data-lucide="log-in" class="icon-16"></i>
+          <span>Masuk ke Akun</span>
+        </button>
+      </form>
+
+      <!-- Mode 2: Quick Admin PIN Login -->
+      <form id="pin-form" class="stack-md hidden">
+        <input id="pin-input" type="password" inputmode="numeric" autocomplete="current-password" placeholder="Masukkan PIN pemilik..." required />
         <p id="pin-error" class="form-error hidden"></p>
         <button type="submit" class="btn btn-primary btn-full">
           <i data-lucide="unlock" class="icon-16"></i>
           <span>Buka Dashboard Pemilik</span>
         </button>
-        <button id="btn-pin-cancel" type="button" class="btn btn-ghost btn-full">
-          <i data-lucide="eye" class="icon-15"></i>
-          <span>Lanjutkan sebagai Tamu</span>
+      </form>
+
+      <!-- Mode 3: Register BYOK Account -->
+      <form id="register-form" class="stack-md hidden">
+        <div class="form-row">
+          <label class="field text-left">
+            <span>Username</span>
+            <input id="reg-username" type="text" autocomplete="username" placeholder="Contoh: raka" required />
+          </label>
+          <label class="field text-left">
+            <span>Nama Tampilan</span>
+            <input id="reg-display" type="text" placeholder="Contoh: Raka" required />
+          </label>
+        </div>
+        <label class="field text-left">
+          <span>Password (min. 6 karakter)</span>
+          <input id="reg-password" type="password" autocomplete="new-password" placeholder="Buat password kuat..." required />
+        </label>
+        <label class="field text-left">
+          <span>Nomor WhatsApp Utama</span>
+          <input id="reg-phone" type="tel" placeholder="0812xxxxxxxx (nomor WA pribadimu)" />
+        </label>
+        <label class="field text-left" id="reg-invite-wrap">
+          <span>Kode Undangan dari Admin</span>
+          <input id="reg-invite" type="text" class="mono" placeholder="Contoh: INV-AB12-CD34" />
+        </label>
+        <p id="register-error" class="form-error hidden"></p>
+        <button type="submit" class="btn btn-primary btn-full">
+          <i data-lucide="user-plus" class="icon-16"></i>
+          <span>Buat Akun Baru</span>
         </button>
       </form>
+
+      <button id="btn-pin-cancel" type="button" class="btn btn-ghost btn-full">
+        <i data-lucide="eye" class="icon-15"></i>
+        <span>Lanjutkan sebagai Tamu</span>
+      </button>
     </div>
   </div>
 
@@ -96,12 +153,18 @@
             <button id="btn-open-audit-logs" class="island-icon-btn icon-only" type="button" title="Log Keamanan & Akses" aria-label="Log Keamanan dan Akses">
               <i data-lucide="shield" class="icon-15"></i>
             </button>
-            <button id="btn-lock-app" class="island-icon-btn icon-only hidden" type="button" title="Kunci Dashboard (Kembali ke Mode Tamu)" aria-label="Kunci Dashboard">
-              <i data-lucide="lock" class="icon-15"></i>
+            <button id="btn-account-settings" class="island-icon-btn icon-only hidden" type="button" title="Pengaturan Akun & API Key (BYOK)" aria-label="Pengaturan Akun">
+              <i data-lucide="user-cog" class="icon-15"></i>
             </button>
-            <button id="btn-guest-login" class="btn btn-primary btn-sm hidden" type="button" title="Masuk sebagai Pemilik (PIN)">
+            <button id="btn-admin-panel" class="island-icon-btn icon-only hidden" type="button" title="Panel Admin (Akun & Kode Undangan)" aria-label="Panel Admin">
+              <i data-lucide="users" class="icon-15"></i>
+            </button>
+            <button id="btn-lock-app" class="island-icon-btn icon-only hidden" type="button" title="Keluar / Kembali ke Mode Tamu" aria-label="Keluar Akun">
+              <i data-lucide="log-out" class="icon-15"></i>
+            </button>
+            <button id="btn-guest-login" class="btn btn-primary btn-sm hidden" type="button" title="Masuk atau Daftar Akun">
               <i data-lucide="log-in" class="icon-14"></i>
-              <span>Masuk Pemilik</span>
+              <span>Masuk / Daftar</span>
             </button>
           </div>
         </div>
@@ -127,7 +190,7 @@
           </button>
           <button class="pill-nav-item" data-tab="memori" type="button">
             <i data-lucide="heart" class="icon-15"></i>
-            <span>Brankas Pacar</span>
+            <span>Memori &amp; Momen</span>
           </button>
           <button class="pill-nav-item" data-tab="catatan" type="button">
             <i data-lucide="book-open" class="icon-15"></i>
@@ -156,12 +219,12 @@
           </span>
           <div>
             <div class="fw-600 text-sm">Mode Tamu (Pratinjau Tampilan)</div>
-            <div class="text-xs muted">Database pribadi terkunci sepenuhnya. Kamu hanya melihat antarmuka web tanpa data pemilik.</div>
+            <div class="text-xs muted">Database pribadi terkunci sepenuhnya. Masuk ke akunmu atau daftar dengan kode undangan untuk memakai bot pribadimu.</div>
           </div>
         </div>
         <button id="btn-guest-login-banner" class="btn btn-primary btn-sm" type="button">
           <i data-lucide="key-round" class="icon-14"></i>
-          <span>Masuk Pemilik</span>
+          <span>Masuk / Daftar</span>
         </button>
       </div>
 
@@ -1089,7 +1152,7 @@
       </button>
       <button class="dock-item" data-tab="memori" type="button">
         <i data-lucide="heart" class="icon-18"></i>
-        <span>Pacar</span>
+        <span>Memori</span>
       </button>
       <button class="dock-item" data-tab="catatan" type="button">
         <i data-lucide="book-open" class="icon-18"></i>
@@ -2162,6 +2225,153 @@
 
   <!-- Toast Container -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Modal Pengaturan Akun & BYOK API Keys -->
+  <div id="modal-account" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="account-modal-title">
+    <div class="modal-backdrop" data-close-modal="modal-account"></div>
+    <div class="modal-content modal-lg">
+      <div class="modal-header">
+        <div class="card-title-group">
+          <span class="title-icon"><i data-lucide="user-cog" class="icon-18"></i></span>
+          <div>
+            <h3 id="account-modal-title">Pengaturan Akun &amp; API Key (BYOK)</h3>
+            <p class="text-xs muted" id="acc-header-meta">Seluruh API key disimpan terenkripsi AES-256-GCM dan khusus untuk akunmu.</p>
+          </div>
+        </div>
+        <button class="icon-btn" type="button" data-close-modal="modal-account" aria-label="Tutup">
+          <i data-lucide="x" class="icon-16"></i>
+        </button>
+      </div>
+
+      <form id="form-account-profile" class="stack-md">
+        <div class="form-row">
+          <label class="field">
+            <span>Nama Tampilan</span>
+            <input id="acc-display-name" type="text" required />
+          </label>
+          <label class="field">
+            <span>Nomor WhatsApp Utama (Whitelist Bot)</span>
+            <input id="acc-nomor-utama" type="tel" placeholder="0812xxxxxxxx" />
+          </label>
+        </div>
+
+        <div class="settings-box">
+          <div class="settings-box-title">
+            <i data-lucide="cpu" class="icon-15"></i>
+            <span>API Key AI Pribadi (Bring Your Own Key)</span>
+          </div>
+          <p class="text-xs muted">Masukkan API key milikmu sendiri agar bot tidak memakai kuota akun lain. Kosongkan kolom jika tidak ingin mengganti key yang sudah tersimpan.</p>
+
+          <label class="field">
+            <span>GROQ API Key <span id="acc-groq-status" class="pill pill-muted mono" style="margin-left:6px;">Belum diisi</span></span>
+            <input id="acc-groq-key" type="password" autocomplete="off" placeholder="gsk_... (sangat disarankan: respon cepat &amp; Voice Note Whisper)" />
+          </label>
+          <label class="field">
+            <span>Google Gemini API Key <span id="acc-gemini-status" class="pill pill-muted mono" style="margin-left:6px;">Belum diisi</span></span>
+            <input id="acc-gemini-key" type="password" autocomplete="off" placeholder="AIza... (untuk membaca PDF, foto, dan fallback AI)" />
+          </label>
+          <div class="form-row">
+            <label class="field">
+              <span>Cloudflare Account ID (Opsional Gambar FLUX) <span id="acc-cf-status" class="pill pill-muted mono" style="margin-left:4px;">Opsional</span></span>
+              <input id="acc-cf-account" type="text" autocomplete="off" placeholder="Account ID Cloudflare" />
+            </label>
+            <label class="field">
+              <span>Cloudflare API Token (Workers AI)</span>
+              <input id="acc-cf-token" type="password" autocomplete="off" placeholder="cfut_..." />
+            </label>
+          </div>
+          <label class="field">
+            <span>Hugging Face Token (Opsional Gambar FLUX) <span id="acc-hf-status" class="pill pill-muted mono" style="margin-left:6px;">Opsional</span></span>
+            <input id="acc-hf-token" type="password" autocomplete="off" placeholder="hf_..." />
+          </label>
+        </div>
+
+        <div class="settings-box">
+          <div class="settings-box-title">
+            <i data-lucide="lock" class="icon-15"></i>
+            <span>Keamanan &amp; Password Akun</span>
+          </div>
+          <div class="form-row">
+            <label class="field" id="acc-cur-pw-wrap">
+              <span>Password Saat Ini</span>
+              <input id="acc-current-password" type="password" autocomplete="current-password" placeholder="Wajib jika sudah punya password" />
+            </label>
+            <label class="field">
+              <span>Password Baru (Opsional)</span>
+              <input id="acc-new-password" type="password" autocomplete="new-password" placeholder="Min. 6 karakter" />
+            </label>
+          </div>
+          <div class="text-xs muted" id="acc-storage-meta">Penyimpanan terpakai: 0 KB / 50 MB</div>
+        </div>
+
+        <div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
+          <button id="btn-acc-open-qr" type="button" class="btn btn-secondary btn-sm">
+            <i data-lucide="qr-code" class="icon-14"></i>
+            <span>Scan QR WhatsApp Bot Saya</span>
+          </button>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-ghost" data-close-modal="modal-account">Tutup</button>
+            <button type="submit" class="btn btn-primary">Simpan Pengaturan Akun</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal Panel Admin (Kode Undangan & Kelola Akun) -->
+  <div id="modal-admin" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="admin-modal-title">
+    <div class="modal-backdrop" data-close-modal="modal-admin"></div>
+    <div class="modal-content modal-lg">
+      <div class="modal-header">
+        <div class="card-title-group">
+          <span class="title-icon"><i data-lucide="users" class="icon-18"></i></span>
+          <div>
+            <h3 id="admin-modal-title">Panel Admin (Akun &amp; Kode Undangan)</h3>
+            <p class="text-xs muted" id="admin-quota-sub">Kelola kode undangan pendaftaran dan akun pengguna aktif.</p>
+          </div>
+        </div>
+        <button class="icon-btn" type="button" data-close-modal="modal-admin" aria-label="Tutup">
+          <i data-lucide="x" class="icon-16"></i>
+        </button>
+      </div>
+
+      <div class="stack-md">
+        <div class="settings-box">
+          <div class="settings-box-title">
+            <i data-lucide="ticket" class="icon-15"></i>
+            <span>Buat Kode Undangan Baru</span>
+          </div>
+          <form id="form-admin-invite" class="form-row" style="align-items:flex-end;">
+            <label class="field">
+              <span>Label / Catatan</span>
+              <input id="admin-invite-label" type="text" placeholder="Contoh: Untuk Raka" />
+            </label>
+            <label class="field" style="max-width:120px;">
+              <span>Maks. Pakai</span>
+              <input id="admin-invite-max" type="number" min="1" max="50" value="1" />
+            </label>
+            <button type="submit" class="btn btn-primary btn-sm" style="height:38px;">
+              <i data-lucide="plus" class="icon-14"></i>
+              <span>Buat Kode</span>
+            </button>
+          </form>
+          <div id="admin-invites-list" class="list-stack" style="margin-top:10px;"></div>
+        </div>
+
+        <div class="settings-box">
+          <div class="settings-box-title">
+            <i data-lucide="server" class="icon-15"></i>
+            <span>Daftar Akun Terdaftar</span>
+          </div>
+          <div id="admin-users-list" class="list-stack"></div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-modal="modal-admin">Tutup</button>
+      </div>
+    </div>
+  </div>
 
   <script src="/js/app.js"></script>
 </body>

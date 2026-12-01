@@ -14,8 +14,10 @@ process.env.WEB_PIN = '';
 process.env.GEMINI_API_KEY = '';
 
 let createApp;
+let closeAllUserDbs;
 let createConsistentBackup;
 let db;
+let masterDb;
 let getDatabaseStats;
 let jadwalRepo;
 let memoriRepo;
@@ -46,13 +48,16 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
   before(async () => {
     const appMod = await import('../src/app.js');
     const dbMod = await import('../src/config/db.js');
+    const masterMod = await import('../src/config/masterDb.js');
     const notifMod = await import('../src/services/notifier.js');
     const schedMod = await import('../src/services/scheduler.js');
     const waMod = await import('../src/services/whatsapp.js');
     const timeMod = await import('../src/utils/time.js');
 
     createApp = appMod.createApp;
+    masterDb = masterMod.masterDb;
     ({
+      closeAllUserDbs,
       createConsistentBackup,
       db,
       getDatabaseStats,
@@ -104,7 +109,12 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
       await new Promise((resolve) => server.close(resolve));
     }
     try {
-      db.close();
+      closeAllUserDbs?.();
+    } catch {
+      // ignore
+    }
+    try {
+      masterDb?.close();
     } catch {
       // ignore
     }
@@ -1756,6 +1766,249 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     for (const rel of ['public/index.html', 'public/css/style.css', 'public/js/app.js']) {
       const content = fs.readFileSync(path.join(process.cwd(), rel), 'utf8');
       assert.equal(emojiRe.test(content), false, `Found prohibited emoji in ${rel}`);
+    }
+  });
+
+  it('16. Multi-User BYOK Accounts: Invite Codes, AES-256-GCM Keys, Strict Zero-Fallback, Physical DB/Upload Isolation & Admin Controls', async () => {
+    const {
+      getUserDbPath,
+      getUserUploadsDir,
+      masterDb: mdb,
+      userRepo,
+    } = await import('../src/config/masterDb.js');
+    const { runWithUserContext } = await import('../src/config/userContext.js');
+    const { isGeminiApiConfigured, isGeminiConfigured, isGroqConfigured } = await import('../src/services/gemini.js');
+
+    const savedEnv = {
+      WEB_PIN: process.env.WEB_PIN,
+      REQUIRE_INVITE_CODE: process.env.REQUIRE_INVITE_CODE,
+      MAX_USERS: process.env.MAX_USERS,
+      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+      GROQ_API_KEY: process.env.GROQ_API_KEY,
+    };
+
+    const extractCookies = (res) => {
+      const raw = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [res.headers.get('set-cookie')].filter(Boolean);
+      return raw.map((c) => c.split(';')[0]).join('; ');
+    };
+
+    try {
+      process.env.WEB_PIN = '998877';
+      process.env.REQUIRE_INVITE_CODE = 'true';
+      process.env.MAX_USERS = '3';
+      process.env.GEMINI_API_KEY = 'AIzaAdminSecretEnvKey123456';
+      process.env.GROQ_API_KEY = 'gsk_AdminSecretEnvKey123456';
+
+      // 1. Unauthenticated visitor sees Guest Mode & 401 on protected endpoints
+      const authStatusGuest = await fetch(`${baseUrl}/api/auth/status`).then((r) => r.json());
+      assert.equal(authStatusGuest.required, true);
+      assert.equal(authStatusGuest.authenticated, false);
+      assert.equal(authStatusGuest.guestMode, true);
+      assert.equal(authStatusGuest.pinEnabled, true);
+      assert.equal(authStatusGuest.inviteRequired, true);
+      assert.equal(authStatusGuest.maxUsers, 3);
+
+      const blockedStatus = await fetch(`${baseUrl}/api/status`);
+      assert.equal(blockedStatus.status, 401);
+
+      // Registration without invite code MUST be rejected
+      const noInvRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'raka', display_name: 'Raka', password: 'password123' }),
+      });
+      assert.equal(noInvRes.status, 400);
+
+      // 2. Admin logs in with WEB_PIN and creates a 1-use invite code
+      const adminPinRes = await fetch(`${baseUrl}/api/auth/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: '998877' }),
+      });
+      assert.equal(adminPinRes.status, 200);
+      const adminCookie = extractCookies(adminPinRes);
+      assert.match(adminCookie, /assistant_session=/);
+
+      const invRes = await fetch(`${baseUrl}/api/admin/invites`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ label: 'Untuk Raka', max_uses: 1 }),
+      });
+      assert.equal(invRes.status, 201);
+      const invite = await invRes.json();
+      assert.match(invite.code, /^INV-/);
+
+      // 3. Friend registers with valid invite code
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: 'raka',
+          display_name: 'Raka Pratama',
+          password: 'RakaStrongPassword1',
+          nomor_utama: '081355556666',
+          invite_code: invite.code,
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const regData = await regRes.json();
+      const user2Id = regData.user.id;
+      assert.ok(user2Id > 1);
+      assert.equal(regData.user.role, 'USER');
+
+      // Reusing exhausted 1-use invite code MUST fail
+      const reuseInvRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: 'budi',
+          display_name: 'Budi',
+          password: 'BudiStrongPassword1',
+          invite_code: invite.code,
+        }),
+      });
+      assert.equal(reuseInvRes.status, 400);
+
+      // Login with wrong password fails; login with correct username + password succeeds
+      const badLogin = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'raka', password: 'wrongpassword' }),
+      });
+      assert.equal(badLogin.status, 401);
+
+      const okLogin = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'raka', password: 'RakaStrongPassword1' }),
+      });
+      assert.equal(okLogin.status, 200);
+      const user2Cookie = extractCookies(okLogin);
+      assert.match(user2Cookie, /assistant_session=/);
+
+      // 4. STRICT BYOK: Admin inherits .env keys, while User #2 gets ZERO fallback before adding own keys
+      runWithUserContext(1, () => {
+        assert.equal(isGeminiConfigured(), true);
+        assert.equal(isGeminiApiConfigured(), true);
+        assert.equal(isGroqConfigured(), true);
+      });
+      runWithUserContext(user2Id, () => {
+        assert.equal(isGeminiConfigured(), false);
+        assert.equal(isGeminiApiConfigured(), false);
+        assert.equal(isGroqConfigured(), false);
+      });
+
+      // User #2 saves own BYOK keys -> encrypted AES-256-GCM at rest & masked in response
+      const putProfileRes = await fetch(`${baseUrl}/api/account/profile`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: user2Cookie },
+        body: JSON.stringify({
+          display_name: 'Raka BYOK',
+          groq_api_key: 'gsk_RakaPrivateKey987654321',
+          gemini_api_key: 'AIzaRakaPrivateKey987654321',
+        }),
+      });
+      assert.equal(putProfileRes.status, 200);
+      const maskedProfile = await putProfileRes.json();
+      assert.equal(maskedProfile.display_name, 'Raka BYOK');
+      assert.equal(maskedProfile.nomor_utama, '6281355556666');
+      assert.equal(maskedProfile.keys.groqConfigured, true);
+      assert.equal(maskedProfile.keys.geminiConfigured, true);
+      assert.equal(maskedProfile.keys.groqMasked.includes('987654321'), false);
+
+      // Verify raw master.db stores AES-256-GCM ciphertext (never plaintext)
+      const rawUserRow = mdb.prepare('SELECT groq_key_enc, gemini_key_enc FROM users WHERE id = ?').get(user2Id);
+      assert.match(rawUserRow.groq_key_enc, /^enc:v1:/);
+      assert.match(rawUserRow.gemini_key_enc, /^enc:v1:/);
+      assert.equal(rawUserRow.groq_key_enc.includes('RakaPrivateKey'), false);
+
+      // Verify User #2's AI context now uses ONLY User #2's keys (isolated from Admin)
+      const u2Keys = userRepo.getDecryptedAiKeys(user2Id);
+      assert.equal(u2Keys.groqApiKey, 'gsk_RakaPrivateKey987654321');
+      assert.equal(u2Keys.geminiApiKey, 'AIzaRakaPrivateKey987654321');
+      assert.equal(u2Keys.isAdminFallback, false);
+      runWithUserContext(user2Id, () => {
+        assert.equal(isGroqConfigured(), true);
+        assert.equal(isGeminiApiConfigured(), true);
+      });
+
+      // 5. Physical SQLite DB & Upload Isolation + Admin RBAC
+      const adminSchedRes = await fetch(`${baseUrl}/api/jadwal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ nama: 'Jadwal Rahasia Admin #1', is_rutin: 1, hari: 'Senin', jam: '08:00' }),
+      });
+      assert.equal(adminSchedRes.status, 201);
+
+      const u2SchedRes = await fetch(`${baseUrl}/api/jadwal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: user2Cookie },
+        body: JSON.stringify({ nama: 'Jadwal Pribadi Raka #2', is_rutin: 1, hari: 'Selasa', jam: '09:30' }),
+      });
+      assert.equal(u2SchedRes.status, 201);
+
+      const adminList = await fetch(`${baseUrl}/api/jadwal`, { headers: { Cookie: adminCookie } }).then((r) => r.json());
+      const u2List = await fetch(`${baseUrl}/api/jadwal`, { headers: { Cookie: user2Cookie } }).then((r) => r.json());
+      assert.equal(adminList.some((j) => j.nama === 'Jadwal Rahasia Admin #1'), true);
+      assert.equal(adminList.some((j) => j.nama === 'Jadwal Pribadi Raka #2'), false);
+      assert.equal(u2List.some((j) => j.nama === 'Jadwal Pribadi Raka #2'), true);
+      assert.equal(u2List.some((j) => j.nama === 'Jadwal Rahasia Admin #1'), false);
+
+      // Verify separate physical SQLite file for User #2
+      const u2DbPath = getUserDbPath(user2Id);
+      assert.notEqual(u2DbPath, getUserDbPath(1));
+      assert.equal(fs.existsSync(u2DbPath), true);
+
+      // Verify isolated /uploads serving
+      fs.writeFileSync(path.join(getUserUploadsDir(1), 'vault', 'admin-only-secret.txt'), 'ADMIN_SECRET');
+      fs.writeFileSync(path.join(getUserUploadsDir(user2Id), 'vault', 'raka-own-file.txt'), 'RAKA_OWN');
+
+      const guestUpload = await fetch(`${baseUrl}/uploads/vault/admin-only-secret.txt`);
+      assert.equal(guestUpload.status, 401);
+      const u2StealAdmin = await fetch(`${baseUrl}/uploads/vault/admin-only-secret.txt`, { headers: { Cookie: user2Cookie } });
+      assert.equal(u2StealAdmin.status, 404);
+      const u2ReadOwn = await fetch(`${baseUrl}/uploads/vault/raka-own-file.txt`, { headers: { Cookie: user2Cookie } });
+      assert.equal(u2ReadOwn.status, 200);
+      assert.equal(await u2ReadOwn.text(), 'RAKA_OWN');
+
+      // Non-admin trying Admin Panel MUST receive 403 Forbidden
+      const u2AdminForbidden = await fetch(`${baseUrl}/api/admin/overview`, { headers: { Cookie: user2Cookie } });
+      assert.equal(u2AdminForbidden.status, 403);
+
+      const adminOverview = await fetch(`${baseUrl}/api/admin/overview`, { headers: { Cookie: adminCookie } }).then((r) => r.json());
+      assert.ok(adminOverview.users.some((u) => u.username === 'raka'));
+
+      // 6. Admin deactivates User #2 -> immediately revokes session cookie -> 401
+      const disableRes = await fetch(`${baseUrl}/api/admin/users/${user2Id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ is_active: false }),
+      });
+      assert.equal(disableRes.status, 200);
+
+      const u2AfterDisable = await fetch(`${baseUrl}/api/status`, { headers: { Cookie: user2Cookie } });
+      assert.equal(u2AfterDisable.status, 401);
+
+      // Admin deletes User #2 -> removes account & isolated folder
+      const delRes = await fetch(`${baseUrl}/api/admin/users/${user2Id}`, {
+        method: 'DELETE',
+        headers: { Cookie: adminCookie },
+      });
+      assert.equal(delRes.status, 200);
+      assert.equal(userRepo.getById(user2Id), null);
+      assert.equal(fs.existsSync(u2DbPath), false);
+
+      // 7. Re-verify Zero-Emoji Policy across all frontend files after Multi-User UI changes
+      const emojiRe = /\p{Extended_Pictographic}/u;
+      for (const rel of ['public/index.html', 'public/css/style.css', 'public/js/app.js']) {
+        const content = fs.readFileSync(path.join(process.cwd(), rel), 'utf8');
+        assert.equal(emojiRe.test(content), false, `Found prohibited emoji in ${rel}`);
+      }
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
     }
   });
 });

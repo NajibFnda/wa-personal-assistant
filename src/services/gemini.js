@@ -2,15 +2,17 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  GENERATED_UPLOADS_DIR,
   aiLogRepo,
   contactRepo,
+  getActiveUploadsDir,
   inferIsPresensi,
   inferRingLoud,
   normalizeCategory,
   normalizeIncomeCategory,
   normalizeWaPhone,
 } from '../config/db.js';
+import { userRepo } from '../config/masterDb.js';
+import { getCurrentUserId } from '../config/userContext.js';
 import {
   HARI_ID,
   addMinutesWib,
@@ -49,10 +51,18 @@ const REQUEST_TIMEOUT_MS = 12000;
 const GROQ_TIMEOUT_MS = 10000;
 const HEDGE_DELAY_MS = 1800;
 const modelCooldownUntil = new Map();
-let lastUsedModel = null;
+const lastUsedModelByUser = new Map();
+
+function userCdKey(key) {
+  return `u${getCurrentUserId()}:${key}`;
+}
+
+function getActiveAiKeys() {
+  return userRepo.getDecryptedAiKeys(getCurrentUserId());
+}
 
 function getGroqApiKey() {
-  const key = (process.env.GROQ_API_KEY || '').trim();
+  const key = String(getActiveAiKeys().groqApiKey || '').trim();
   if (!key || key === 'your_groq_api_key_here') return null;
   return key;
 }
@@ -82,7 +92,7 @@ function getCooldownDuration(err, provider = 'gemini') {
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function getModelChain() {
-  const configured = (process.env.GEMINI_MODEL || '').trim();
+  const configured = String(getActiveAiKeys().geminiModel || '').trim();
   if (!configured) return [...DEFAULT_MODEL_CHAIN];
   const matched = DEFAULT_MODEL_CHAIN.find((entry) => entry.model === configured);
   const first = matched || { model: configured, thinkingLevel: null };
@@ -90,7 +100,8 @@ export function getModelChain() {
 }
 
 export function getActiveModelName() {
-  if (lastUsedModel) return lastUsedModel;
+  const last = lastUsedModelByUser.get(getCurrentUserId());
+  if (last) return last;
   if (isGroqConfigured()) return `groq:${GROQ_TEXT_CHAIN[0].model}`;
   return getModelChain()[0].model;
 }
@@ -126,8 +137,8 @@ async function generateWithFallback(client, buildRequest, { isFallback = false }
   const nowMs = Date.now();
   const t0 = Date.now();
 
-  const available = chain.filter((e) => (modelCooldownUntil.get(e.model) || 0) <= nowMs);
-  const inCooldown = chain.filter((e) => (modelCooldownUntil.get(e.model) || 0) > nowMs);
+  const available = chain.filter((e) => (modelCooldownUntil.get(userCdKey(e.model)) || 0) <= nowMs);
+  const inCooldown = chain.filter((e) => (modelCooldownUntil.get(userCdKey(e.model)) || 0) > nowMs);
   const order = [...available, ...inCooldown];
 
   const callSingleModel = async (entry, externalController) => {
@@ -148,12 +159,12 @@ async function generateWithFallback(client, buildRequest, { isFallback = false }
 
     try {
       const response = await client.models.generateContent(req);
-      modelCooldownUntil.delete(entry.model);
-      lastUsedModel = entry.model;
+      modelCooldownUntil.delete(userCdKey(entry.model));
+      lastUsedModelByUser.set(getCurrentUserId(), entry.model);
       return { response, model: entry.model };
     } catch (err) {
       if (!externalController?.signal.aborted && isRetryableModelError(err)) {
-        modelCooldownUntil.set(entry.model, Date.now() + getCooldownDuration(err));
+        modelCooldownUntil.set(userCdKey(entry.model), Date.now() + getCooldownDuration(err));
       }
       throw err;
     }
@@ -232,7 +243,7 @@ async function generateWithFallback(client, buildRequest, { isFallback = false }
   }
 
   // Fallback: race remaining non-quota-blocked models in parallel
-  const rest = order.slice(2).filter((e) => (modelCooldownUntil.get(e.model) || 0) <= Date.now());
+  const rest = order.slice(2).filter((e) => (modelCooldownUntil.get(userCdKey(e.model)) || 0) <= Date.now());
   if (rest.length > 0) {
     const controllers = rest.map(() => new AbortController());
     try {
@@ -1355,19 +1366,21 @@ export function isGeminiSupportedMime(mimeType) {
   return GEMINI_SUPPORTED_MIME_PREFIXES.some((prefix) => clean.startsWith(prefix));
 }
 
-let aiClient = null;
-let cachedKey = null;
+const aiClientCache = new Map();
 
 function getClient() {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const apiKey = String(getActiveAiKeys().geminiApiKey || '').trim();
   if (!apiKey || apiKey === 'your_gemini_api_key_here') {
     return null;
   }
-  if (!aiClient || cachedKey !== apiKey) {
-    aiClient = new GoogleGenAI({ apiKey });
-    cachedKey = apiKey;
+  const uid = getCurrentUserId();
+  const cached = aiClientCache.get(uid);
+  if (cached && cached.apiKey === apiKey) {
+    return cached.client;
   }
-  return aiClient;
+  const client = new GoogleGenAI({ apiKey });
+  aiClientCache.set(uid, { apiKey, client });
+  return client;
 }
 
 export function isGeminiApiConfigured() {
@@ -1531,13 +1544,13 @@ async function callGroqChat({
 
   const t0 = Date.now();
   const nowMs = Date.now();
-  const available = chain.filter((e) => (modelCooldownUntil.get(`groq:${e.model}`) || 0) <= nowMs);
-  const inCooldown = chain.filter((e) => (modelCooldownUntil.get(`groq:${e.model}`) || 0) > nowMs);
+  const available = chain.filter((e) => (modelCooldownUntil.get(userCdKey(`groq:${e.model}`)) || 0) <= nowMs);
+  const inCooldown = chain.filter((e) => (modelCooldownUntil.get(userCdKey(`groq:${e.model}`)) || 0) > nowMs);
   const order = available.length > 0 ? available : inCooldown;
 
   let lastErr = null;
   for (const entry of order) {
-    const cooldownKey = `groq:${entry.model}`;
+    const cooldownKey = userCdKey(`groq:${entry.model}`);
     const body = {
       model: entry.model,
       messages,
@@ -1571,7 +1584,7 @@ async function callGroqChat({
       }
 
       modelCooldownUntil.delete(cooldownKey);
-      lastUsedModel = cooldownKey;
+      lastUsedModelByUser.set(getCurrentUserId(), `groq:${entry.model}`);
       safeRecordAiLog({
         provider: 'GROQ',
         status: isFallback ? 'FALLBACK' : 'SUCCESS',
@@ -1621,7 +1634,7 @@ async function transcribeAudioWithGroq(mediaBuffer, mimeType, fileName) {
   const safeName = fileName && /\.[a-z0-9]+$/i.test(fileName) ? fileName : `voice_note.${ext}`;
 
   for (const model of GROQ_WHISPER_MODELS) {
-    const cooldownKey = `groq:${model}`;
+    const cooldownKey = userCdKey(`groq:${model}`);
     if ((modelCooldownUntil.get(cooldownKey) || 0) > Date.now()) continue;
 
     try {
@@ -1888,6 +1901,11 @@ export async function analyzeMessage({
   const hasGroq = isGroqConfigured();
   const hasGemini = Boolean(getClient());
   if (!hasGroq && !hasGemini) {
+    if (getCurrentUserId() > 1) {
+      throw new Error(
+        'API Key AI kamu belum diisi. Silakan buka menu Pengaturan Akun di Web Dashboard untuk mengisi GROQ_API_KEY atau GEMINI_API_KEY milikmu.'
+      );
+    }
     throw new Error('GROQ_API_KEY maupun GEMINI_API_KEY belum dikonfigurasi di file .env.');
   }
 
@@ -2472,16 +2490,17 @@ export function registerImageGenerator(fn) {
 
 export function resetImageProviderCooldowns() {
   for (const key of Array.from(modelCooldownUntil.keys())) {
-    if (key.startsWith('img:')) modelCooldownUntil.delete(key);
+    if (key.includes('img:')) modelCooldownUntil.delete(key);
   }
 }
 
 function pruneGeneratedImages(maxFiles = 50) {
   try {
+    const genDir = getActiveUploadsDir('generated');
     const entries = fs
-      .readdirSync(GENERATED_UPLOADS_DIR)
+      .readdirSync(genDir)
       .map((name) => {
-        const full = path.join(GENERATED_UPLOADS_DIR, name);
+        const full = path.join(genDir, name);
         const st = fs.statSync(full);
         return { full, mtimeMs: st.mtimeMs };
       })
@@ -2502,8 +2521,9 @@ function isRealEnvValue(raw) {
 }
 
 function getCloudflareImageConfig() {
-  const accountId = String(process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
-  const apiToken = String(process.env.CLOUDFLARE_API_TOKEN || '').trim();
+  const keys = getActiveAiKeys();
+  const accountId = String(keys.cloudflareAccountId || '').trim();
+  const apiToken = String(keys.cloudflareApiToken || '').trim();
   if (!isRealEnvValue(accountId) || !isRealEnvValue(apiToken)) return null;
   const model =
     String(process.env.CLOUDFLARE_IMAGE_MODEL || '').trim() || '@cf/black-forest-labs/flux-1-schnell';
@@ -2514,14 +2534,14 @@ function getCloudflareImageConfig() {
 }
 
 function getHuggingFaceImageConfig() {
-  const token = String(process.env.HF_TOKEN || process.env.HUGGINGFACE_API_KEY || '').trim();
+  const token = String(getActiveAiKeys().hfToken || '').trim();
   if (!isRealEnvValue(token)) return null;
   const model = String(process.env.HF_IMAGE_MODEL || '').trim() || 'black-forest-labs/FLUX.1-schnell';
   return { token, model };
 }
 
 function getPollinationsApiKey() {
-  const key = String(process.env.POLLINATIONS_API_KEY || '').trim();
+  const key = String(getActiveAiKeys().pollinationsApiKey || '').trim();
   return isRealEnvValue(key) ? key : null;
 }
 
@@ -2567,7 +2587,7 @@ function saveGeneratedImageBuffer(buf, mimeType, tag, provider, enhancedPrompt) 
   const finalMime = detectImageMimeFromBuffer(buf, mimeType || 'image/jpeg');
   const ext = finalMime.includes('png') ? '.png' : finalMime.includes('webp') ? '.webp' : '.jpg';
   const fileName = `${Date.now()}-${tag}${ext}`;
-  const filePath = path.join(GENERATED_UPLOADS_DIR, fileName);
+  const filePath = path.join(getActiveUploadsDir('generated'), fileName);
   fs.writeFileSync(filePath, buf);
   pruneGeneratedImages(50);
   return {
@@ -2607,7 +2627,7 @@ const GEMINI_IMAGE_MODELS = ['gemini-3.1-flash-lite-image', 'gemini-2.5-flash-im
 async function tryCloudflareImage(enhancedPrompt, { width, height, fetchImpl }) {
   const cf = getCloudflareImageConfig();
   if (!cf) return null;
-  const cdKey = `img:cloudflare:${cf.model}`;
+  const cdKey = userCdKey(`img:cloudflare:${cf.model}`);
   if ((modelCooldownUntil.get(cdKey) || 0) > Date.now()) return null;
 
   const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cf.accountId)}/ai/run/${cf.model}`;
@@ -2670,7 +2690,7 @@ async function tryCloudflareImage(enhancedPrompt, { width, height, fetchImpl }) 
 async function tryHuggingFaceImage(enhancedPrompt, { width, height, fetchImpl }) {
   const hf = getHuggingFaceImageConfig();
   if (!hf) return null;
-  const cdKey = `img:hf:${hf.model}`;
+  const cdKey = userCdKey(`img:hf:${hf.model}`);
   if ((modelCooldownUntil.get(cdKey) || 0) > Date.now()) return null;
 
   const url = `https://router.huggingface.co/hf-inference/models/${hf.model}`;
@@ -2719,7 +2739,7 @@ async function tryGeminiImage(enhancedPrompt) {
   const client = getClient();
   if (!client) return null;
   for (const model of GEMINI_IMAGE_MODELS) {
-    const cdKey = `img:${model}`;
+    const cdKey = userCdKey(`img:${model}`);
     if ((modelCooldownUntil.get(cdKey) || 0) > Date.now()) continue;
     const t0 = Date.now();
     try {

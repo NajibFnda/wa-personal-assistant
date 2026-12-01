@@ -6,19 +6,18 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   ALLOWED_CATEGORIES,
-  DB_PATH,
   INCOME_CATEGORIES,
-  MEMORI_UPLOADS_DIR,
-  OUTBOUND_UPLOADS_DIR,
   PROJECT_ROOT,
-  VAULT_UPLOADS_DIR,
   aiLogRepo,
   auditRepo,
   budgetRepo,
   catatanRepo,
+  closeUserDb,
   contactRepo,
   createConsistentBackup,
   focusRepo,
+  getActiveDbPath,
+  getActiveUploadsDir,
   getCalendarFeedToken,
   getDatabaseStats,
   globalSearch,
@@ -37,6 +36,16 @@ import {
   vaultRepo,
   wishlistRepo,
 } from '../config/db.js';
+import {
+  checkUserStorageQuota,
+  getMaxUsersLimit,
+  inviteRepo,
+  isInviteCodeRequired,
+  sessionRepo,
+  userRepo,
+} from '../config/masterDb.js';
+import { getCurrentUserId, runWithUserContext } from '../config/userContext.js';
+import { verifyPassword } from '../services/crypto.js';
 import { recordAccessEvent } from '../services/audit.js';
 import { checkBudgetThresholds } from '../services/budget.js';
 import { generateCalendarIcs } from '../services/calendar.js';
@@ -69,12 +78,13 @@ import {
   getWhatsAppStatus,
   initWhatsApp,
   logoutWhatsApp,
+  stopWhatsAppSession,
 } from '../services/whatsapp.js';
 import { addMinutesWib, formatCountdown, getWibParts, shiftDateStr } from '../utils/time.js';
 
 const router = express.Router();
 
-/* ==================== OPTIONAL WEB_PIN AUTH ==================== */
+/* ==================== MULTI-USER AUTH & OPTIONAL WEB_PIN ==================== */
 function getConfiguredPin() {
   return String(process.env.WEB_PIN || '').trim();
 }
@@ -102,81 +112,215 @@ function parseCookies(cookieHeader = '') {
   return result;
 }
 
-export function isRequestAuthorized(req) {
-  const pin = getConfiguredPin();
-  if (!pin) return true;
-
-  const headerPin = req.headers['x-web-pin'];
-  if (headerPin && safeEqual(headerPin, pin)) return true;
-
+function resolveRequestAuth(req) {
   const cookies = parseCookies(req.headers.cookie);
-  const expectedToken = derivePinToken(pin);
-  if (cookies.assistant_auth && safeEqual(cookies.assistant_auth, expectedToken)) {
-    return true;
+
+  // 1. Multi-user session cookie (preferred)
+  if (cookies.assistant_session) {
+    const sess = sessionRepo.findValidByToken(cookies.assistant_session);
+    if (sess) {
+      return {
+        authorized: true,
+        via: 'session',
+        user: {
+          id: sess.user_id,
+          username: sess.username,
+          display_name: sess.display_name,
+          role: sess.role,
+        },
+      };
+    }
   }
 
-  return false;
+  // 2. Admin WEB_PIN header or legacy PIN cookie -> User #1 (Admin)
+  const pin = getConfiguredPin();
+  const adminUser = userRepo.getById(1) || { id: 1, username: 'admin', display_name: 'Pemilik Utama', role: 'ADMIN' };
+  const safeAdmin = {
+    id: adminUser.id,
+    username: adminUser.username,
+    display_name: adminUser.display_name,
+    role: adminUser.role,
+  };
+
+  if (pin) {
+    const headerPin = req.headers['x-web-pin'];
+    if (headerPin && safeEqual(headerPin, pin)) {
+      return { authorized: true, via: 'pin', user: safeAdmin };
+    }
+    const expectedToken = derivePinToken(pin);
+    if (cookies.assistant_auth && safeEqual(cookies.assistant_auth, expectedToken)) {
+      return { authorized: true, via: 'pin', user: safeAdmin };
+    }
+    return { authorized: false, via: null, user: null };
+  }
+
+  // 3. When no WEB_PIN is configured and only Admin exists (local dev / tests) -> auto-authorize Admin #1
+  if (userRepo.countAll() <= 1) {
+    return { authorized: true, via: 'open', user: safeAdmin };
+  }
+
+  return { authorized: false, via: null, user: null };
+}
+
+export function isRequestAuthorized(req) {
+  return resolveRequestAuth(req).authorized;
 }
 
 export function requirePinMiddleware(req, res, next) {
-  if (isRequestAuthorized(req)) return next();
-  recordAccessEvent(req, 'AKSES_DITOLAK');
-  return res.status(401).json({ error: 'PIN diperlukan untuk mengakses dashboard.' });
+  const auth = resolveRequestAuth(req);
+  if (auth.authorized && auth.user) {
+    req.user = auth.user;
+    return runWithUserContext(auth.user.id, () => next());
+  }
+  runWithUserContext(1, () => recordAccessEvent(req, 'AKSES_DITOLAK'));
+  return res.status(401).json({ error: 'Login atau PIN diperlukan untuk mengakses dashboard.' });
+}
+
+function requireAdminMiddleware(req, res, next) {
+  if (!req.user || req.user.role !== 'ADMIN') {
+    return res.status(403).json({ error: 'Akses khusus Admin.' });
+  }
+  return next();
+}
+
+function appendSessionCookie(res, token) {
+  res.setHeader(
+    'Set-Cookie',
+    `assistant_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}`
+  );
 }
 
 // Public auth endpoints
 router.get('/auth/status', (req, res) => {
   const pin = getConfiguredPin();
-  const authenticated = isRequestAuthorized(req);
+  const authRequired = Boolean(pin) || userRepo.countAll() > 1;
+  const auth = resolveRequestAuth(req);
   res.json({
-    required: Boolean(pin),
-    authenticated,
-    guestMode: Boolean(pin && !authenticated),
+    required: authRequired,
+    authenticated: auth.authorized,
+    guestMode: Boolean(authRequired && !auth.authorized),
+    pinEnabled: Boolean(pin),
+    inviteRequired: isInviteCodeRequired(),
+    maxUsers: getMaxUsersLimit(),
+    user: auth.user,
   });
 });
 
+// Admin quick PIN login (backward-compatible)
 router.post('/auth/verify', (req, res) => {
   const pin = getConfiguredPin();
+  const adminUser = userRepo.getById(1);
   if (!pin) {
-    return res.json({ authenticated: true });
+    return res.json({
+      authenticated: true,
+      user: adminUser ? { id: adminUser.id, username: adminUser.username, display_name: adminUser.display_name, role: adminUser.role } : null,
+    });
   }
   const submitted = String(req.body?.pin || '').trim();
   if (!submitted || !safeEqual(submitted, pin)) {
-    recordAccessEvent(req, 'PIN_SALAH', { notifyOnFail: true });
+    runWithUserContext(1, () => recordAccessEvent(req, 'PIN_SALAH', { notifyOnFail: true }));
     return res.status(401).json({ error: 'PIN salah. Silakan coba lagi.' });
   }
   const token = derivePinToken(pin);
-  res.setHeader(
-    'Set-Cookie',
-    `assistant_auth=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}`
-  );
-  recordAccessEvent(req, 'LOGIN_BERHASIL');
-  return res.json({ authenticated: true });
+  const sess = sessionRepo.create(1, { ip: req.ip, userAgent: req.headers['user-agent'] });
+  res.setHeader('Set-Cookie', [
+    `assistant_auth=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}`,
+    `assistant_session=${encodeURIComponent(sess.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}`,
+  ]);
+  runWithUserContext(1, () => recordAccessEvent(req, 'LOGIN_BERHASIL'));
+  return res.json({
+    authenticated: true,
+    user: adminUser ? { id: adminUser.id, username: adminUser.username, display_name: adminUser.display_name, role: adminUser.role } : null,
+  });
+});
+
+// Multi-user Username + Password login
+router.post('/auth/login', (req, res) => {
+  const username = String(req.body?.username || '').trim();
+  const password = String(req.body?.password || '');
+  if (!username || !password) {
+    return res.status(400).json({ error: 'Username dan password wajib diisi.' });
+  }
+  const user = userRepo.authenticate(username, password);
+  if (!user) {
+    return res.status(401).json({ error: 'Username atau password salah (atau akun dinonaktifkan).' });
+  }
+  const sess = sessionRepo.create(user.id, { ip: req.ip, userAgent: req.headers['user-agent'] });
+  appendSessionCookie(res, sess.token);
+  runWithUserContext(user.id, () => recordAccessEvent(req, 'LOGIN_BERHASIL'));
+  return res.json({
+    authenticated: true,
+    user: { id: user.id, username: user.username, display_name: user.display_name, role: user.role },
+  });
+});
+
+// Multi-user Registration (with Invite Code when REQUIRE_INVITE_CODE=true)
+router.post('/auth/register', (req, res) => {
+  try {
+    const created = userRepo.register({
+      username: req.body?.username,
+      displayName: req.body?.display_name || req.body?.displayName,
+      password: req.body?.password,
+      nomorUtama: req.body?.nomor_utama || req.body?.nomorUtama || '',
+      inviteCode: req.body?.invite_code || req.body?.inviteCode || '',
+    });
+    const sess = sessionRepo.create(created.id, { ip: req.ip, userAgent: req.headers['user-agent'] });
+    appendSessionCookie(res, sess.token);
+    return res.status(201).json({
+      authenticated: true,
+      user: { id: created.id, username: created.username, display_name: created.display_name, role: created.role },
+    });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
 });
 
 router.post('/auth/logout', (req, res) => {
-  recordAccessEvent(req, 'LOGOUT');
-  res.setHeader('Set-Cookie', 'assistant_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+  const cookies = parseCookies(req.headers.cookie);
+  const auth = resolveRequestAuth(req);
+  if (cookies.assistant_session) {
+    sessionRepo.revokeByToken(cookies.assistant_session);
+  }
+  if (auth.user) {
+    runWithUserContext(auth.user.id, () => recordAccessEvent(req, 'LOGOUT'));
+  }
+  res.setHeader('Set-Cookie', [
+    'assistant_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0',
+    'assistant_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0',
+  ]);
   res.json({ ok: true });
 });
 
-/* ==================== FITUR 4: PUBLIC / TOKEN-GATED ICS CALENDAR FEED ==================== */
+/* ==================== FITUR 4: PUBLIC / TOKEN-GATED ICS CALENDAR FEED (MULTI-USER) ==================== */
 router.get('/calendar.ics', (req, res) => {
   const pin = getConfiguredPin();
-  const expectedToken = getCalendarFeedToken();
   const suppliedToken = String(req.query.token || '').trim();
-  const authorized =
-    !pin ||
-    isRequestAuthorized(req) ||
-    (Boolean(suppliedToken) && safeEqual(suppliedToken, expectedToken));
+  const auth = resolveRequestAuth(req);
 
-  if (!authorized) {
+  let targetUserId = null;
+  if (suppliedToken) {
+    for (const u of userRepo.listActive()) {
+      const tok = runWithUserContext(u.id, () => getCalendarFeedToken());
+      if (tok && safeEqual(suppliedToken, tok)) {
+        targetUserId = u.id;
+        break;
+      }
+    }
+  } else if (auth.authorized && auth.user) {
+    targetUserId = auth.user.id;
+  } else if (!pin && userRepo.countAll() <= 1) {
+    targetUserId = 1;
+  }
+
+  if (!targetUserId) {
     return res.status(401).json({ error: 'Token kalender (.ics) tidak valid.' });
   }
 
-  const schedules = jadwalRepo.list({ aktif: 1 });
-  const tasks = tugasRepo.list({ selesai: 0 });
-  const icsBody = generateCalendarIcs({ schedules, tasks });
+  const icsBody = runWithUserContext(targetUserId, () => {
+    const schedules = jadwalRepo.list({ aktif: 1 });
+    const tasks = tugasRepo.list({ selesai: 0 });
+    return generateCalendarIcs({ schedules, tasks });
+  });
 
   res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
   res.setHeader('Content-Disposition', 'inline; filename="personal-assistant.ics"');
@@ -184,13 +328,20 @@ router.get('/calendar.ics', (req, res) => {
   return res.send(icsBody);
 });
 
-// Protect all remaining /api/* routes when WEB_PIN is configured
+// Protect all remaining /api/* routes & inject AsyncLocalStorage user context
 router.use(requirePinMiddleware);
 
-/* ==================== MULTER STORAGE ==================== */
-function makeStorage(destDir) {
+/* ==================== MULTER STORAGE (PER-USER ISOLATED + QUOTA) ==================== */
+function makeStorage(subDir) {
   return multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, destDir),
+    destination: (req, _file, cb) => {
+      const uid = req.user?.id || getCurrentUserId() || 1;
+      const quota = checkUserStorageQuota(uid, Number(req.headers['content-length']) || 0);
+      if (!quota.allowed) {
+        return cb(new Error(`Kuota penyimpanan akun penuh (maks ${quota.limitMb} MB). Hapus file lama terlebih dahulu.`));
+      }
+      return cb(null, getActiveUploadsDir(subDir, uid));
+    },
     filename: (_req, file, cb) => {
       const ext = path.extname(file.originalname || '').toLowerCase().replace(/[^a-z0-9.]/g, '');
       const base = path
@@ -203,7 +354,7 @@ function makeStorage(destDir) {
 }
 
 const uploadMemori = multer({
-  storage: makeStorage(MEMORI_UPLOADS_DIR),
+  storage: makeStorage('memori'),
   limits: { fileSize: 15 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if ((file.mimetype || '').startsWith('image/')) {
@@ -215,12 +366,12 @@ const uploadMemori = multer({
 });
 
 const uploadVault = multer({
-  storage: makeStorage(VAULT_UPLOADS_DIR),
+  storage: makeStorage('vault'),
   limits: { fileSize: 25 * 1024 * 1024 },
 });
 
 const uploadOutbound = multer({
-  storage: makeStorage(OUTBOUND_UPLOADS_DIR),
+  storage: makeStorage('outbound'),
   limits: { fileSize: 15 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if ((file.mimetype || '').startsWith('image/')) {
@@ -286,9 +437,11 @@ router.get('/events', (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
-  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+  const uid = req.user?.id || getCurrentUserId() || 1;
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, userId: uid })}\n\n`);
 
   const unsubscribe = onDataChange((payload) => {
+    if (Number(payload?.userId || 1) !== uid) return;
     res.write(`event: data-updated\ndata: ${JSON.stringify(payload)}\n\n`);
   });
 
@@ -318,15 +471,112 @@ router.put('/settings/notifications', (req, res) => {
   }
 });
 
-/* ==================== WHATSAPP CONTROLS ==================== */
-router.post('/whatsapp/logout', async (_req, res) => {
-  await logoutWhatsApp();
+/* ==================== WHATSAPP CONTROLS (PER-USER MULTI-SESSION) ==================== */
+router.post('/whatsapp/logout', async (req, res) => {
+  await logoutWhatsApp(req.user?.id || getCurrentUserId());
   res.json({ ok: true, message: 'Sesi WhatsApp dihapus, memuat ulang QR Code...' });
 });
 
-router.post('/whatsapp/reconnect', async (_req, res) => {
-  initWhatsApp({ resetBackoff: true }).catch(() => {});
+router.post('/whatsapp/reconnect', async (req, res) => {
+  initWhatsApp({ userId: req.user?.id || getCurrentUserId(), resetBackoff: true }).catch(() => {});
   res.json({ ok: true, message: 'Mencoba menghubungkan ulang WhatsApp...' });
+});
+
+/* ==================== ACCOUNT PROFILE & BYOK API KEYS ==================== */
+router.get('/account/profile', (req, res) => {
+  const profile = userRepo.getMaskedProfile(req.user?.id || getCurrentUserId());
+  if (!profile) return res.status(404).json({ error: 'Profil akun tidak ditemukan.' });
+  return res.json(profile);
+});
+
+router.put('/account/profile', (req, res) => {
+  try {
+    const uid = req.user?.id || getCurrentUserId();
+    const body = req.body || {};
+    if (body.new_password) {
+      const existing = userRepo.getById(uid);
+      if (existing?.password_hash) {
+        if (!body.current_password || !verifyPassword(body.current_password, existing.password_hash)) {
+          return res.status(400).json({ error: 'Password saat ini salah.' });
+        }
+      }
+    }
+    const updated = userRepo.updateProfile(uid, body);
+    emitDataChange('status', 'api', { userId: uid });
+    return res.json(updated);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+/* ==================== ADMIN PANEL (INVITE CODES & USER MANAGEMENT) ==================== */
+router.get('/admin/overview', requireAdminMiddleware, (_req, res) => {
+  const users = userRepo.list().map((u) => {
+    const profile = userRepo.getMaskedProfile(u.id);
+    const wa = getWhatsAppStatus(u.id);
+    return {
+      ...profile,
+      whatsappStatus: wa.status,
+      whatsappPhone: wa.connectedPhone,
+    };
+  });
+  return res.json({
+    users,
+    invites: inviteRepo.list(),
+    maxUsers: getMaxUsersLimit(),
+    inviteRequired: isInviteCodeRequired(),
+  });
+});
+
+router.post('/admin/invites', requireAdminMiddleware, (req, res) => {
+  try {
+    const created = inviteRepo.create({
+      label: req.body?.label || '',
+      maxUses: req.body?.max_uses ?? req.body?.maxUses ?? 1,
+      createdBy: req.user.id,
+    });
+    return res.status(201).json(created);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+router.delete('/admin/invites/:id', requireAdminMiddleware, (req, res) => {
+  const deleted = inviteRepo.remove(req.params.id);
+  if (!deleted) return res.status(404).json({ error: 'Kode undangan tidak ditemukan.' });
+  return res.json({ ok: true });
+});
+
+router.patch('/admin/users/:id', requireAdminMiddleware, async (req, res) => {
+  try {
+    const targetId = Number(req.params.id);
+    if (req.body?.is_active !== undefined) {
+      const active = Boolean(req.body.is_active);
+      userRepo.setActive(targetId, active);
+      if (!active) {
+        await stopWhatsAppSession(targetId, { clearAuth: false });
+      }
+    }
+    if (req.body?.max_storage_mb !== undefined) {
+      userRepo.updateProfile(targetId, { max_storage_mb: req.body.max_storage_mb });
+    }
+    return res.json(userRepo.getMaskedProfile(targetId));
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+router.delete('/admin/users/:id', requireAdminMiddleware, async (req, res) => {
+  try {
+    const targetId = Number(req.params.id);
+    await stopWhatsAppSession(targetId, { clearAuth: true });
+    closeUserDb(targetId);
+    const deleted = userRepo.removeUser(targetId);
+    if (!deleted) return res.status(404).json({ error: 'Akun tidak ditemukan.' });
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
 });
 
 /* ==================== WEB PUSH ==================== */
@@ -360,15 +610,16 @@ router.post('/actions/test-notification', async (_req, res) => {
 });
 
 router.post('/actions/test-ring', async (req, res) => {
+  const uid = req.user?.id || getCurrentUserId() || 1;
   const delaySec = Math.max(0, Math.min(30, Math.round(Number(req.body?.delaySeconds) || 0)));
   if (delaySec > 0) {
     const timer = setTimeout(() => {
-      sendRingTestNotification('Test Dering Keras HP (MacroDroid)').catch(() => {});
+      runWithUserContext(uid, () => sendRingTestNotification('Test Dering Keras HP (ntfy)')).catch(() => {});
     }, delaySec * 1000);
     timer.unref?.();
     return res.json({ ok: true, delayedSeconds: delaySec });
   }
-  const result = await sendRingTestNotification('Test Dering Keras HP (MacroDroid)');
+  const result = await sendRingTestNotification('Test Dering Keras HP (ntfy)');
   return res.json({ ok: true, delayedSeconds: 0, result });
 });
 
@@ -719,7 +970,8 @@ router.get('/vault/:id/download', (req, res) => {
     return res.status(404).json({ error: 'File vault tidak ditemukan.' });
   }
   const absPath = resolveUploadPath(item.konten);
-  if (!absPath || !absPath.startsWith(VAULT_UPLOADS_DIR) || !fs.existsSync(absPath)) {
+  const userVaultDir = path.resolve(getActiveUploadsDir('vault'));
+  if (!absPath || !absPath.startsWith(userVaultDir) || !fs.existsSync(absPath)) {
     return res.status(404).json({ error: 'File fisik tidak tersedia di server.' });
   }
   return res.download(absPath, path.basename(absPath));
@@ -1053,8 +1305,9 @@ router.delete('/catatan/:id', (req, res) => {
 
 /* ==================== FITUR 2: SYSTEM & AI TELEMETRY ==================== */
 function getDbSizeBytes() {
+  const activePath = getActiveDbPath();
   let total = 0;
-  for (const p of [DB_PATH, `${DB_PATH}-wal`]) {
+  for (const p of [activePath, `${activePath}-wal`]) {
     try {
       if (fs.existsSync(p)) total += fs.statSync(p).size;
     } catch {

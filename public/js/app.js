@@ -40,6 +40,11 @@ const state = {
   renderCache: {},
   authenticated: false,
   pinRequired: false,
+  pinEnabled: false,
+  inviteRequired: true,
+  maxUsers: 10,
+  currentUser: null,
+  authMode: 'login',
   guestMode: false,
   pushSubscribed: false,
 };
@@ -192,7 +197,7 @@ function isGuestMode() {
 
 function requireOwnerAuth(actionLabel = 'mengakses database') {
   if (!isGuestMode()) return true;
-  toast(`Mode Tamu aktif - masukkan PIN pemilik untuk ${actionLabel}.`, 'info');
+  toast(`Mode Tamu aktif - silakan masuk ke akun atau PIN pemilik untuk ${actionLabel}.`, 'info');
   showPinOverlay();
   return false;
 }
@@ -203,7 +208,7 @@ async function api(url, options = {}) {
     if (method !== 'GET') {
       requireOwnerAuth('menyimpan atau mengubah data');
     }
-    throw new Error('Mode Tamu aktif - masukkan PIN pemilik untuk mengakses database.');
+    throw new Error('Mode Tamu aktif - masuk ke akun untuk mengakses database.');
   }
 
   const isFormData = options.body instanceof FormData;
@@ -223,7 +228,7 @@ async function api(url, options = {}) {
       enterGuestMode();
       showPinOverlay();
     }
-    throw new Error('Autentikasi PIN diperlukan.');
+    throw new Error('Autentikasi akun diperlukan.');
   }
 
   const contentType = res.headers.get('content-type') || '';
@@ -429,13 +434,53 @@ function updateQrModalContent(whatsapp) {
   }
 }
 
-/* ==================== PIN AUTH & GUEST PREVIEW MODE ==================== */
-function showPinOverlay() {
-  const errEl = $('#pin-error');
-  if (errEl) errEl.classList.add('hidden');
+/* ==================== MULTI-USER AUTH, PIN & GUEST PREVIEW MODE ==================== */
+function clearAuthErrors() {
+  for (const id of ['#login-error', '#pin-error', '#register-error']) {
+    const el = $(id);
+    if (el) {
+      el.textContent = '';
+      el.classList.add('hidden');
+    }
+  }
+}
+
+function setAuthModalMode(mode = 'login') {
+  let target = mode;
+  if (target === 'pin' && !state.pinEnabled) target = 'login';
+  if (!['login', 'pin', 'register'].includes(target)) target = 'login';
+  state.authMode = target;
+  clearAuthErrors();
+
+  $$('[data-auth-mode]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.authMode === target);
+  });
+
+  $('#login-form')?.classList.toggle('hidden', target !== 'login');
+  $('#pin-form')?.classList.toggle('hidden', target !== 'pin');
+  $('#register-form')?.classList.toggle('hidden', target !== 'register');
+
+  if (target === 'login') {
+    $('#login-username')?.focus();
+  } else if (target === 'pin') {
+    $('#pin-input')?.focus();
+  } else if (target === 'register') {
+    $('#reg-username')?.focus();
+  }
+}
+
+function showPinOverlay(preferredMode = null) {
+  const pinTab = $('#auth-tab-pin');
+  if (pinTab) pinTab.classList.toggle('hidden', !state.pinEnabled);
+
+  const inviteWrap = $('#reg-invite-wrap');
+  const inviteInput = $('#reg-invite');
+  if (inviteWrap) inviteWrap.classList.toggle('hidden', !state.inviteRequired);
+  if (inviteInput) inviteInput.required = Boolean(state.inviteRequired);
+
   $('#pin-overlay')?.classList.remove('hidden');
   renderIcons();
-  $('#pin-input')?.focus();
+  setAuthModalMode(preferredMode || state.authMode || 'login');
 }
 
 function hidePinOverlay() {
@@ -585,6 +630,7 @@ function renderGuestEmptyState() {
 function enterGuestMode() {
   state.guestMode = true;
   state.authenticated = false;
+  state.currentUser = null;
   if (state.statusPollTimer) {
     clearInterval(state.statusPollTimer);
     state.statusPollTimer = null;
@@ -620,6 +666,8 @@ function enterGuestMode() {
   $('#guest-mode-banner')?.classList.remove('hidden');
   $('#btn-guest-login')?.classList.remove('hidden');
   $('#btn-lock-app')?.classList.add('hidden');
+  $('#btn-account-settings')?.classList.add('hidden');
+  $('#btn-admin-panel')?.classList.add('hidden');
 
   renderGuestEmptyState();
 
@@ -639,6 +687,17 @@ function exitGuestModeUi() {
   if (state.pinRequired) {
     $('#btn-lock-app')?.classList.remove('hidden');
   }
+  const accBtn = $('#btn-account-settings');
+  if (accBtn) {
+    accBtn.classList.toggle('hidden', !state.currentUser);
+    if (state.currentUser) {
+      accBtn.title = `Pengaturan Akun & API Key (${state.currentUser.display_name || state.currentUser.username})`;
+    }
+  }
+  const adminBtn = $('#btn-admin-panel');
+  if (adminBtn) {
+    adminBtn.classList.toggle('hidden', state.currentUser?.role !== 'ADMIN');
+  }
 }
 
 async function checkAuthAndBoot() {
@@ -646,7 +705,11 @@ async function checkAuthAndBoot() {
     const res = await fetch('/api/auth/status', { credentials: 'same-origin', cache: 'no-store' });
     const data = await res.json();
     state.pinRequired = Boolean(data.required);
+    state.pinEnabled = Boolean(data.pinEnabled);
+    state.inviteRequired = data.inviteRequired !== false;
+    state.maxUsers = Number(data.maxUsers) || 10;
     state.authenticated = Boolean(data.authenticated);
+    state.currentUser = data.user || null;
 
     if (state.pinRequired && !state.authenticated) {
       enterGuestMode();
@@ -662,8 +725,8 @@ async function checkAuthAndBoot() {
 }
 
 function bindPinForm() {
-  $('#btn-guest-login')?.addEventListener('click', showPinOverlay);
-  $('#btn-guest-login-banner')?.addEventListener('click', showPinOverlay);
+  $('#btn-guest-login')?.addEventListener('click', () => showPinOverlay('login'));
+  $('#btn-guest-login-banner')?.addEventListener('click', () => showPinOverlay('login'));
   $('#btn-pin-cancel')?.addEventListener('click', hidePinOverlay);
   $('#pin-overlay')?.addEventListener('click', (e) => {
     if (e.target === $('#pin-overlay') && isGuestMode()) {
@@ -671,6 +734,50 @@ function bindPinForm() {
     }
   });
 
+  $$('[data-auth-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => setAuthModalMode(btn.dataset.authMode));
+  });
+
+  // 1. Multi-user Username + Password Login
+  $('#login-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const username = $('#login-username')?.value.trim() || '';
+    const password = $('#login-password')?.value || '';
+    const errEl = $('#login-error');
+    if (errEl) errEl.classList.add('hidden');
+
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (errEl) {
+          errEl.textContent = data.error || 'Username atau password salah.';
+          errEl.classList.remove('hidden');
+        }
+        return;
+      }
+      if ($('#login-password')) $('#login-password').value = '';
+      state.authenticated = true;
+      state.pinRequired = true;
+      state.currentUser = data.user || null;
+      exitGuestModeUi();
+      hidePinOverlay();
+      await bootDashboard();
+      toast(`Selamat datang, ${state.currentUser?.display_name || username}!`, 'success');
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      }
+    }
+  });
+
+  // 2. Quick Owner PIN Login
   $('#pin-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const pin = $('#pin-input').value.trim();
@@ -692,6 +799,8 @@ function bindPinForm() {
       }
       $('#pin-input').value = '';
       state.authenticated = true;
+      state.pinRequired = true;
+      state.currentUser = data.user || null;
       exitGuestModeUi();
       hidePinOverlay();
       await bootDashboard();
@@ -702,11 +811,235 @@ function bindPinForm() {
     }
   });
 
+  // 3. Multi-user Account Registration (BYOK)
+  $('#register-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const username = $('#reg-username')?.value.trim() || '';
+    const display_name = $('#reg-display')?.value.trim() || '';
+    const password = $('#reg-password')?.value || '';
+    const nomor_utama = $('#reg-phone')?.value.trim() || '';
+    const invite_code = $('#reg-invite')?.value.trim() || '';
+    const errEl = $('#register-error');
+    if (errEl) errEl.classList.add('hidden');
+
+    try {
+      const res = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ username, display_name, password, nomor_utama, invite_code }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (errEl) {
+          errEl.textContent = data.error || 'Pendaftaran gagal.';
+          errEl.classList.remove('hidden');
+        }
+        return;
+      }
+      $('#register-form')?.reset();
+      state.authenticated = true;
+      state.pinRequired = true;
+      state.currentUser = data.user || null;
+      exitGuestModeUi();
+      hidePinOverlay();
+      await bootDashboard();
+      toast('Akun berhasil dibuat! Lengkapi API Key AI pribadimu & scan QR WhatsApp bot.', 'success');
+      openAccountModal();
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      }
+    }
+  });
+
   $('#btn-lock-app')?.addEventListener('click', async () => {
     await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    state.pinRequired = true;
     enterGuestMode();
-    toast('Dashboard dikunci. Kembali ke Mode Tamu.', 'info');
+    toast('Berhasil keluar dari akun. Kembali ke Mode Tamu.', 'info');
   });
+}
+
+/* ==================== ACCOUNT PROFILE & BYOK API KEYS MODAL ==================== */
+function renderAccountProfile(profile) {
+  if (!profile) return;
+  const meta = $('#acc-header-meta');
+  if (meta) {
+    const roleLabel = profile.role === 'ADMIN' ? 'Admin Utama (fallback .env aktif)' : 'Akun BYOK (API Key Pribadi)';
+    meta.textContent = `@${profile.username} - ${roleLabel}`;
+  }
+  if ($('#acc-display-name')) $('#acc-display-name').value = profile.display_name || '';
+  if ($('#acc-nomor-utama')) $('#acc-nomor-utama').value = profile.nomor_utama || '';
+
+  // Never prefill secret inputs (leaving blank preserves existing encrypted key)
+  for (const id of [
+    '#acc-groq-key',
+    '#acc-gemini-key',
+    '#acc-cf-account',
+    '#acc-cf-token',
+    '#acc-hf-token',
+    '#acc-current-password',
+    '#acc-new-password',
+  ]) {
+    const el = $(id);
+    if (el) el.value = '';
+  }
+
+  const keys = profile.keys || {};
+  const setPill = (sel, active, activeText, emptyText) => {
+    const el = $(sel);
+    if (!el) return;
+    el.className = `pill ${active ? 'pill-green' : 'pill-muted'} mono`;
+    el.textContent = active ? activeText : emptyText;
+  };
+
+  setPill('#acc-groq-status', keys.groqConfigured, `Aktif (${keys.groqMasked || '***'})`, 'Belum diisi');
+  setPill('#acc-gemini-status', keys.geminiConfigured, `Aktif (${keys.geminiMasked || '***'})`, 'Belum diisi');
+  setPill(
+    '#acc-cf-status',
+    keys.cloudflareConfigured,
+    `Aktif (${keys.cloudflareAccountMasked || '***'})`,
+    'Opsional'
+  );
+  setPill('#acc-hf-status', keys.hfConfigured, `Aktif (${keys.hfMasked || '***'})`, 'Opsional');
+
+  const curPwWrap = $('#acc-cur-pw-wrap');
+  if (curPwWrap) curPwWrap.classList.toggle('hidden', !profile.has_password);
+
+  const storageEl = $('#acc-storage-meta');
+  if (storageEl) {
+    const usedText = formatFileSize(profile.used_storage_bytes || 0) || '0 B';
+    storageEl.textContent = `Penyimpanan terpakai: ${usedText} / ${profile.max_storage_mb || 50} MB`;
+  }
+}
+
+async function openAccountModal() {
+  if (!requireOwnerAuth('membuka pengaturan akun dan API Key')) return;
+  try {
+    const profile = await api('/api/account/profile');
+    renderAccountProfile(profile);
+    openModal('modal-account');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+/* ==================== ADMIN PANEL (INVITES & USER MANAGEMENT) ==================== */
+function renderAdminOverview(data) {
+  if (!data) return;
+  const users = Array.isArray(data.users) ? data.users : [];
+  const invites = Array.isArray(data.invites) ? data.invites : [];
+  const maxUsers = Number(data.maxUsers) || 10;
+
+  const sub = $('#admin-quota-sub');
+  if (sub) {
+    const modeLabel = data.inviteRequired ? 'Khusus Undangan' : 'Pendaftaran Terbuka';
+    sub.textContent = `${users.length} / ${maxUsers} akun terdaftar - Mode: ${modeLabel}`;
+  }
+
+  const invEl = $('#admin-invites-list');
+  if (invEl) {
+    if (!invites.length) {
+      invEl.innerHTML = '<div class="muted text-xs">Belum ada kode undangan. Buat kode di atas untuk diberikan ke temanmu.</div>';
+    } else {
+      invEl.innerHTML = invites
+        .map((inv) => {
+          const exhausted = !inv.aktif || Number(inv.used_count) >= Number(inv.max_uses);
+          return `
+          <div class="list-item-row" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--border);border-radius:10px;">
+            <div style="min-width:0;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span class="mono fw-600">${escapeHtml(inv.code)}</span>
+                <span class="pill ${exhausted ? 'pill-muted' : 'pill-green'}">${exhausted ? 'Habis' : `${inv.used_count}/${inv.max_uses} dipakai`}</span>
+              </div>
+              <div class="text-xs muted">${escapeHtml(inv.label || 'Tanpa label')}</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0;">
+              <button type="button" class="btn btn-secondary btn-sm" data-copy-invite="${escapeHtml(inv.code)}" title="Salin Kode">
+                <i data-lucide="copy" class="icon-13"></i>
+                <span>Salin</span>
+              </button>
+              <button type="button" class="btn btn-danger-ghost btn-sm" data-del-invite="${inv.id}" title="Hapus Kode">
+                <i data-lucide="trash-2" class="icon-13"></i>
+              </button>
+            </div>
+          </div>`;
+        })
+        .join('');
+    }
+  }
+
+  const usersEl = $('#admin-users-list');
+  if (usersEl) {
+    if (!users.length) {
+      usersEl.innerHTML = '<div class="muted text-xs">Belum ada akun terdaftar.</div>';
+    } else {
+      usersEl.innerHTML = users
+        .map((u) => {
+          const isAdmin = u.id === 1 || u.role === 'ADMIN';
+          const waPill =
+            u.whatsappStatus === 'connected'
+              ? '<span class="pill pill-green">WA Online</span>'
+              : u.whatsappStatus === 'qr'
+              ? '<span class="pill pill-amber">Menunggu QR</span>'
+              : '<span class="pill pill-muted">WA Offline</span>';
+          const aiReady = u.keys?.groqConfigured || u.keys?.geminiConfigured;
+          const aiPill = aiReady
+            ? '<span class="pill pill-blue">AI Siap</span>'
+            : '<span class="pill pill-amber">AI Belum Diisi</span>';
+          const usedTxt = formatFileSize(u.used_storage_bytes || 0) || '0 B';
+          return `
+          <div class="list-item-row" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px;border:1px solid var(--border);border-radius:10px;flex-wrap:wrap;">
+            <div style="min-width:0;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <strong>${escapeHtml(u.display_name || u.username)}</strong>
+                <span class="mono text-xs muted">@${escapeHtml(u.username)}</span>
+                <span class="pill ${isAdmin ? 'pill-blue' : u.is_active ? 'pill-green' : 'pill-red'}">${isAdmin ? 'ADMIN' : u.is_active ? 'Aktif' : 'Nonaktif'}</span>
+                ${waPill}
+                ${aiPill}
+              </div>
+              <div class="text-xs muted mono" style="margin-top:4px;">WA Utama: ${escapeHtml(u.nomor_utama || '-')} - Storage: ${usedTxt} / ${u.max_storage_mb || 50} MB</div>
+            </div>
+            ${
+              isAdmin
+                ? '<span class="text-xs muted">Akun Pemilik</span>'
+                : `<div style="display:flex;gap:6px;flex-shrink:0;">
+                    <button type="button" class="btn btn-secondary btn-sm" data-toggle-user="${u.id}" data-next-active="${u.is_active ? '0' : '1'}">
+                      ${u.is_active ? 'Nonaktifkan' : 'Aktifkan'}
+                    </button>
+                    <button type="button" class="btn btn-danger-ghost btn-sm" data-del-user="${u.id}" data-del-username="${escapeHtml(u.username)}" title="Hapus Akun & Data">
+                      <i data-lucide="trash-2" class="icon-13"></i>
+                    </button>
+                  </div>`
+            }
+          </div>`;
+        })
+        .join('');
+    }
+  }
+
+  renderIcons();
+}
+
+async function loadAdminOverview() {
+  try {
+    const data = await api('/api/admin/overview');
+    renderAdminOverview(data);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function openAdminModal() {
+  if (!requireOwnerAuth('membuka Panel Admin')) return;
+  if (state.currentUser?.role !== 'ADMIN') {
+    toast('Panel ini khusus Admin utama.', 'error');
+    return;
+  }
+  await loadAdminOverview();
+  openModal('modal-admin');
 }
 
 /* ==================== SERVICE WORKER & WEB PUSH ==================== */
@@ -3470,6 +3803,7 @@ async function triggerWaReconnect() {
     await api('/api/whatsapp/reconnect', { method: 'POST' });
     toast('Menghubungkan ulang WhatsApp...', 'info');
     setTimeout(loadStatus, 1500);
+    setTimeout(loadStatus, 3500);
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -4428,6 +4762,148 @@ function bindFormsAndActions() {
       toast('Salin manual link yang sudah ditandai.', 'info');
     }
   });
+
+  // Multi-User Account Profile & BYOK Settings
+  $('#btn-account-settings')?.addEventListener('click', openAccountModal);
+
+  $('#form-account-profile')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const payload = {
+      display_name: $('#acc-display-name')?.value.trim() || '',
+      nomor_utama: $('#acc-nomor-utama')?.value.trim() || '',
+    };
+
+    const groqKey = $('#acc-groq-key')?.value.trim();
+    if (groqKey) payload.groq_api_key = groqKey;
+
+    const geminiKey = $('#acc-gemini-key')?.value.trim();
+    if (geminiKey) payload.gemini_api_key = geminiKey;
+
+    const cfAccount = $('#acc-cf-account')?.value.trim();
+    if (cfAccount) payload.cloudflare_account_id = cfAccount;
+
+    const cfToken = $('#acc-cf-token')?.value.trim();
+    if (cfToken) payload.cloudflare_api_token = cfToken;
+
+    const hfToken = $('#acc-hf-token')?.value.trim();
+    if (hfToken) payload.hf_token = hfToken;
+
+    const newPw = $('#acc-new-password')?.value || '';
+    if (newPw) {
+      payload.new_password = newPw;
+      payload.current_password = $('#acc-current-password')?.value || '';
+    }
+
+    try {
+      const updated = await api('/api/account/profile', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      if (state.currentUser) {
+        state.currentUser.display_name = updated.display_name;
+      }
+      renderAccountProfile(updated);
+      loadStatus();
+      loadTelemetry();
+      toast('Pengaturan akun dan API Key (BYOK) tersimpan terenkripsi.', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  $('#btn-acc-open-qr')?.addEventListener('click', async () => {
+    closeModal('modal-account');
+    const waStatus = state.statusData?.whatsapp?.status;
+    if (!waStatus || waStatus === 'disconnected') {
+      await triggerWaReconnect();
+    }
+    openQrModal();
+  });
+
+  // Admin Panel (Invite Codes & Accounts)
+  $('#btn-admin-panel')?.addEventListener('click', openAdminModal);
+
+  $('#form-admin-invite')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const label = $('#admin-invite-label')?.value.trim() || '';
+    const max_uses = Number($('#admin-invite-max')?.value) || 1;
+    try {
+      const created = await api('/api/admin/invites', {
+        method: 'POST',
+        body: JSON.stringify({ label, max_uses }),
+      });
+      if ($('#admin-invite-label')) $('#admin-invite-label').value = '';
+      if (navigator.clipboard?.writeText && created?.code) {
+        navigator.clipboard.writeText(created.code).catch(() => {});
+      }
+      toast(`Kode undangan dibuat: ${created.code}`, 'success');
+      await loadAdminOverview();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  $('#admin-invites-list')?.addEventListener('click', async (e) => {
+    const copyBtn = e.target.closest('[data-copy-invite]');
+    if (copyBtn) {
+      const code = copyBtn.dataset.copyInvite;
+      try {
+        await navigator.clipboard.writeText(code);
+        toast(`Kode ${code} disalin ke clipboard.`, 'success');
+      } catch {
+        toast(`Salin manual kode: ${code}`, 'info');
+      }
+      return;
+    }
+
+    const delBtn = e.target.closest('[data-del-invite]');
+    if (delBtn) {
+      const id = delBtn.dataset.delInvite;
+      if (!confirm('Hapus kode undangan ini?')) return;
+      try {
+        await api(`/api/admin/invites/${id}`, { method: 'DELETE' });
+        toast('Kode undangan dihapus.', 'success');
+        await loadAdminOverview();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    }
+  });
+
+  $('#admin-users-list')?.addEventListener('click', async (e) => {
+    const toggleBtn = e.target.closest('[data-toggle-user]');
+    if (toggleBtn) {
+      const id = toggleBtn.dataset.toggleUser;
+      const nextActive = toggleBtn.dataset.nextActive === '1';
+      const verb = nextActive ? 'Aktifkan' : 'Nonaktifkan';
+      if (!confirm(`${verb} akun ini?`)) return;
+      try {
+        await api(`/api/admin/users/${id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ is_active: nextActive }),
+        });
+        toast(`Status akun diperbarui (${nextActive ? 'Aktif' : 'Nonaktif'}).`, 'success');
+        await loadAdminOverview();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+      return;
+    }
+
+    const delBtn = e.target.closest('[data-del-user]');
+    if (delBtn) {
+      const id = delBtn.dataset.delUser;
+      const uname = delBtn.dataset.delUsername || `#${id}`;
+      if (!confirm(`Hapus permanen akun @${uname} beserta database, file upload, dan sesi WhatsApp-nya?`)) return;
+      try {
+        await api(`/api/admin/users/${id}`, { method: 'DELETE' });
+        toast(`Akun @${uname} berhasil dihapus.`, 'success');
+        await loadAdminOverview();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    }
+  });
 }
 
 /* ==================== SECURITY & ACCESS AUDIT LOGS ==================== */
@@ -4567,7 +5043,9 @@ function connectLiveEvents() {
       else if (mod === 'habits') loadHabits();
       else if (mod === 'focus') loadFocus();
       else if (mod === 'reminder') loadReminders();
-      else if (mod === 'audit') {
+      else if (mod === 'status') {
+        // loadStatus() already invoked above
+      } else if (mod === 'audit') {
         const modal = $('#modal-audit-logs');
         if (modal && !modal.classList.contains('hidden')) loadAuditLogs();
       } else refreshAll();

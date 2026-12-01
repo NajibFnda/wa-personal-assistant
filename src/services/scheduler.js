@@ -19,6 +19,8 @@ import {
   tugasRepo,
   wishlistRepo,
 } from '../config/db.js';
+import { userRepo } from '../config/masterDb.js';
+import { getCurrentUserId, runWithUserContext } from '../config/userContext.js';
 import {
   WIB_TIMEZONE,
   addMinutesWib,
@@ -34,8 +36,6 @@ import { sendDocumentToOwner } from './whatsapp.js';
 
 const firedScheduleKeys = new Set();
 let minuteTask = null;
-let briefingTask = null;
-let backupTask = null;
 
 /**
  * Modul 1: Check due routine & one-shot schedules for the current WIB minute.
@@ -44,14 +44,15 @@ export async function checkSchedules(now = new Date()) {
   const parts = getWibParts(now);
   const dueList = jadwalRepo.getDueSchedules(parts.hari, parts.dateStr, parts.timeStr);
 
-  if (firedScheduleKeys.size > 500) {
+  if (firedScheduleKeys.size > 1000) {
     firedScheduleKeys.clear();
   }
 
+  const uid = getCurrentUserId();
   const settings = settingsRepo.getNotificationSettings();
   let triggered = 0;
   for (const item of dueList) {
-    const dedupKey = `jadwal:${item.id}:${parts.dateStr}:${parts.timeStr}`;
+    const dedupKey = `u${uid}:jadwal:${item.id}:${parts.dateStr}:${parts.timeStr}`;
     if (firedScheduleKeys.has(dedupKey)) continue;
     firedScheduleKeys.add(dedupKey);
 
@@ -512,9 +513,10 @@ export async function checkOutboundAlarms(now = new Date()) {
     firedScheduleKeys.clear();
   }
 
+  const uid = getCurrentUserId();
   let triggered = 0;
   for (const item of dueList) {
-    const dedupKey = `outbound:${item.id}:${parts.dateStr}:${parts.timeStr}`;
+    const dedupKey = `u${uid}:outbound:${item.id}:${parts.dateStr}:${parts.timeStr}`;
     if (firedScheduleKeys.has(dedupKey)) continue;
     firedScheduleKeys.add(dedupKey);
 
@@ -650,57 +652,54 @@ export async function runMinuteTick(now = new Date()) {
   return { schedules, presensiRepeats, outboundAlarms, outboundRepeats, tasks, moments, reminders, focus, habits };
 }
 
-function scheduleDynamicJobs() {
-  if (briefingTask) {
-    try {
-      briefingTask.stop();
-    } catch {
-      // ignore
-    }
-    briefingTask = null;
-  }
-  if (backupTask) {
-    try {
-      backupTask.stop();
-    } catch {
-      // ignore
-    }
-    backupTask = null;
-  }
-
+async function checkScheduledBriefingAndBackup(now = new Date()) {
+  const parts = getWibParts(now);
+  const uid = getCurrentUserId();
   const settings = settingsRepo.getNotificationSettings();
 
-  if (settings.morningBriefingEnabled) {
-    const [bHour, bMin] = settings.morningBriefingTime.split(':').map(Number);
-    const expr = `${bMin} ${bHour} * * *`;
-    briefingTask = cron.schedule(
-      expr,
-      () => {
-        console.log(`[Scheduler] Menjalankan Morning Briefing ${settings.morningBriefingTime} WIB...`);
-        runMorningBriefing().catch((err) => console.error('[Scheduler] Morning briefing failed:', err));
-      },
-      { timezone: WIB_TIMEZONE }
-    );
+  if (settings.morningBriefingEnabled && settings.morningBriefingTime === parts.timeStr) {
+    const bKey = `u${uid}:briefing:${parts.dateStr}:${parts.timeStr}`;
+    if (!firedScheduleKeys.has(bKey)) {
+      firedScheduleKeys.add(bKey);
+      console.log(`[Scheduler] Menjalankan Morning Briefing user #${uid} (${parts.timeStr} WIB)...`);
+      await runMorningBriefing(now).catch((err) =>
+        console.error(`[Scheduler] Morning briefing user #${uid} failed:`, err?.message || err)
+      );
+    }
   }
 
-  if (settings.weeklyBackupEnabled) {
-    const [kHour, kMin] = settings.weeklyBackupTime.split(':').map(Number);
-    const expr = `${kMin} ${kHour} * * ${settings.weeklyBackupDay}`;
-    backupTask = cron.schedule(
-      expr,
-      () => {
-        console.log('[Scheduler] Menjalankan Auto-Backup Mingguan...');
-        runWeeklyBackup().catch((err) => console.error('[Scheduler] Auto-backup failed:', err));
-      },
-      { timezone: WIB_TIMEZONE }
-    );
+  const wibDayIndex = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'].indexOf(parts.hari);
+  if (
+    settings.weeklyBackupEnabled &&
+    wibDayIndex === Number(settings.weeklyBackupDay) &&
+    settings.weeklyBackupTime === parts.timeStr
+  ) {
+    const kKey = `u${uid}:backup:${parts.dateStr}:${parts.timeStr}`;
+    if (!firedScheduleKeys.has(kKey)) {
+      firedScheduleKeys.add(kKey);
+      console.log(`[Scheduler] Menjalankan Auto-Backup Mingguan user #${uid}...`);
+      await runWeeklyBackup().catch((err) =>
+        console.error(`[Scheduler] Auto-backup user #${uid} failed:`, err?.message || err)
+      );
+    }
+  }
+}
+
+export async function runAllUsersMinuteTick(now = new Date()) {
+  const activeUsers = userRepo.listActive();
+  for (const user of activeUsers) {
+    await runWithUserContext(user.id, async () => {
+      await runMinuteTick(now);
+      await checkScheduledBriefingAndBackup(now);
+    }).catch((err) => {
+      console.error(`[Scheduler] Tick failed for user #${user.id}:`, err?.message || err);
+    });
   }
 }
 
 export function reloadScheduler() {
   if (!minuteTask) return;
-  scheduleDynamicJobs();
-  console.log('[Scheduler] Pengaturan jadwal notifikasi diperbarui.');
+  console.log('[Scheduler] Pengaturan jadwal notifikasi diperbarui (dinamis per user).');
 }
 
 export function startScheduler() {
@@ -709,25 +708,21 @@ export function startScheduler() {
   minuteTask = cron.schedule(
     '* * * * *',
     () => {
-      runMinuteTick().catch((err) => console.error('[Scheduler] Tick failed:', err));
+      runAllUsersMinuteTick().catch((err) => console.error('[Scheduler] Global tick failed:', err));
     },
     { timezone: WIB_TIMEZONE }
   );
 
-  scheduleDynamicJobs();
-  console.log('[Scheduler] Cron jobs aktif (timezone: Asia/Jakarta).');
+  console.log('[Scheduler] Cron jobs aktif (multi-user, timezone: Asia/Jakarta).');
 }
 
 export function stopScheduler() {
-  for (const task of [minuteTask, briefingTask, backupTask]) {
-    if (!task) continue;
+  if (minuteTask) {
     try {
-      task.stop();
+      minuteTask.stop();
     } catch {
       // ignore
     }
   }
   minuteTask = null;
-  briefingTask = null;
-  backupTask = null;
 }

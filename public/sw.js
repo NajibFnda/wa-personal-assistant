@@ -1,4 +1,4 @@
-const CACHE_NAME = 'personal-assistant-v32';
+const CACHE_NAME = 'personal-assistant-v33';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

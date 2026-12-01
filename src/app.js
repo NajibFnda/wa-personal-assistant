@@ -1,13 +1,16 @@
 import 'dotenv/config';
 import cors from 'cors';
 import express from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PROJECT_ROOT, UPLOADS_DIR, db } from './config/db.js';
+import { PROJECT_ROOT, closeAllUserDbs } from './config/db.js';
+import { getUserUploadsDir, masterDb } from './config/masterDb.js';
+import { getCurrentUserId } from './config/userContext.js';
 import apiRouter, { requirePinMiddleware } from './routes/api.js';
 import { initWebPush } from './services/notifier.js';
 import { startScheduler, stopScheduler } from './services/scheduler.js';
-import { initWhatsApp } from './services/whatsapp.js';
+import { initAllWhatsAppSessions } from './services/whatsapp.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,8 +26,25 @@ export function createApp() {
   app.use(express.json({ limit: '10mb' }));
   app.use(express.urlencoded({ extended: true }));
 
-  // Serve uploaded media/files (protected by WEB_PIN if configured)
-  app.use('/uploads', requirePinMiddleware, express.static(UPLOADS_DIR));
+  // Serve per-user isolated uploaded media/files (strictly authenticated + path traversal protected)
+  app.use('/uploads', requirePinMiddleware, (req, res, next) => {
+    const uid = req.user?.id || getCurrentUserId() || 1;
+    const userUploadsRoot = path.resolve(getUserUploadsDir(uid));
+    let decodedRel = '';
+    try {
+      decodedRel = decodeURIComponent(String(req.path || '')).replace(/^\/+/, '');
+    } catch {
+      return res.status(400).end();
+    }
+    const targetPath = path.resolve(userUploadsRoot, decodedRel);
+    if (!targetPath.startsWith(userUploadsRoot + path.sep)) {
+      return res.status(403).end();
+    }
+    if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+      return res.status(404).end();
+    }
+    return res.sendFile(targetPath);
+  });
 
   // REST API routes
   app.use('/api', apiRouter);
@@ -73,8 +93,8 @@ if (isDirectExecution) {
   startScheduler();
 
   if (process.env.DISABLE_WHATSAPP !== 'true') {
-    initWhatsApp().catch((err) => {
-      console.error('[App] Failed to start WhatsApp service:', err);
+    initAllWhatsAppSessions().catch((err) => {
+      console.error('[App] Failed to start WhatsApp sessions:', err);
     });
   }
 
@@ -83,7 +103,8 @@ if (isDirectExecution) {
     stopScheduler();
     server.close(() => {
       try {
-        db.close();
+        closeAllUserDbs();
+        masterDb.close();
       } catch {
         // ignore
       }

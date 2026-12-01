@@ -3,12 +3,17 @@
 Asisten pribadi multimodal 24/7 berbasis **WhatsApp Bot (`@whiskeysockets/baileys` v7)** + **Dual AI Orchestrator (`gemini-3.8-flash` & Groq `qwen/qwen3.8-27b` + Groq Whisper `whisper-large-v3-turbo`)** + **SQLite WAL (`better-sqlite3`)** + **PWA Web Dashboard bertema macOS Sonoma (Light & Dark Mode)** + **Dering Keras HP (`ntfy` Urgent Priority 5)**.
 
 > **Live Web Dashboard (Mode Tamu):** [https://bot.fnanda.my.id](https://bot.fnanda.my.id)  
-> Pengunjung dapat langsung melihat seluruh antarmuka Web Dashboard (Light & Dark Mode, 7 tab modul, layout macOS Sonoma) tanpa memasukkan PIN. Seluruh endpoint database (`/api/*`) dan berkas upload (`/uploads/*`) tetap terkunci penuh di sisi server (`HTTP 401` Zero-Leak) kecuali dibuka menggunakan PIN pemilik.
+> Pengunjung dapat langsung melihat seluruh antarmuka Web Dashboard (Light & Dark Mode, 7 tab modul, layout macOS Sonoma) tanpa masuk. Seluruh endpoint database (`/api/*`) dan berkas upload (`/uploads/*`) terkunci penuh di sisi server (`HTTP 401` Zero-Leak) kecuali masuk ke akun pribadi atau mendaftar dengan kode undangan.
 
 ---
 
 ## Arsitektur & Highlight Utama
 
+- **Multi-User BYOK (*Bring Your Own Key*) & Multi-Session WhatsApp:**
+  - Mendukung banyak akun terisolasi di satu server dengan **Kode Undangan (Invite-Only)** dan batas kuota akun (`MAX_USERS`, default `10`) yang dikelola dari **Panel Admin**.
+  - **Isolasi Fisik Penuh per Akun:** Setiap akun memiliki file database SQLite terpisah (`data/users/user_<id>/assistant.db`), folder upload tersendiri (kuota 50 MB), sesi Baileys WhatsApp sendiri (`auth_info_baileys/` — tiap user scan QR dengan nomor kedua miliknya), serta stream SSE real-time yang terisolasi.
+  - **Strict BYOK + Enkripsi AES-256-GCM:** Setiap akun non-admin menyimpan API Key AI miliknya sendiri (Groq, Gemini, Cloudflare Workers AI, Hugging Face) dalam bentuk terenkripsi **AES-256-GCM** di `data/master.db` dan **tidak pernah** mengambil kuota token `.env` milik Admin.
+  - **Akun Admin (#1)** tetap dapat masuk cepat via `WEB_PIN`, mewarisi fallback `.env`, serta memiliki Panel Admin untuk membuat/mencabut kode undangan dan menonaktifkan/menghapus akun.
 - **Triple-Layer Processing:**
   1. **0ms Slash Commands & Local Fast-Path** — perintah deterministik diproses instan tanpa latensi jaringan.
   2. **Groq Primary + Whisper STT** — respon super cepat (`< 1 detik`) dan transkripsi Voice Note akurat (`whisper-large-v3-turbo`).
@@ -132,22 +137,26 @@ Asisten pribadi multimodal 24/7 berbasis **WhatsApp Bot (`@whiskeysockets/bailey
 │   ├── manifest.json          # Konfigurasi PWA
 │   └── sw.js                  # Service Worker (caching + OS Web Push handler)
 ├── src/
-│   ├── config/db.js           # Skema SQLite WAL, migrasi non-destruktif & repository
-│   ├── routes/api.js          # REST API (/api/*), PIN auth, SSE, .ics feed, upload
+│   ├── config/
+│   │   ├── db.js              # Per-user SQLite WAL pool + dynamic Proxy & 21 repositories
+│   │   ├── masterDb.js        # Master DB (users, sessions, invite codes, encrypted BYOK keys)
+│   │   └── userContext.js     # AsyncLocalStorage request & WhatsApp user-context isolator
+│   ├── routes/api.js          # REST API (/api/*), Multi-User Auth/PIN, BYOK Profile, Admin Panel, SSE, .ics, upload
 │   ├── services/
 │   │   ├── audit.js           # Security & access audit logger + GeoIP lookup
 │   │   ├── budget.js          # Pengecekan threshold budget bulanan (80% & 100%)
 │   │   ├── calendar.js        # Generator feed iCalendar (.ics) RFC 5545 (WIB)
 │   │   ├── commands.js        # 0ms WhatsApp slash command router
-│   │   ├── events.js          # Event bus untuk SSE real-time push
-│   │   ├── gemini.js          # Dual AI orchestrator (Gemini 3.8 Flash + Groq + Whisper + Fast-Path)
+│   │   ├── crypto.js          # Password hashing (scrypt) & AES-256-GCM secret encryption
+│   │   ├── events.js          # Per-user event bus untuk SSE real-time push
+│   │   ├── gemini.js          # Dual AI orchestrator per-user BYOK (Gemini 3.8 Flash + Groq + Whisper + FLUX)
 │   │   ├── notifier.js        # Engine notifikasi (WhatsApp + Web Push + ntfy Urgent + Target WA)
-│   │   ├── scheduler.js       # Cron job (jadwal, presensi 20m, outbound alarm, tugas, momen, briefing, backup)
-│   │   └── whatsapp.js        # Baileys v7 socket, single-user whitelist, intent executor & target OK handler
+│   │   ├── scheduler.js       # Multi-user cron job (jadwal, presensi 20m, outbound alarm, tugas, momen, briefing, backup)
+│   │   └── whatsapp.js        # Multi-session Baileys v7 manager, whitelist, VIP sandbox & target OK handler
 │   ├── utils/time.js          # Helper waktu WIB (Asia/Jakarta)
-│   └── app.js                 # Entry point Express + Scheduler + WhatsApp
+│   └── app.js                 # Entry point Express + Scheduler + Multi-Session WhatsApp
 ├── tests/
-│   └── verify.test.js         # 15 end-to-end automated test suites (isolated temp DB)
+│   └── verify.test.js         # 16 end-to-end automated test suites (isolated temp DB)
 ├── ecosystem.config.cjs       # Konfigurasi PM2 24/7
 ├── .env.example               # Template environment variables
 └── package.json
@@ -169,6 +178,9 @@ VAPID_PUBLIC_KEY=
 VAPID_PRIVATE_KEY=
 VAPID_SUBJECT=mailto:admin@localhost
 WEB_PIN=
+MAX_USERS=10
+REQUIRE_INVITE_CODE=true
+APP_ENCRYPTION_KEY=
 CALENDAR_TOKEN=
 NTFY_TOPIC=
 
@@ -184,7 +196,9 @@ POLLINATIONS_API_KEY=
 - `GROQ_API_KEY`: Sangat disarankan agar respon teks `< 1 detik` dan Voice Note ditranskrip cepat via Whisper.
 - `CLOUDFLARE_ACCOUNT_ID` & `CLOUDFLARE_API_TOKEN`: Opsional (sangat disarankan untuk fitur Generate Gambar AI — gratis ~10.000 Neurons/hari ≈ ~150 gambar **FLUX.1-schnell** tajam tanpa watermark, tanpa kartu kredit).
 - `HF_TOKEN`: Opsional fallback tambahan untuk Hugging Face Inference Router (`FLUX.1-schnell`).
-- `WEB_PIN`: Opsional. Jika diisi, Web Dashboard dan seluruh `/api/*` terkunci dengan layar PIN.
+- `WEB_PIN`: Opsional. Jika diisi, Web Dashboard menampilkan Mode Tamu (pratinjau tanpa data) bagi pengunjung dan pemilik utama bisa membuka cepat lewat tab **PIN Pemilik**.
+- `MAX_USERS` & `REQUIRE_INVITE_CODE`: Mengatur kuota maksimal akun terdaftar (default `10`) serta mewajibkan kode undangan dari Panel Admin saat pendaftaran akun baru (default `true`).
+- `APP_ENCRYPTION_KEY`: Opsional kunci 32-byte (64 karakter hex) untuk enkripsi AES-256-GCM API key pengguna; jika kosong, otomatis dibuat ke `data/.master_key` (`chmod 600`).
 - `CALENDAR_TOKEN` & `NTFY_TOPIC`: Opsional. Jika dikosongkan, sistem otomatis menghasilkan token & topik acak yang aman dan menyimpannya permanen di SQLite.
 - Generate pasangan VAPID keys baru dengan: `npm run generate-vapid`.
 
@@ -218,10 +232,10 @@ pm2 startup
 
 ## Pengujian Otomatis
 
-Seluruh 15 suite pengujian berjalan pada database SQLite sementara yang terisolasi (tidak menyentuh `assistant.db` produksi):
+Seluruh 16 suite pengujian berjalan pada database SQLite sementara yang terisolasi (tidak menyentuh `assistant.db` produksi):
 
 ```bash
 npm test
 ```
 
-Mencakup pengujian Strict Whitelist & Silent Drop, Jadwal/Presensi berulang 20m & pemisahan Alarm Biasa, Tugas Anti-SKS, Memori & Wishlist/Momen, Morning Briefing/Vault/Keuangan/Backup, SSE & `WEB_PIN`, Slash Commands, Power Features (Budget/CSV/Habits/Focus/Spotlight), Study Notes/AI Telemetry/Smart Event & Gift/Calendar `.ics`, Zero-Emoji Frontend Policy, Dering Keras (`ntfy` Priority 5 + `[ALARM-RING]`), Alarm & Kirim Gambar ke Nomor Lain (*repeat-until-ok* & Zero-Leak), rantai AI Image Generator multi-provider (Cloudflare Workers AI FLUX → Hugging Face Router → Pollinations `model=flux`), serta **Mode Tamu VIP Terbatas** (Zero-Leak sandbox, isolated chat history, self/owner alarms, bidirectional `"ok"`, & toggle `/vip`).
+Mencakup pengujian Strict Whitelist & Silent Drop, Jadwal/Presensi berulang 20m & pemisahan Alarm Biasa, Tugas Anti-SKS, Memori & Wishlist/Momen, Morning Briefing/Vault/Keuangan/Backup, SSE & `WEB_PIN`, Slash Commands, Power Features (Budget/CSV/Habits/Focus/Spotlight), Study Notes/AI Telemetry/Smart Event & Gift/Calendar `.ics`, Zero-Emoji Frontend Policy, Dering Keras (`ntfy` Priority 5 + `[ALARM-RING]`), Alarm & Kirim Gambar ke Nomor Lain (*repeat-until-ok* & Zero-Leak), rantai AI Image Generator multi-provider (Cloudflare Workers AI FLUX → Hugging Face Router → Pollinations `model=flux`), **Mode Tamu VIP Terbatas** (Zero-Leak sandbox, isolated chat history, self/owner alarms, bidirectional `"ok"`, & toggle `/vip`), serta **Multi-User BYOK** (kode undangan, enkripsi AES-256-GCM, isolasi ketat kunci AI tanpa fallback ke Admin `.env`, isolasi fisik database/upload/SSE, & kontrol Panel Admin).

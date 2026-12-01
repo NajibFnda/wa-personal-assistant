@@ -1,5 +1,6 @@
 import * as webpush from 'web-push';
 import { MACRODROID_RING_TAG, pushRepo, settingsRepo, stateRepo } from '../config/db.js';
+import { getCurrentUserId } from '../config/userContext.js';
 import { getWibParts } from '../utils/time.js';
 
 let vapidConfigured = false;
@@ -7,7 +8,7 @@ let waSenderFn = null;
 let targetWaSenderFn = null;
 let targetWaImageSenderFn = null;
 let ntfyPublisherFn = null;
-let lastReminderCache = null;
+const lastReminderByUser = new Map();
 
 export function initWebPush() {
   const publicKey = (process.env.VAPID_PUBLIC_KEY || '').trim();
@@ -28,8 +29,9 @@ export function initWebPush() {
     console.warn('[Notifier] VAPID keys not set. Browser push notifications are disabled.');
   }
 
-  // Restore last reminder from SQLite on startup
-  lastReminderCache = stateRepo.getJson('last_reminder', null);
+  // Restore last reminder for primary user on startup
+  const restored = stateRepo.getJson('last_reminder', null);
+  if (restored) lastReminderByUser.set(1, restored);
   return vapidConfigured;
 }
 
@@ -124,22 +126,25 @@ export async function sendNtfyUrgentAlert({
 }
 
 export function setLastReminder({ title, body, activityName }) {
+  const uid = getCurrentUserId();
   const entry = {
     title: title || '',
     body: body || '',
     activityName: activityName || title || 'Pengingat',
     timestamp: getWibParts().display,
   };
-  lastReminderCache = entry;
+  lastReminderByUser.set(uid, entry);
   stateRepo.setJson('last_reminder', entry);
   return entry;
 }
 
 export function getLastReminder() {
-  if (!lastReminderCache) {
-    lastReminderCache = stateRepo.getJson('last_reminder', null);
+  const uid = getCurrentUserId();
+  if (!lastReminderByUser.has(uid)) {
+    const saved = stateRepo.getJson('last_reminder', null);
+    if (saved) lastReminderByUser.set(uid, saved);
   }
-  return lastReminderCache;
+  return lastReminderByUser.get(uid) || null;
 }
 
 /**
