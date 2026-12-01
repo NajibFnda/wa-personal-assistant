@@ -2,6 +2,9 @@
 
 Asisten pribadi multimodal 24/7 berbasis **WhatsApp Bot (`@whiskeysockets/baileys` v7)** + **Dual AI Orchestrator (`gemini-3.8-flash` & Groq `qwen/qwen3.8-27b` + Groq Whisper `whisper-large-v3-turbo`)** + **SQLite WAL (`better-sqlite3`)** + **PWA Web Dashboard bertema macOS Sonoma (Light & Dark Mode)** + **Dering Keras HP (`ntfy` Urgent Priority 5)**.
 
+> **Live Web Dashboard (Mode Tamu):** [https://bot.fnanda.my.id](https://bot.fnanda.my.id)  
+> Pengunjung dapat langsung melihat seluruh antarmuka Web Dashboard (Light & Dark Mode, 7 tab modul, layout macOS Sonoma) tanpa memasukkan PIN. Seluruh endpoint database (`/api/*`) dan berkas upload (`/uploads/*`) tetap terkunci penuh di sisi server (`HTTP 401` Zero-Leak) kecuali dibuka menggunakan PIN pemilik.
+
 ---
 
 ## Arsitektur & Highlight Utama
@@ -15,8 +18,9 @@ Asisten pribadi multimodal 24/7 berbasis **WhatsApp Bot (`@whiskeysockets/bailey
   - **Mode Tamu VIP Terbatas (Opsional via `/vip <kontak> on`, Dashboard, atau `VIP_NUMBERS`):** Kontak terpilih bisa chat AI dengan konteks percakapan (teks/foto/PDF/Voice Note), generate gambar AI, serta memasang alarm/pengingat untuk dirinya sendiri maupun kirim ke pemilik — dengan sandbox terisolasi yang **100% mengunci** seluruh data pribadi pemilik (Keuangan, Vault, Memori & Wishlist, Jadwal Kuliah, Tugas, Catatan, Backup).
   - Pengecualian sempit *zero-leak* tetap aktif untuk menerima balasan `"ok"` dari nomor tujuan alarm aktif (`outbound_pending`), tanpa pernah membuka akses AI bagi nomor non-VIP.
   - Opsional kunci akses Web Dashboard dengan `WEB_PIN` (`HttpOnly` cookie) + **Security Audit Logs** (IP, perkiraan lokasi, perangkat, dan notifikasi WA saat PIN salah).
-- **Web Dashboard PWA (macOS Sonoma Light & Dark Mode):**
+- **Web Dashboard PWA (macOS Sonoma Light & Dark Mode + Mode Tamu):**
   - Desain bersih ala **macOS Sonoma** lengkap dengan toggle **Mode Terang / Gelap** di top bar (persisten via `localStorage`).
+  - **Mode Tamu (Pratinjau Tampilan / Zero-Leak):** Pengunjung tanpa PIN langsung melihat antarmuka web dalam kondisi *empty state* tanpa akses ke database maupun file upload (`HTTP 401`), sementara pemilik cukup klik **Masuk Pemilik** untuk membuka data real-time.
   - **Zero-Emoji Policy** di seluruh antarmuka web — 100% menggunakan ikon vektor **Lucide Icons** (`stroke-width: 1.75px`).
   - **Sinkronisasi Real-Time (SSE)** antara WhatsApp, Scheduler, dan Web Dashboard + **OS Web Push Notification** via Service Worker.
 
