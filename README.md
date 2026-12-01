@@ -5,6 +5,8 @@ Asisten pribadi multimodal 24/7 berbasis **WhatsApp Bot (`@whiskeysockets/bailey
 > **Live Web Dashboard (Mode Tamu):** [https://bot.fnanda.my.id](https://bot.fnanda.my.id)  
 > Pengunjung dapat langsung melihat seluruh antarmuka Web Dashboard (Light & Dark Mode, 7 tab modul, layout macOS Sonoma) tanpa masuk. Seluruh endpoint database (`/api/*`) dan berkas upload (`/uploads/*`) terkunci penuh di sisi server (`HTTP 401` Zero-Leak) kecuali masuk ke akun pribadi atau mendaftar dengan kode undangan.
 
+Kode Regis: INV-E451-871A
+
 ---
 
 ## Arsitektur & Highlight Utama
