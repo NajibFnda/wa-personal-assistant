@@ -10,9 +10,9 @@ Asisten pribadi multimodal 24/7 berbasis **WhatsApp Bot (`@whiskeysockets/bailey
   1. **0ms Slash Commands & Local Fast-Path** — perintah deterministik diproses instan tanpa latensi jaringan.
   2. **Groq Primary + Whisper STT** — respon super cepat (`< 1 detik`) dan transkripsi Voice Note akurat (`whisper-large-v3-turbo`).
   3. **Google Gemini (`gemini-3.8-flash`)** — multimodal native (PDF, gambar/struk/KRS, teks) dengan hedged fallback chain otomatis & pencatatan telemetri ke SQLite.
-- **Zero-Leak Single-User Security + Mode Pacar VIP Terbatas:**
+- **Zero-Leak Single-User Security + Mode Tamu VIP Terbatas:**
   - Strict whitelist utama hanya untuk `NOMOR_UTAMA` (`fromMe === false`); seluruh pesan grup, broadcast, newsletter, dan nomor asing langsung diabaikan (*Silent Drop*).
-  - **Mode Pacar VIP Terbatas (Opsional via `/vip <kontak> on`, Dashboard, atau `NOMOR_PACAR`):** Pasanganmu bisa chat AI (teks/foto/PDF/Voice Note), generate gambar AI, serta memasang alarm/pengingat untuk dirinya sendiri maupun kirim ke nomormu — dengan sandbox terisolasi yang **100% mengunci** seluruh data pribadimu (Keuangan, Vault, Memori & Wishlist, Jadwal Kuliah, Tugas, Catatan, Backup).
+  - **Mode Tamu VIP Terbatas (Opsional via `/vip <kontak> on`, Dashboard, atau `VIP_NUMBERS`):** Kontak terpilih bisa chat AI dengan konteks percakapan (teks/foto/PDF/Voice Note), generate gambar AI, serta memasang alarm/pengingat untuk dirinya sendiri maupun kirim ke pemilik — dengan sandbox terisolasi yang **100% mengunci** seluruh data pribadi pemilik (Keuangan, Vault, Memori & Wishlist, Jadwal Kuliah, Tugas, Catatan, Backup).
   - Pengecualian sempit *zero-leak* tetap aktif untuk menerima balasan `"ok"` dari nomor tujuan alarm aktif (`outbound_pending`), tanpa pernah membuka akses AI bagi nomor non-VIP.
   - Opsional kunci akses Web Dashboard dengan `WEB_PIN` (`HttpOnly` cookie) + **Security Audit Logs** (IP, perkiraan lokasi, perangkat, dan notifikasi WA saat PIN salah).
 - **Web Dashboard PWA (macOS Sonoma Light & Dark Mode):**
@@ -32,12 +32,12 @@ Asisten pribadi multimodal 24/7 berbasis **WhatsApp Bot (`@whiskeysockets/bailey
 - **Calendar Sync (`.ics` Feed):** Endpoint RFC 5545 (`/api/calendar.ics?token=...`, timezone `Asia/Jakarta`) untuk sinkronisasi otomatis jadwal aktif & deadline tugas ke **Apple Calendar (iOS)** dan **Google Calendar**.
 
 ### 2. Alarm & Kirim Gambar ke Nomor Lain + AI Image Generator
-- Suruh bot mengirim pengingat atau gambar ke nomor WA lain (misal pacar, teman, keluarga, atau HP kedua) melalui bahasa natural, slash command (`/kirim`, `/gambar`), maupun Web Dashboard (**Tab Jadwal Presensi → Alarm ke Nomor Lain**).
-- **Manajemen Kontak Alias:** Simpan nomor tujuan dengan nama alias (misal `pacar`, `yuna`) agar cukup menyebut namanya di chat (`"kirim alarm ke pacarku dengan pesan 'bangun' tiap pagi jam 6 sampai dibalas ok, interval pengulangan 15 menit"`).
+- Suruh bot mengirim pengingat atau gambar ke nomor WA lain (misal keluarga, teman, rekan, atau HP kedua) melalui bahasa natural, slash command (`/kirim`, `/gambar`), maupun Web Dashboard (**Tab Jadwal Presensi → Alarm ke Nomor Lain**).
+- **Manajemen Kontak Alias:** Simpan nomor tujuan dengan nama alias (misal `rumah`, `budi`) agar cukup menyebut namanya di chat (`"kirim alarm ke budi dengan pesan 'bangun' tiap pagi jam 6 sampai dibalas ok, interval pengulangan 15 menit"`).
 - **4 Mode Jadwal:** *Setiap Hari (Harian)*, *Rutin Mingguan*, *Sekali Jalan (Tanggal & Jam)*, atau *Kirim Langsung Sekarang*.
 - **Kirim Foto & AI Image Generator (Multi-Provider FLUX):**
-  - Kirim foto WA ke bot dengan caption *"kirim foto ini ke pacar dengan pesan '...'"* (langsung terkirim atau dijadwalkan rutin).
-  - Buat gambar AI langsung dari teks (*"buatkan gambar kucing lucu pegang bunga lalu kirim ke pacarku dengan pesan '...'"*, `/gambar`, atau modal **Generate Gambar AI** di Dashboard) dengan prompt enhancer pose-akurat dan rantai provider otomatis: **Cloudflare Workers AI (`FLUX.1-schnell`, gratis ~150 gambar/hari tanpa watermark)** → **Hugging Face Router (`FLUX.1-schnell`)** → **Gemini Image** → **Pollinations (`model=flux`)**.
+  - Kirim foto WA ke bot dengan caption *"kirim foto ini ke budi dengan pesan '...'"* (langsung terkirim atau dijadwalkan rutin).
+  - Buat gambar AI langsung dari teks (*"buatkan gambar kucing lucu pegang bunga lalu kirim ke budi dengan pesan '...'"*, `/gambar`, atau modal **Generate Gambar AI** di Dashboard) dengan prompt enhancer pose-akurat dan rantai provider otomatis: **Cloudflare Workers AI (`FLUX.1-schnell`, gratis ~150 gambar/hari tanpa watermark)** → **Hugging Face Router (`FLUX.1-schnell`)** → **Gemini Image** → **Pollinations (`model=flux`)**.
 - **Pengulangan Fleksibel & Aman:** Interval bisa diatur (`2–180` menit), batas maksimal pengulangan (`1–60` kali), tombol **Kirim Sekarang** & **Stop Manual**, serta laporan otomatis ke WA pemilik begitu penerima membalas `"ok"`.
 
 ### 3. Mode Dering Keras HP (`ntfy` Urgent Priority 5 & `[ALARM-RING]`)
@@ -55,11 +55,11 @@ Asisten pribadi multimodal 24/7 berbasis **WhatsApp Bot (`@whiskeysockets/bailey
 - Kirim **Voice Note**, foto papan tulis/slide, atau teks panjang (*"Rangkumin jadi catatan kuliah Kriptografi"*) → otomatis ditranskrip via **Groq Whisper** lalu dirangkum menjadi poin-poin terstruktur ke tabel `catatan_kuliah`.
 - Pencarian catatan via WA (*"Cari catatan kuliah Kriptografi tentang enkripsi"*, `/n cari ...`) dan tampilan **Bento Grid** dengan filter kategori & modal baca rapi di tab **Catatan**.
 
-### 6. Brankas Memori, Wishlist, Momen Spesial & Smart Date/Gift Assistant
-- Timeline catatan keseharian pacar lengkap dengan **deskripsi tambahan**, **galeri foto** (lightbox zoom), dan pencarian berbasis tanggal relatif (*"Minggu kemarin hari Selasa dia ngelakuin apa?"*).
-- **Momen Spesial** dengan pola pengulangan fleksibel (**Tahunan**, **Bulanan / Mensiversary**, **Sekali Saja**) serta hari/jam notifikasi kustom (default `H-7, H-3, H-1` pukul `08:00 WIB`).
-- **Smart Date & Gift Assistant:** Menganalisis **15 memori terbaru** (menghindari tempat kencan yang baru dikunjungi) & seluruh **wishlist belum terpenuhi** beserta batas budget (*"Kasih rekomendasi kado buat dia di bawah 200rb"*, *"Weekend ini enaknya ngajak dia ke mana?"*, atau lewat kartu asisten di Dashboard).
-- **Rekap Memori Bulanan Otomatis** saat momen bulanan tiba atau on-demand via `/rekappacar`.
+### 6. Brankas Memori, Wishlist, Momen Spesial & Smart Event/Gift Assistant
+- Timeline catatan & jurnal harian orang terdekat lengkap dengan **deskripsi tambahan**, **galeri foto** (lightbox zoom), dan pencarian berbasis tanggal relatif (*"Minggu kemarin hari Selasa ada kejadian apa?"*).
+- **Momen Spesial** dengan pola pengulangan fleksibel (**Tahunan**, **Bulanan**, **Sekali Saja**) serta hari/jam notifikasi kustom (default `H-7, H-3, H-1` pukul `08:00 WIB`).
+- **Smart Event & Gift Assistant:** Menganalisis **15 memori terbaru** (menghindari lokasi yang baru dikunjungi) & seluruh **wishlist belum terpenuhi** beserta batas budget (*"Kasih rekomendasi kado di bawah 200rb"*, *"Weekend ini enaknya jalan ke mana?"*, atau lewat kartu asisten di Dashboard).
+- **Rekap Memori Bulanan Otomatis** setiap kali momen bulanan tiba maupun secara *on-demand*.
 
 ### 7. Quick Vault (Link, Catatan, & Dokumen)
 - Simpan, cari, dan ubah nama link presensi/Zoom/Drive, teks catatan, maupun file dokumen (`PDF`, `DOCX`, `XLSX`, `ZIP`, gambar, audio) lewat WhatsApp maupun Web Dashboard.
@@ -90,20 +90,22 @@ Asisten pribadi multimodal 24/7 berbasis **WhatsApp Bot (`@whiskeysockets/bailey
 | | `/s <menit>` | Snooze pengingat terakhir |
 | **Dering Keras (`ntfy`)** | `/ntfy` | Lihat topik rahasia & panduan pasang `ntfy` di Android |
 | | `/ring [detik]` | Tes dering keras HP (`ntfy` Urgent + `[ALARM-RING]`) |
-| **Alarm Nomor Lain** | `/kontak` / `/kontak <nama> <nomor>` | Lihat atau simpan kontak alias tujuan |
+| **Alarm, Gambar & VIP** | `/kontak` / `/kontak <nama> <nomor>` | Lihat atau simpan kontak alias tujuan |
+| | `/vip` / `/vip <kontak/no> <on\|off>` | Atur izin akses Mode Tamu VIP Terbatas |
 | | `/kirim` | Lihat jadwal & antrean alarm nomor lain yang aktif |
-| | `/kirim <kontak/no> <sekarang\|harian\|hari\|YYYY-MM-DD> [HH:MM] \| <pesan> [\| interval_m] [\| max]` | Kirim / jadwalkan alarm ke nomor lain sampai balas `ok` |
+| | `/kirim <kontak/no> <sekarang\|harian\|hari\|YYYY-MM-DD> [HH:MM] \| <pesan> [\| interval_m] [\| max]` | Kirim / jadwalkan alarm atau foto ke nomor lain sampai balas `ok` |
 | | `/stopkirim [kontak/no]` | Hentikan alarm berulang ke nomor lain secara manual |
+| | `/gambar <deskripsi>` / `/gambar ke <kontak> \| <deskripsi> [\| pesan]` | Generate gambar AI (FLUX) untuk diri sendiri atau kirim ke kontak |
 | **Tugas** | `/t` | Lihat semua tugas aktif |
 | | `/t <YYYY-MM-DD> [HH:MM] <matkul> \| <judul>` | Tambah tugas baru |
 | | `/td <kata kunci>` | Tandai tugas selesai |
 | **Catatan Kuliah** | `/n` / `/n cari <topik>` | Lihat daftar atau cari catatan kuliah & ide |
 | | `/n <Kategori> \| <Judul> \| <Ringkasan>` | Tambah catatan manual |
-| **Memori & Pacar** | `/p <cerita> [\| deskripsi]` | Catat memori pacar (bisa + foto atau awali `YYYY-MM-DD`) |
-| | `/cp [kata kunci / tanggal]` | Cari catatan memori pacar |
+| **Memori & Momen** | `/p <cerita> [\| deskripsi]` | Catat memori baru (bisa + foto atau awali `YYYY-MM-DD`) |
+| | `/cp [kata kunci / tanggal]` | Cari catatan memori |
 | | `/w` / `/w <judul> [\| deskripsi]` | Lihat atau tambah wishlist |
 | | `/m` / `/m <YYYY-MM-DD> <judul> [bulanan\|tahunan\|sekali]` | Lihat atau tambah momen spesial |
-| | `/ide [kado\|date]` & `/rekappacar` | Rekomendasi AI & rekap memori 30 hari |
+| | `/ide [kado\|acara]` | Rekomendasi AI berbasis memori & wishlist |
 | **Quick Vault** | `/v` / `/v <kata kunci>` / `/v <kata kunci> \| <isi>` | Lihat, ambil, atau simpan link/teks/file |
 | | `/rv [nama lama \|] <nama baru>` | Ubah nama item di Quick Vault |
 | **Keuangan** | `/k <item> <nominal>, ...` | Catat pengeluaran |
@@ -141,7 +143,7 @@ Asisten pribadi multimodal 24/7 berbasis **WhatsApp Bot (`@whiskeysockets/bailey
 │   ├── utils/time.js          # Helper waktu WIB (Asia/Jakarta)
 │   └── app.js                 # Entry point Express + Scheduler + WhatsApp
 ├── tests/
-│   └── verify.test.js         # 12 end-to-end automated test suites (isolated temp DB)
+│   └── verify.test.js         # 15 end-to-end automated test suites (isolated temp DB)
 ├── ecosystem.config.cjs       # Konfigurasi PM2 24/7
 ├── .env.example               # Template environment variables
 └── package.json
@@ -218,4 +220,4 @@ Seluruh 15 suite pengujian berjalan pada database SQLite sementara yang terisola
 npm test
 ```
 
-Mencakup pengujian Strict Whitelist & Silent Drop, Jadwal/Presensi berulang 20m & pemisahan Alarm Biasa, Tugas Anti-SKS, Memori & Wishlist/Momen, Morning Briefing/Vault/Keuangan/Backup, SSE & `WEB_PIN`, Slash Commands, Power Features (Budget/CSV/Habits/Focus/Spotlight), Study Notes/AI Telemetry/Smart Date & Gift/Calendar `.ics`, Zero-Emoji Frontend Policy, Dering Keras (`ntfy` Priority 5 + `[ALARM-RING]`), Alarm & Kirim Gambar ke Nomor Lain (*repeat-until-ok* & Zero-Leak), rantai AI Image Generator multi-provider (Cloudflare Workers AI FLUX → Hugging Face Router → Pollinations `model=flux`), serta **Mode Pacar VIP Terbatas** (Zero-Leak sandbox, self/owner alarms, bidirectional `"ok"`, & toggle `/vip`).
+Mencakup pengujian Strict Whitelist & Silent Drop, Jadwal/Presensi berulang 20m & pemisahan Alarm Biasa, Tugas Anti-SKS, Memori & Wishlist/Momen, Morning Briefing/Vault/Keuangan/Backup, SSE & `WEB_PIN`, Slash Commands, Power Features (Budget/CSV/Habits/Focus/Spotlight), Study Notes/AI Telemetry/Smart Event & Gift/Calendar `.ics`, Zero-Emoji Frontend Policy, Dering Keras (`ntfy` Priority 5 + `[ALARM-RING]`), Alarm & Kirim Gambar ke Nomor Lain (*repeat-until-ok* & Zero-Leak), rantai AI Image Generator multi-provider (Cloudflare Workers AI FLUX → Hugging Face Router → Pollinations `model=flux`), serta **Mode Tamu VIP Terbatas** (Zero-Leak sandbox, isolated chat history, self/owner alarms, bidirectional `"ok"`, & toggle `/vip`).
