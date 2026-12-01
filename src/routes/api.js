@@ -323,7 +323,7 @@ router.post('/whatsapp/logout', async (_req, res) => {
 });
 
 router.post('/whatsapp/reconnect', async (_req, res) => {
-  initWhatsApp().catch(() => {});
+  initWhatsApp({ resetBackoff: true }).catch(() => {});
   res.json({ ok: true, message: 'Mencoba menghubungkan ulang WhatsApp...' });
 });
 

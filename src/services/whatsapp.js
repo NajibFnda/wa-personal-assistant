@@ -1,7 +1,9 @@
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 import fs from 'node:fs';
@@ -2458,13 +2460,47 @@ async function processAllowedMessage(rawMsg) {
   }
 }
 
-export async function initWhatsApp() {
+async function resolveLatestWaVersion() {
+  try {
+    const live = await fetchLatestWaWebVersion({});
+    if (Array.isArray(live?.version) && live.version.length === 3 && live.isLatest !== false) {
+      return live.version;
+    }
+  } catch (err) {
+    console.warn('[WhatsApp] fetchLatestWaWebVersion gagal, mencoba fallback:', err?.message || err);
+  }
+  try {
+    const fallback = await fetchLatestBaileysVersion();
+    if (Array.isArray(fallback?.version) && fallback.version.length === 3) {
+      return fallback.version;
+    }
+  } catch {
+    // fallback to Baileys default
+  }
+  return undefined;
+}
+
+export async function initWhatsApp({ resetBackoff = false } = {}) {
   if (isInitializing) return;
   isInitializing = true;
+
+  if (resetBackoff) {
+    reconnectAttempts = 0;
+  }
 
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
+  }
+
+  // Safely close any previous socket instance so stale close events cannot interfere
+  if (sock) {
+    try {
+      sock.end(undefined);
+    } catch {
+      // ignore
+    }
+    sock = null;
   }
 
   try {
@@ -2473,34 +2509,35 @@ export async function initWhatsApp() {
     fs.mkdirSync(AUTH_DIR, { recursive: true });
 
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-    let version;
-    try {
-      const latest = await fetchLatestBaileysVersion();
-      version = latest.version;
-    } catch {
-      version = undefined;
+    const version = await resolveLatestWaVersion();
+    if (version) {
+      console.log(`[WhatsApp] Menggunakan versi WA Web: ${version.join('.')}`);
     }
 
-    sock = makeWASocket({
+    const currentSock = makeWASocket({
       version,
       auth: state,
       logger: baileysLogger,
-      browser: ['Personal Assistant', 'Chrome', '1.0.0'],
+      browser: Browsers.macOS('Chrome'),
       markOnlineOnConnect: false,
       syncFullHistory: false,
     });
+    sock = currentSock;
 
     registerWhatsAppSender(sendTextToOwner);
     registerTargetWhatsAppSender(sendTextToNumber);
     registerTargetWhatsAppImageSender(sendImageToNumber);
 
-    sock.ev.on('creds.update', saveCreds);
+    currentSock.ev.on('creds.update', saveCreds);
 
-    sock.ev.on('connection.update', async (update) => {
+    currentSock.ev.on('connection.update', async (update) => {
+      if (currentSock !== sock) return; // ignore events from superseded sockets
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
+        reconnectAttempts = 0;
         waState.status = 'qr';
+        waState.lastError = null;
         try {
           waState.qrCodeDataUrl = await QRCode.toDataURL(qr, {
             width: 300,
@@ -2518,7 +2555,7 @@ export async function initWhatsApp() {
         waState.qrCodeDataUrl = null;
         waState.lastError = null;
         waState.lastConnectedAt = getWibParts().display;
-        waState.connectedPhone = sock.user?.id ? sock.user.id.split(':')[0] : null;
+        waState.connectedPhone = currentSock.user?.id ? currentSock.user.id.split(':')[0] : null;
         console.log(`[WhatsApp] Terhubung sebagai ${waState.connectedPhone || 'bot'}`);
       }
 
@@ -2526,7 +2563,7 @@ export async function initWhatsApp() {
         const statusCode =
           lastDisconnect?.error?.output?.statusCode ||
           lastDisconnect?.error?.statusCode;
-        const loggedOut = statusCode === DisconnectReason.loggedOut;
+        const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
 
         waState.status = 'disconnected';
         waState.qrCodeDataUrl = null;
@@ -2536,7 +2573,7 @@ export async function initWhatsApp() {
           : lastDisconnect?.error?.message || `Koneksi terputus (kode ${statusCode || 'unknown'})`;
 
         if (loggedOut) {
-          console.warn('[WhatsApp] Session logged out. Clearing auth folder and restarting QR flow...');
+          console.warn(`[WhatsApp] Session logged out (kode ${statusCode}). Clearing auth folder and restarting QR flow...`);
           try {
             fs.rmSync(AUTH_DIR, { recursive: true, force: true });
           } catch {
@@ -2549,7 +2586,9 @@ export async function initWhatsApp() {
         } else {
           reconnectAttempts += 1;
           const delayMs = Math.min(30000, 2000 * Math.pow(1.5, reconnectAttempts - 1));
-          console.log(`[WhatsApp] Reconnecting in ${Math.round(delayMs / 1000)}s...`);
+          console.log(
+            `[WhatsApp] Koneksi terputus (kode ${statusCode || 'unknown'}): ${waState.lastError}. Reconnecting in ${Math.round(delayMs / 1000)}s...`
+          );
           reconnectTimer = setTimeout(() => {
             initWhatsApp().catch(() => {});
           }, delayMs);
@@ -2557,7 +2596,8 @@ export async function initWhatsApp() {
       }
     });
 
-    sock.ev.on('messages.upsert', async (upsert) => {
+    currentSock.ev.on('messages.upsert', async (upsert) => {
+      if (currentSock !== sock) return;
       if (upsert.type !== 'notify') return;
 
       for (const msg of upsert.messages || []) {
@@ -2616,12 +2656,13 @@ export async function logoutWhatsApp() {
   } catch {
     // ignore
   }
+  reconnectAttempts = 0;
   waState.status = 'disconnected';
   waState.qrCodeDataUrl = null;
   waState.connectedPhone = null;
   waState.lastError = null;
 
   setTimeout(() => {
-    initWhatsApp().catch(() => {});
+    initWhatsApp({ resetBackoff: true }).catch(() => {});
   }, 1000);
 }
