@@ -127,9 +127,11 @@ export function requirePinMiddleware(req, res, next) {
 // Public auth endpoints
 router.get('/auth/status', (req, res) => {
   const pin = getConfiguredPin();
+  const authenticated = isRequestAuthorized(req);
   res.json({
     required: Boolean(pin),
-    authenticated: isRequestAuthorized(req),
+    authenticated,
+    guestMode: Boolean(pin && !authenticated),
   });
 });
 

@@ -2605,6 +2605,37 @@ input[type='file'] {
   place-items: center;
 }
 
+/* Guest Preview Banner */
+.guest-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  margin-bottom: 18px;
+  border-radius: 14px;
+  background: var(--bg-card);
+  border: 1px solid rgba(0, 122, 255, 0.24);
+  box-shadow: var(--shadow-card);
+}
+.guest-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.guest-banner-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue);
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
 /* Lightbox Photo Preview */
 .lightbox {
   position: fixed;
@@ -2988,6 +3019,10 @@ html[data-theme='dark'] .toast {
 }
 html[data-theme='dark'] .pin-overlay {
   background: rgba(16, 16, 18, 0.82);
+}
+html[data-theme='dark'] .guest-banner {
+  background: #1e1e21;
+  border-color: rgba(10, 132, 255, 0.32);
 }
 html[data-theme='dark'] .lightbox img {
   background: #1e1e21;

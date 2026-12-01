@@ -40,6 +40,7 @@ const state = {
   renderCache: {},
   authenticated: false,
   pinRequired: false,
+  guestMode: false,
   pushSubscribed: false,
 };
 
@@ -185,7 +186,26 @@ function toast(message, type = 'info') {
   }, 3400);
 }
 
+function isGuestMode() {
+  return Boolean(state.pinRequired && !state.authenticated);
+}
+
+function requireOwnerAuth(actionLabel = 'mengakses database') {
+  if (!isGuestMode()) return true;
+  toast(`Mode Tamu aktif - masukkan PIN pemilik untuk ${actionLabel}.`, 'info');
+  showPinOverlay();
+  return false;
+}
+
 async function api(url, options = {}) {
+  if (isGuestMode()) {
+    const method = String(options.method || 'GET').toUpperCase();
+    if (method !== 'GET') {
+      requireOwnerAuth('menyimpan atau mengubah data');
+    }
+    throw new Error('Mode Tamu aktif - masukkan PIN pemilik untuk mengakses database.');
+  }
+
   const isFormData = options.body instanceof FormData;
   const headers = isFormData
     ? { ...(options.headers || {}) }
@@ -199,7 +219,10 @@ async function api(url, options = {}) {
   });
 
   if (res.status === 401) {
-    showPinOverlay();
+    if (state.pinRequired) {
+      enterGuestMode();
+      showPinOverlay();
+    }
     throw new Error('Autentikasi PIN diperlukan.');
   }
 
@@ -297,6 +320,10 @@ function switchTab(tabName) {
     history.replaceState(null, '', `#${target}`);
   }
 
+  if (isGuestMode()) {
+    return;
+  }
+
   if (target === 'overview') {
     loadStatus();
     loadTelemetry();
@@ -357,6 +384,7 @@ function bindModals() {
     if (e.key === 'Escape') {
       $$('.modal').forEach((m) => m.classList.add('hidden'));
       $('#lightbox')?.classList.add('hidden');
+      if (isGuestMode()) hidePinOverlay();
     }
   });
 }
@@ -368,6 +396,7 @@ function openLightbox(src) {
 }
 
 function openQrModal() {
+  if (!requireOwnerAuth('melihat koneksi WhatsApp Bot')) return;
   updateQrModalContent(state.statusData?.whatsapp);
   openModal('modal-qr');
 }
@@ -400,8 +429,10 @@ function updateQrModalContent(whatsapp) {
   }
 }
 
-/* ==================== PIN AUTH ==================== */
+/* ==================== PIN AUTH & GUEST PREVIEW MODE ==================== */
 function showPinOverlay() {
+  const errEl = $('#pin-error');
+  if (errEl) errEl.classList.add('hidden');
   $('#pin-overlay')?.classList.remove('hidden');
   renderIcons();
   $('#pin-input')?.focus();
@@ -411,6 +442,205 @@ function hidePinOverlay() {
   $('#pin-overlay')?.classList.add('hidden');
 }
 
+function renderGuestEmptyState() {
+  state.renderCache = {};
+
+  const islandDot = $('#island-wa-dot');
+  const islandLabel = $('#island-wa-label');
+  const islandQrCue = $('#island-qr-cue');
+  if (islandDot) islandDot.className = 'status-dot dot-muted';
+  if (islandLabel) islandLabel.textContent = 'Mode Tamu';
+  if (islandQrCue) islandQrCue.classList.add('hidden');
+
+  if ($('#overview-date-label')) {
+    $('#overview-date-label').textContent = 'Mode Tamu (Pratinjau) - Database pribadi terkunci';
+  }
+  if ($('#badge-jadwal')) $('#badge-jadwal').textContent = '0';
+  if ($('#badge-tugas')) $('#badge-tugas').textContent = '0';
+  if ($('#badge-catatan')) $('#badge-catatan').textContent = '0';
+
+  if ($('#kpi-jadwal')) $('#kpi-jadwal').textContent = '0';
+  if ($('#kpi-jadwal-sub')) $('#kpi-jadwal-sub').textContent = 'Mode Tamu - masuk dengan PIN untuk lihat data';
+  if ($('#kpi-tugas')) $('#kpi-tugas').textContent = '0';
+  if ($('#kpi-tugas-sub')) $('#kpi-tugas-sub').textContent = 'Database pribadi terkunci';
+  if ($('#kpi-expense')) $('#kpi-expense').textContent = 'Rp 0';
+  if ($('#kpi-expense-today')) $('#kpi-expense-today').textContent = 'Masuk: Rp 0 - Keluar: Rp 0';
+  if ($('#kpi-total-records')) $('#kpi-total-records').textContent = '0';
+  if ($('#kpi-vault-sub')) $('#kpi-vault-sub').textContent = '0 memori - 0 catatan - 0 vault';
+
+  if ($('#ov-fin-income')) $('#ov-fin-income').textContent = 'Rp 0';
+  if ($('#ov-fin-expense')) $('#ov-fin-expense').textContent = 'Rp 0';
+  if ($('#ov-fin-balance')) $('#ov-fin-balance').textContent = 'Rp 0';
+  if ($('#ov-fin-ratio-label')) $('#ov-fin-ratio-label').textContent = '0%';
+  if ($('#ov-fin-ratio-bar')) {
+    $('#ov-fin-ratio-bar').style.width = '0%';
+    $('#ov-fin-ratio-bar').className = 'budget-bar-fill bar-blue';
+  }
+
+  const pill = $('#wa-status-pill');
+  if (pill) {
+    pill.className = 'pill pill-muted';
+    pill.textContent = 'Mode Tamu';
+  }
+  $('#wa-qr-container')?.classList.add('hidden');
+  $('#wa-connected-info')?.classList.add('hidden');
+  $('#wa-disconnected-info')?.classList.remove('hidden');
+  if ($('#wa-error-text')) {
+    $('#wa-error-text').textContent = 'Masuk dengan PIN pemilik untuk melihat status dan menautkan WhatsApp Bot.';
+  }
+
+  const chipGemini = $('#chip-gemini');
+  if (chipGemini) {
+    chipGemini.innerHTML = '<i data-lucide="lock" class="icon-13"></i><span>AI Engine: Terkunci (Mode Tamu)</span>';
+    chipGemini.className = 'chip';
+  }
+  const chipOwner = $('#chip-owner');
+  if (chipOwner) {
+    chipOwner.innerHTML = '<i data-lucide="shield-check" class="icon-13"></i><span>Database Pribadi Terlindungi</span>';
+    chipOwner.className = 'chip ok';
+  }
+  const chipPush = $('#chip-push');
+  if (chipPush) {
+    chipPush.innerHTML = '<i data-lucide="bell" class="icon-13"></i><span>Web Push: Khusus Pemilik</span>';
+    chipPush.className = 'chip';
+  }
+
+  if ($('#overview-schedules')) {
+    $('#overview-schedules').innerHTML = '<div class="muted text-sm">Mode Tamu: tidak ada data jadwal yang ditampilkan.</div>';
+  }
+  if ($('#overview-urgent')) {
+    $('#overview-urgent').innerHTML = '<div class="muted text-sm">Mode Tamu: daftar tugas dan momen terkunci.</div>';
+  }
+  if ($('#overview-automation-sub')) {
+    $('#overview-automation-sub').textContent = 'Pengaturan otomatisasi hanya tersedia untuk pemilik';
+  }
+  renderPendingPresensiBanner([]);
+
+  // Empty 56-day habit grid, reminders, focus, and telemetry
+  const emptyGrid = Array.from({ length: 56 }, (_, idx) => ({
+    tanggal: `Hari ${idx + 1}`,
+    count: 0,
+    total: 0,
+    level: 0,
+  }));
+  renderHabits({
+    summary: { totalHabits: 0, doneTodayCount: 0, bestStreak: 0 },
+    grid: emptyGrid,
+    habits: [],
+  });
+  renderReminders([]);
+  renderFocus({ active: null, stats: { todaySessions: 0, todayMinutes: 0 } });
+  renderTelemetry({
+    ai: {
+      primaryGeminiModel: 'gemini-3.8-flash',
+      activeModel: 'Terkunci (Mode Tamu)',
+      gemini: { todayRequests: 0, dailyQuota: 1500, pct: 0, avgLatencyMs: 0 },
+      groq: { todayRequests: 0, dailyQuota: 1000, pct: 0, avgLatencyMs: 0 },
+      lastFallback: null,
+    },
+    server: { uptimeSeconds: 0, ramRssBytes: 0, dbSizeBytes: 0 },
+  });
+  if ($('#tel-uptime')) $('#tel-uptime').textContent = '--';
+  if ($('#tel-ram')) $('#tel-ram').textContent = '--';
+  if ($('#tel-db-size')) $('#tel-db-size').textContent = '--';
+  if ($('#tel-fallback')) $('#tel-fallback').textContent = 'Mode Tamu';
+  $('#telemetry-test-result')?.classList.add('hidden');
+
+  // Empty tables & cards across all secondary tabs
+  renderJadwal();
+  renderOutboundPending();
+  renderOutboundAlarms();
+  renderContactsList();
+  if ($('#ics-feed-url-input')) $('#ics-feed-url-input').value = 'Masuk dengan PIN untuk melihat link kalender pribadi';
+  if ($('#btn-download-ics')) $('#btn-download-ics').href = '#';
+  if ($('#ics-sync-counts')) $('#ics-sync-counts').textContent = '0 jadwal - 0 tugas';
+  renderTugas();
+  renderCatatanCategories();
+  renderCatatan();
+  renderMemori();
+  renderWishlist();
+  renderVault();
+  renderPengeluaran({
+    items: [],
+    totalIncome: 0,
+    totalExpense: 0,
+    total: 0,
+    balance: 0,
+    todayIncome: 0,
+    todayTotal: 0,
+    weekIncome: 0,
+    weekTotal: 0,
+    count: 0,
+    selectedMonth: 'Mode Tamu',
+    byCategory: {},
+    incomeByCategory: {},
+    budget: { monthlyLimit: 0, byCategory: {} },
+  });
+
+  if ($('#btn-export-csv')) $('#btn-export-csv').href = '#';
+  renderIcons();
+  requestAnimationFrame(() => updateNavSliders(false));
+}
+
+function enterGuestMode() {
+  state.guestMode = true;
+  state.authenticated = false;
+  if (state.statusPollTimer) {
+    clearInterval(state.statusPollTimer);
+    state.statusPollTimer = null;
+  }
+  if (state.focusTickTimer) {
+    clearInterval(state.focusTickTimer);
+    state.focusTickTimer = null;
+  }
+  disconnectLiveEvents();
+
+  // Clear all in-memory private data immediately
+  state.jadwalList = [];
+  state.outboundAlarms = [];
+  state.outboundPending = [];
+  state.outboundContacts = [];
+  state.tugasList = [];
+  state.catatanList = [];
+  state.catatanCategories = [];
+  state.memoriList = [];
+  state.wishlistList = [];
+  state.vaultList = [];
+  state.reminderList = [];
+  state.habitData = null;
+  state.focusData = null;
+  state.expenseData = null;
+  state.telemetryData = null;
+  state.calendarInfo = null;
+  state.statusData = null;
+  state.lastPacarRecText = '';
+  state.renderCache = {};
+
+  hidePinOverlay();
+  $('#guest-mode-banner')?.classList.remove('hidden');
+  $('#btn-guest-login')?.classList.remove('hidden');
+  $('#btn-lock-app')?.classList.add('hidden');
+
+  renderGuestEmptyState();
+
+  const initialHash = window.location.hash.replace('#', '');
+  if (initialHash && TAB_ORDER.includes(initialHash)) {
+    switchTab(initialHash);
+  } else {
+    switchTab('overview');
+  }
+}
+
+function exitGuestModeUi() {
+  state.guestMode = false;
+  state.renderCache = {};
+  $('#guest-mode-banner')?.classList.add('hidden');
+  $('#btn-guest-login')?.classList.add('hidden');
+  if (state.pinRequired) {
+    $('#btn-lock-app')?.classList.remove('hidden');
+  }
+}
+
 async function checkAuthAndBoot() {
   try {
     const res = await fetch('/api/auth/status', { credentials: 'same-origin', cache: 'no-store' });
@@ -418,15 +648,12 @@ async function checkAuthAndBoot() {
     state.pinRequired = Boolean(data.required);
     state.authenticated = Boolean(data.authenticated);
 
-    if (state.pinRequired) {
-      $('#btn-lock-app')?.classList.remove('hidden');
-    }
-
     if (state.pinRequired && !state.authenticated) {
-      showPinOverlay();
+      enterGuestMode();
       return;
     }
 
+    exitGuestModeUi();
     hidePinOverlay();
     await bootDashboard();
   } catch (err) {
@@ -435,6 +662,15 @@ async function checkAuthAndBoot() {
 }
 
 function bindPinForm() {
+  $('#btn-guest-login')?.addEventListener('click', showPinOverlay);
+  $('#btn-guest-login-banner')?.addEventListener('click', showPinOverlay);
+  $('#btn-pin-cancel')?.addEventListener('click', hidePinOverlay);
+  $('#pin-overlay')?.addEventListener('click', (e) => {
+    if (e.target === $('#pin-overlay') && isGuestMode()) {
+      hidePinOverlay();
+    }
+  });
+
   $('#pin-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const pin = $('#pin-input').value.trim();
@@ -456,9 +692,10 @@ function bindPinForm() {
       }
       $('#pin-input').value = '';
       state.authenticated = true;
+      exitGuestModeUi();
       hidePinOverlay();
       await bootDashboard();
-      toast('Dashboard berhasil dibuka.', 'success');
+      toast('Dashboard pemilik berhasil dibuka.', 'success');
     } catch (err) {
       errEl.textContent = err.message;
       errEl.classList.remove('hidden');
@@ -467,10 +704,8 @@ function bindPinForm() {
 
   $('#btn-lock-app')?.addEventListener('click', async () => {
     await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
-    state.authenticated = false;
-    if (state.statusPollTimer) clearInterval(state.statusPollTimer);
-    disconnectLiveEvents();
-    showPinOverlay();
+    enterGuestMode();
+    toast('Dashboard dikunci. Kembali ke Mode Tamu.', 'info');
   });
 }
 
@@ -520,6 +755,7 @@ function updatePushButtonState(isSubscribed) {
 }
 
 async function subscribeBrowserPush() {
+  if (!requireOwnerAuth('mengaktifkan notifikasi push')) return;
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
     toast('Browser ini belum mendukung Web Push Notification.', 'error');
     return;
@@ -3102,6 +3338,7 @@ function renderTelemetry(data) {
 }
 
 async function runAiEngineTest() {
+  if (!requireOwnerAuth('menguji AI Engine')) return;
   const btn = $('#btn-test-ai-engine');
   const box = $('#telemetry-test-result');
   if (btn) btn.disabled = true;
@@ -3253,6 +3490,7 @@ function bindFormsAndActions() {
   // Top bar & Overview actions
   $('#btn-enable-push')?.addEventListener('click', subscribeBrowserPush);
   $('#btn-header-ics')?.addEventListener('click', async () => {
+    if (!requireOwnerAuth('menyalin link Calendar Sync')) return;
     try {
       const info = state.calendarInfo || (await api('/api/calendar/info'));
       state.calendarInfo = info;
@@ -3271,11 +3509,24 @@ function bindFormsAndActions() {
     }
   });
   $('#island-wa-trigger')?.addEventListener('click', () => {
+    if (!requireOwnerAuth('melihat status WhatsApp Bot')) return;
     const st = state.statusData?.whatsapp?.status;
     if (st !== 'connected') {
       openQrModal();
     } else {
       switchTab('overview');
+    }
+  });
+  $('#btn-download-ics')?.addEventListener('click', (e) => {
+    if (isGuestMode()) {
+      e.preventDefault();
+      requireOwnerAuth('mengunduh file kalender .ics');
+    }
+  });
+  $('#btn-export-csv')?.addEventListener('click', (e) => {
+    if (isGuestMode()) {
+      e.preventDefault();
+      requireOwnerAuth('mengekspor CSV keuangan');
     }
   });
   $('#btn-open-qr-modal')?.addEventListener('click', openQrModal);
@@ -3669,7 +3920,10 @@ function bindFormsAndActions() {
 
   // Notification timing settings modal
   $$('[data-open-notif-settings]').forEach((btn) => {
-    btn.addEventListener('click', openNotifSettingsModal);
+    btn.addEventListener('click', () => {
+      if (!requireOwnerAuth('mengatur notifikasi & ntfy')) return;
+      openNotifSettingsModal();
+    });
   });
 
   $('#form-notif-settings')?.addEventListener('submit', async (e) => {
@@ -3903,16 +4157,20 @@ function bindFormsAndActions() {
 
   // Security Audit Logs modal
   $('#btn-open-audit-logs')?.addEventListener('click', () => {
+    if (!requireOwnerAuth('melihat log keamanan')) return;
     openModal('modal-audit-logs');
     loadAuditLogs();
   });
 
   // Global Spotlight Search (Ctrl+K / Cmd+K + Header button)
-  $('#btn-open-spotlight')?.addEventListener('click', openSpotlight);
+  $('#btn-open-spotlight')?.addEventListener('click', () => {
+    if (!requireOwnerAuth('mencari data di database')) return;
+    openSpotlight();
+  });
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      if (state.authenticated || !state.pinRequired) openSpotlight();
+      if (requireOwnerAuth('mencari data di database')) openSpotlight();
     }
   });
   $('#spotlight-input')?.addEventListener('input', (e) => {
@@ -4402,7 +4660,7 @@ async function bootDashboard() {
   // Gentle 30s heartbeat (SSE already pushes instant real-time updates on every data change)
   if (state.statusPollTimer) clearInterval(state.statusPollTimer);
   state.statusPollTimer = setInterval(() => {
-    if (document.hidden) return;
+    if (document.hidden || isGuestMode()) return;
     if (state.sseConnected) {
       loadStatus();
       if (state.activeTab === 'overview') loadTelemetry();

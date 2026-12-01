@@ -38,7 +38,11 @@
         <p id="pin-error" class="form-error hidden"></p>
         <button type="submit" class="btn btn-primary btn-full">
           <i data-lucide="unlock" class="icon-16"></i>
-          <span>Buka Dashboard</span>
+          <span>Buka Dashboard Pemilik</span>
+        </button>
+        <button id="btn-pin-cancel" type="button" class="btn btn-ghost btn-full">
+          <i data-lucide="eye" class="icon-15"></i>
+          <span>Lanjutkan sebagai Tamu</span>
         </button>
       </form>
     </div>
@@ -92,8 +96,12 @@
             <button id="btn-open-audit-logs" class="island-icon-btn icon-only" type="button" title="Log Keamanan & Akses" aria-label="Log Keamanan dan Akses">
               <i data-lucide="shield" class="icon-15"></i>
             </button>
-            <button id="btn-lock-app" class="island-icon-btn icon-only hidden" type="button" title="Kunci Dashboard" aria-label="Kunci Dashboard">
+            <button id="btn-lock-app" class="island-icon-btn icon-only hidden" type="button" title="Kunci Dashboard (Kembali ke Mode Tamu)" aria-label="Kunci Dashboard">
               <i data-lucide="lock" class="icon-15"></i>
+            </button>
+            <button id="btn-guest-login" class="btn btn-primary btn-sm hidden" type="button" title="Masuk sebagai Pemilik (PIN)">
+              <i data-lucide="log-in" class="icon-14"></i>
+              <span>Masuk Pemilik</span>
             </button>
           </div>
         </div>
@@ -140,6 +148,23 @@
 
     <!-- Main Workspace -->
     <main class="main-content">
+      <!-- Guest Preview Mode Banner (Zero-Leak: No DB Access) -->
+      <div id="guest-mode-banner" class="guest-banner hidden" role="status">
+        <div class="guest-banner-left">
+          <span class="guest-banner-icon" aria-hidden="true">
+            <i data-lucide="eye" class="icon-16"></i>
+          </span>
+          <div>
+            <div class="fw-600 text-sm">Mode Tamu (Pratinjau Tampilan)</div>
+            <div class="text-xs muted">Database pribadi terkunci sepenuhnya. Kamu hanya melihat antarmuka web tanpa data pemilik.</div>
+          </div>
+        </div>
+        <button id="btn-guest-login-banner" class="btn btn-primary btn-sm" type="button">
+          <i data-lucide="key-round" class="icon-14"></i>
+          <span>Masuk Pemilik</span>
+        </button>
+      </div>
+
       <!-- ==================== TAB 1: OVERVIEW (BENTO GRID) ==================== -->
       <section id="tab-overview" class="tab-panel active">
         <div class="section-header">

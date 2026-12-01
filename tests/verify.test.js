@@ -536,9 +536,19 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     assert.equal(subRes.status, 201);
     assert.equal(pushRepo.list().length, 1);
 
-    // Optional WEB_PIN check + Security Audit Logs (PIN_SALAH, AKSES_DITOLAK, LOGIN_BERHASIL, /log)
+    // Optional WEB_PIN + Guest Preview Mode (Zero-Leak) + Security Audit Logs
     process.env.WEB_PIN = '2468';
-    assert.equal((await fetch(`${baseUrl}/api/status`)).status, 401);
+    const guestAuthStatus = await (await fetch(`${baseUrl}/api/auth/status`)).json();
+    assert.equal(guestAuthStatus.required, true);
+    assert.equal(guestAuthStatus.authenticated, false);
+    assert.equal(guestAuthStatus.guestMode, true);
+    // Guest can view HTML shell, but EVERY database API & uploads route MUST return 401!
+    const guestHtml = await fetch(`${baseUrl}/`);
+    assert.equal(guestHtml.status, 200);
+    assert.match(await guestHtml.text(), /guest-mode-banner/);
+    for (const lockedPath of ['/api/status', '/api/jadwal', '/api/tugas', '/api/memori', '/api/vault', '/api/pengeluaran', '/api/events', '/uploads/nonexistent.png']) {
+      assert.equal((await fetch(`${baseUrl}${lockedPath}`)).status, 401, `Expected 401 for ${lockedPath} in Guest Mode`);
+    }
     const badPin = await fetch(`${baseUrl}/api/auth/verify`, {
       method: 'POST',
       headers: {
