@@ -1628,6 +1628,26 @@ export const pengeluaranRepo = {
     };
   },
 
+  getAllTimeTotals() {
+    const row = db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN tipe = 'PEMASUKAN' THEN nominal ELSE 0 END), 0) AS totalIncome,
+           COALESCE(SUM(CASE WHEN tipe IS NULL OR tipe != 'PEMASUKAN' THEN nominal ELSE 0 END), 0) AS totalExpense,
+           COUNT(*) AS count
+         FROM pengeluaran`
+      )
+      .get();
+    const totalIncome = Number(row?.totalIncome) || 0;
+    const totalExpense = Number(row?.totalExpense) || 0;
+    return {
+      totalIncome,
+      totalExpense,
+      balance: totalIncome - totalExpense,
+      count: Number(row?.count) || 0,
+    };
+  },
+
   remove(id) {
     const res = db.prepare('DELETE FROM pengeluaran WHERE id = ?').run(Number(id));
     return res.changes > 0;

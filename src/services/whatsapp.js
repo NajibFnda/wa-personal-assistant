@@ -1142,13 +1142,17 @@ export async function executeIntent({
 
       const saldoPrefix = summary.balance > 0 ? '+' : summary.balance < 0 ? '-' : '';
       const saldoStr = `${saldoPrefix}${formatRupiah(Math.abs(summary.balance))}`;
+      const allTime = pengeluaranRepo.getAllTimeTotals();
+      const totalPrefix = allTime.balance > 0 ? '+' : allTime.balance < 0 ? '-' : '';
+      const totalSaldoStr = `${totalPrefix}${formatRupiah(Math.abs(allTime.balance))}`;
 
       const parts = [
         `📊 *Rekap Keuangan (${periodLabel})*`,
         `Total Transaksi: ${summary.count}`,
         `🟢 *Pemasukan:* ${formatRupiah(summary.totalIncome)}`,
         `🔴 *Pengeluaran:* ${formatRupiah(summary.totalExpense)}`,
-        `💰 *Saldo Bersih:* ${saldoStr}`,
+        `📈 *Selisih Periode:* ${saldoStr}`,
+        `💰 *Saldo Bersih Keseluruhan:* ${totalSaldoStr}`,
       ];
       if (incCatLines) parts.push(`\n*Rincian Pemasukan:*\n${incCatLines}`);
       if (expCatLines) parts.push(`\n*Rincian Pengeluaran:*\n${expCatLines}`);

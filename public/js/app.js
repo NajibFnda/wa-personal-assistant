@@ -611,6 +611,10 @@ function renderGuestEmptyState() {
     totalExpense: 0,
     total: 0,
     balance: 0,
+    allTimeBalance: 0,
+    allTimeIncome: 0,
+    allTimeExpense: 0,
+    allTimeCount: 0,
     todayIncome: 0,
     todayTotal: 0,
     weekIncome: 0,
@@ -1222,18 +1226,19 @@ function renderOverview(data) {
   $('#kpi-jadwal-sub').textContent = `${stats.jadwal_aktif} jadwal aktif total`;
   $('#kpi-tugas').textContent = stats.tugas_aktif;
   $('#kpi-tugas-sub').textContent = `${stats.tugas} total tugas tercatat`;
-  $('#kpi-expense').textContent = formatSignedRupiah(overview.monthBalance ?? -overview.monthExpenseTotal);
-  $('#kpi-expense-today').textContent = `Masuk: ${formatRupiah(overview.monthIncomeTotal || 0)} • Keluar: ${formatRupiah(overview.monthExpenseTotal || 0)}`;
+  const totalMoney = Number(overview.totalBalance ?? overview.monthBalance ?? -overview.monthExpenseTotal) || 0;
+  $('#kpi-expense').textContent = formatSignedRupiah(totalMoney);
+  $('#kpi-expense-today').textContent = `Bulan ini: Masuk ${formatRupiah(overview.monthIncomeTotal || 0)} • Keluar ${formatRupiah(overview.monthExpenseTotal || 0)}`;
   $('#kpi-total-records').textContent = stats.total_records;
   $('#kpi-vault-sub').textContent = `${stats.memori_pacar} memori • ${stats.catatan_kuliah || 0} catatan • ${stats.vault} vault`;
 
   // Overview Finance Summary Card
   const ovInc = Number(overview.monthIncomeTotal) || 0;
   const ovExp = Number(overview.monthExpenseTotal) || 0;
-  const ovBal = Number(overview.monthBalance ?? ovInc - ovExp) || 0;
+  const ovTotalBal = Number(overview.totalBalance ?? overview.monthBalance ?? ovInc - ovExp) || 0;
   if ($('#ov-fin-income')) $('#ov-fin-income').textContent = formatRupiah(ovInc);
   if ($('#ov-fin-expense')) $('#ov-fin-expense').textContent = formatRupiah(ovExp);
-  if ($('#ov-fin-balance')) $('#ov-fin-balance').textContent = formatSignedRupiah(ovBal);
+  if ($('#ov-fin-balance')) $('#ov-fin-balance').textContent = formatSignedRupiah(ovTotalBal);
   const ovRatio = ovInc > 0 ? Math.round((ovExp / ovInc) * 100) : ovExp > 0 ? 100 : 0;
   if ($('#ov-fin-ratio-label')) $('#ov-fin-ratio-label').textContent = `${ovRatio}%`;
   const ovBar = $('#ov-fin-ratio-bar');
@@ -2756,14 +2761,23 @@ function setFinanceModalType(tipe = 'PENGELUARAN') {
 function renderPengeluaran(data) {
   const totalInc = Number(data.totalIncome) || 0;
   const totalExp = Number(data.totalExpense ?? data.total) || 0;
-  const balance = Number(data.balance ?? totalInc - totalExp) || 0;
+  const periodBalance = Number(data.balance ?? totalInc - totalExp) || 0;
+  const allTimeBalance = Number(data.allTimeBalance ?? periodBalance) || 0;
+  const allTimeIncome = Number(data.allTimeIncome ?? totalInc) || 0;
+  const allTimeExpense = Number(data.allTimeExpense ?? totalExp) || 0;
+  const allTimeCount = Number(data.allTimeCount ?? data.count) || 0;
 
   if ($('#inc-month')) $('#inc-month').textContent = formatRupiah(totalInc);
   if ($('#inc-today')) $('#inc-today').textContent = `Hari ini: ${formatRupiah(data.todayIncome || 0)}`;
   if ($('#exp-month')) $('#exp-month').textContent = formatRupiah(totalExp);
   if ($('#exp-today')) $('#exp-today').textContent = `Hari ini: ${formatRupiah(data.todayTotal || 0)}`;
-  if ($('#fin-balance')) $('#fin-balance').textContent = formatSignedRupiah(balance);
-  if ($('#exp-count')) $('#exp-count').textContent = `${data.count} transaksi pada ${data.selectedMonth || '-'}`;
+  if ($('#fin-balance')) $('#fin-balance').textContent = formatSignedRupiah(allTimeBalance);
+  if ($('#exp-count')) {
+    $('#exp-count').textContent =
+      data.selectedMonth === 'Mode Tamu'
+        ? '0 transaksi - Mode Tamu'
+        : `Total Masuk ${formatRupiah(allTimeIncome)} • Keluar ${formatRupiah(allTimeExpense)} (${allTimeCount} trx)`;
+  }
   if ($('#exp-week')) $('#exp-week').textContent = formatRupiah(data.weekTotal || 0);
   if ($('#inc-week')) $('#inc-week').textContent = `Pemasukan 7h: ${formatRupiah(data.weekIncome || 0)}`;
 

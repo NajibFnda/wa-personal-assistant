@@ -405,6 +405,7 @@ router.get('/status', (_req, res) => {
     tanggal_akhir: parts.dateStr,
   });
   const monthExpense = pengeluaranRepo.getSummary({ month: parts.monthStr });
+  const allTimeFinance = pengeluaranRepo.getAllTimeTotals();
 
   res.json({
     whatsapp: getWhatsAppStatus(),
@@ -426,6 +427,10 @@ router.get('/status', (_req, res) => {
       todayIncomeTotal: todayExpense.totalIncome,
       monthIncomeTotal: monthExpense.totalIncome,
       monthBalance: monthExpense.balance,
+      totalBalance: allTimeFinance.balance,
+      allTimeIncomeTotal: allTimeFinance.totalIncome,
+      allTimeExpenseTotal: allTimeFinance.totalExpense,
+      allTimeTransactionCount: allTimeFinance.count,
     },
   });
 });
@@ -1021,6 +1026,7 @@ router.get('/pengeluaran', (req, res) => {
   });
 
   const thisMonthSummary = pengeluaranRepo.getSummary({ month: parts.monthStr });
+  const allTimeTotals = pengeluaranRepo.getAllTimeTotals();
 
   res.json({
     ...summary,
@@ -1035,6 +1041,10 @@ router.get('/pengeluaran', (req, res) => {
     monthTotal: thisMonthSummary.totalExpense,
     monthIncome: thisMonthSummary.totalIncome,
     monthBalance: thisMonthSummary.balance,
+    allTimeBalance: allTimeTotals.balance,
+    allTimeIncome: allTimeTotals.totalIncome,
+    allTimeExpense: allTimeTotals.totalExpense,
+    allTimeCount: allTimeTotals.count,
   });
 });
 
@@ -1046,6 +1056,7 @@ router.get('/pengeluaran/export', (req, res) => {
     tanggal_mulai: req.query.tanggal_mulai,
     tanggal_akhir: req.query.tanggal_akhir,
   });
+  const allTimeTotals = pengeluaranRepo.getAllTimeTotals();
 
   const csvEscape = (v) => {
     const s = String(v ?? '');
@@ -1062,9 +1073,10 @@ router.get('/pengeluaran/export', (req, res) => {
       item.nominal,
     ]),
     [],
-    ['RINGKASAN', 'Total Pemasukan', '', '', summary.totalIncome],
-    ['RINGKASAN', 'Total Pengeluaran', '', '', summary.totalExpense],
-    ['RINGKASAN', 'Saldo Bersih', '', '', summary.balance],
+    ['RINGKASAN', 'Total Pemasukan Periode', '', '', summary.totalIncome],
+    ['RINGKASAN', 'Total Pengeluaran Periode', '', '', summary.totalExpense],
+    ['RINGKASAN', 'Selisih Periode', '', '', summary.balance],
+    ['RINGKASAN', 'Saldo Bersih Keseluruhan (Semua Waktu)', '', '', allTimeTotals.balance],
   ];
 
   const csvBody = '\uFEFF' + rows.map((r) => r.map(csvEscape).join(',')).join('\r\n');

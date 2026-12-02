@@ -747,6 +747,28 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     const csvText = await csvRes.text();
     assert.match(csvText, /Tanggal,Tipe,Item,Kategori,Nominal/);
     assert.match(csvText, /Makan malam/);
+    assert.match(csvText, /Saldo Bersih Keseluruhan/);
+
+    // 1b. Verify cumulative All-Time Total Balance across different months (Saldo Bersih Keseluruhan)
+    const beforeAll = expRepoTest.getAllTimeTotals();
+    const pastInc = expRepoTest.create({
+      tanggal: '2025-01-15',
+      item: 'Tabungan Awal Lintas Bulan',
+      nominal: 1000000,
+      kategori: 'Uang Saku',
+      tipe: 'PEMASUKAN',
+    });
+    const finApi = await (await fetch(`${baseUrl}/api/pengeluaran?month=${monthStr}`)).json();
+    assert.equal(finApi.allTimeBalance, beforeAll.balance + 1000000);
+    assert.equal(finApi.allTimeIncome, beforeAll.totalIncome + 1000000);
+    assert.notEqual(finApi.allTimeBalance, finApi.balance); // all-time includes 2025-01, selected month does not
+
+    const statusApi = await (await fetch(`${baseUrl}/api/status`)).json();
+    assert.equal(statusApi.overview.totalBalance, finApi.allTimeBalance);
+
+    const rkSemua = await handleSlashCommand({ text: '/rk semua', now });
+    assert.match(rkSemua.text, /Saldo Bersih Keseluruhan/);
+    expRepoTest.remove(pastInc.id);
 
     // 2. Quick Reminder (/r + natural fast-path + scheduler firing)
     const rCmd = await handleSlashCommand({ text: '/r 15m angkat jemuran', now });

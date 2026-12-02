@@ -750,10 +750,16 @@ export async function handleSlashCommand({
     case 'rk': {
       const mode = args.toLowerCase();
       let start = nowParts.dateStr;
-      const end = nowParts.dateStr;
+      let end = nowParts.dateStr;
       let label = `Hari Ini (${nowParts.dateStr})`;
+      let isAllTime = false;
 
-      if (mode.startsWith('minggu')) {
+      if (mode.startsWith('semua') || mode.startsWith('total') || mode.startsWith('all')) {
+        start = undefined;
+        end = undefined;
+        label = 'Keseluruhan (Semua Waktu)';
+        isAllTime = true;
+      } else if (mode.startsWith('minggu')) {
         start = shiftDateStr(nowParts.dateStr, -6);
         label = `7 Hari Terakhir (${start} s/d ${end})`;
       } else if (mode.startsWith('bulan')) {
@@ -761,9 +767,17 @@ export async function handleSlashCommand({
         label = `Bulan Ini (${nowParts.monthStr})`;
       }
 
-      const summary = pengeluaranRepo.getSummary({ tanggal_mulai: start, tanggal_akhir: end });
+      const summary = isAllTime
+        ? pengeluaranRepo.getSummary({})
+        : pengeluaranRepo.getSummary({ tanggal_mulai: start, tanggal_akhir: end });
+      const allTime = pengeluaranRepo.getAllTimeTotals();
+      const totalPrefix = allTime.balance > 0 ? '+' : allTime.balance < 0 ? '-' : '';
+      const totalSaldoStr = `${totalPrefix}${formatRupiah(Math.abs(allTime.balance))}`;
+
       if (!summary.count) {
-        return { text: `📊 Belum ada catatan keuangan untuk *${label}*.` };
+        return {
+          text: `📊 Belum ada catatan keuangan untuk *${label}*.\n💰 *Saldo Bersih Keseluruhan:* ${totalSaldoStr} _(${allTime.count} transaksi)_`,
+        };
       }
 
       const incLines = Object.entries(summary.incomeByCategory || {})
@@ -786,8 +800,13 @@ export async function handleSlashCommand({
         `Transaksi: ${summary.count}`,
         `🟢 *Pemasukan:* ${formatRupiah(summary.totalIncome)}`,
         `🔴 *Pengeluaran:* ${formatRupiah(summary.totalExpense)}`,
-        `💰 *Saldo Bersih:* ${saldoStr}`,
       ];
+      if (isAllTime) {
+        parts.push(`💰 *Saldo Bersih Keseluruhan:* ${saldoStr}`);
+      } else {
+        parts.push(`📈 *Selisih Periode:* ${saldoStr}`);
+        parts.push(`💰 *Saldo Bersih Keseluruhan:* ${totalSaldoStr}`);
+      }
       if (incLines) parts.push(`\n*Rincian Pemasukan:*\n${incLines}`);
       if (expLines) parts.push(`\n*Rincian Pengeluaran:*\n${expLines}`);
 
