@@ -2033,4 +2033,149 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
       }
     }
   });
+
+  it('17. High-Risk Web Security Hardening: Auth Brute-Force Rate Limiting (PIN, x-web-pin, Login, Register) & /uploads Stored XSS Protection', async () => {
+    const { resetAllRateLimits } = await import('../src/services/rateLimit.js');
+    const { getUserUploadsDir } = await import('../src/config/masterDb.js');
+
+    const savedEnv = {
+      WEB_PIN: process.env.WEB_PIN,
+      REQUIRE_INVITE_CODE: process.env.REQUIRE_INVITE_CODE,
+    };
+
+    try {
+      resetAllRateLimits();
+      process.env.WEB_PIN = '774411';
+      process.env.REQUIRE_INVITE_CODE = 'true';
+
+      // 1. PIN Brute-Force Protection on /api/auth/verify (5 failed attempts -> 6th blocked with 429)
+      for (let i = 1; i <= 5; i += 1) {
+        const badPin = await fetch(`${baseUrl}/api/auth/verify`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: `00000${i}` }),
+        });
+        assert.equal(badPin.status, 401, `Attempt ${i} should return 401`);
+      }
+
+      // 6th attempt MUST return 429 even if submitting the REAL PIN while locked
+      const lockedPinRes = await fetch(`${baseUrl}/api/auth/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: '774411' }),
+      });
+      assert.equal(lockedPinRes.status, 429);
+      assert.ok(Number(lockedPinRes.headers.get('retry-after')) > 0);
+
+      // x-web-pin header MUST NOT bypass PIN lockout
+      const headerBypassRes = await fetch(`${baseUrl}/api/status`, {
+        headers: { 'x-web-pin': '774411' },
+      });
+      assert.equal(headerBypassRes.status, 429);
+
+      // Reset -> verify 5 wrong x-web-pin headers also trigger 429 lockout
+      resetAllRateLimits();
+      for (let i = 1; i <= 5; i += 1) {
+        const badHdr = await fetch(`${baseUrl}/api/status`, {
+          headers: { 'x-web-pin': `99999${i}` },
+        });
+        assert.equal(badHdr.status, 401);
+      }
+      const lockedHdr = await fetch(`${baseUrl}/api/status`, {
+        headers: { 'x-web-pin': '774411' },
+      });
+      assert.equal(lockedHdr.status, 429);
+
+      // 2. Login Brute-Force Protection on /api/auth/login (8 failed -> 9th returns 429)
+      resetAllRateLimits();
+      for (let i = 1; i <= 8; i += 1) {
+        const badLogin = await fetch(`${baseUrl}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'nonexistent', password: `wrong${i}` }),
+        });
+        assert.equal(badLogin.status, 401);
+      }
+      const lockedLogin = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'nonexistent', password: 'wrong9' }),
+      });
+      assert.equal(lockedLogin.status, 429);
+      assert.ok(Number(lockedLogin.headers.get('retry-after')) > 0);
+
+      // 3. Register / Invite-Code Brute-Force Protection on /api/auth/register (5 attempts -> 6th returns 429)
+      for (let i = 1; i <= 5; i += 1) {
+        const badReg = await fetch(`${baseUrl}/api/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: `attacker${i}`,
+            display_name: 'Attacker',
+            password: 'password123',
+            invite_code: `INV-0000-000${i}`,
+          }),
+        });
+        assert.equal(badReg.status, 400);
+      }
+      const lockedReg = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: 'attacker6',
+          display_name: 'Attacker',
+          password: 'password123',
+          invite_code: 'INV-0000-0006',
+        }),
+      });
+      assert.equal(lockedReg.status, 429);
+
+      // 4. Stored XSS Protection on /uploads (.html and .svg forced to sandboxed attachment download)
+      resetAllRateLimits();
+      const vaultDir = path.join(getUserUploadsDir(1), 'vault');
+      fs.writeFileSync(path.join(vaultDir, 'evil.html'), '<script>alert(1)</script>');
+      fs.writeFileSync(path.join(vaultDir, 'evil.svg'), '<svg onload="alert(1)"></svg>');
+      fs.writeFileSync(path.join(vaultDir, 'safe.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+      for (const dangerousFile of ['evil.html', 'evil.svg']) {
+        const res = await fetch(`${baseUrl}/uploads/vault/${dangerousFile}`, {
+          headers: { 'x-web-pin': '774411' },
+        });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+        assert.match(String(res.headers.get('content-disposition') || ''), /^attachment;/i);
+        assert.match(String(res.headers.get('content-type') || ''), /application\/octet-stream/i);
+        assert.match(String(res.headers.get('content-security-policy') || ''), /sandbox/i);
+        assert.match(String(res.headers.get('content-security-policy') || ''), /default-src 'none'/i);
+      }
+
+      // Safe raster PNG stays inline for lightbox/image rendering while setting nosniff & default-src 'none'
+      const pngRes = await fetch(`${baseUrl}/uploads/vault/safe.png`, {
+        headers: { 'x-web-pin': '774411' },
+      });
+      assert.equal(pngRes.status, 200);
+      assert.equal(pngRes.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(pngRes.headers.get('content-disposition'), null);
+      assert.match(String(pngRes.headers.get('content-security-policy') || ''), /default-src 'none'/i);
+
+      // 5. SVG upload to /api/memori MUST be rejected by raster-only image filter (clean 400 JSON)
+      const svgForm = new FormData();
+      svgForm.append('isi', 'Test SVG upload block');
+      svgForm.append('media', new Blob(['<svg onload="alert(1)"></svg>'], { type: 'image/svg+xml' }), 'payload.svg');
+      const svgUploadRes = await fetch(`${baseUrl}/api/memori`, {
+        method: 'POST',
+        headers: { 'x-web-pin': '774411' },
+        body: svgForm,
+      });
+      assert.equal(svgUploadRes.status, 400);
+      const svgErr = await svgUploadRes.json();
+      assert.match(svgErr.error, /gambar raster/i);
+    } finally {
+      resetAllRateLimits();
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });

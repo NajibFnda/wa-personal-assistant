@@ -26,7 +26,9 @@ export function createApp() {
   app.use(express.json({ limit: '10mb' }));
   app.use(express.urlencoded({ extended: true }));
 
-  // Serve per-user isolated uploaded media/files (strictly authenticated + path traversal protected)
+  // Serve per-user isolated uploaded media/files (strictly authenticated, path traversal & Stored-XSS protected)
+  const SAFE_INLINE_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif']);
+  const SAFE_INLINE_MEDIA_EXTS = new Set(['.mp3', '.ogg', '.wav', '.m4a', '.opus', '.mp4', '.webm']);
   app.use('/uploads', requirePinMiddleware, (req, res, next) => {
     const uid = req.user?.id || getCurrentUserId() || 1;
     const userUploadsRoot = path.resolve(getUserUploadsDir(uid));
@@ -43,6 +45,31 @@ export function createApp() {
     if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
       return res.status(404).end();
     }
+
+    const ext = path.extname(targetPath).toLowerCase();
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    if (SAFE_INLINE_IMAGE_EXTS.has(ext) || SAFE_INLINE_MEDIA_EXTS.has(ext)) {
+      res.setHeader('Content-Security-Policy', "default-src 'none'");
+      return res.sendFile(targetPath);
+    }
+
+    if (ext === '.pdf') {
+      return res.sendFile(targetPath);
+    }
+
+    if (ext === '.txt') {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+      return res.sendFile(targetPath);
+    }
+
+    // All other file types (including .html, .svg, .xml, .js, office docs, archives)
+    // MUST never execute inline in this origin -> force sandboxed attachment download.
+    const safeName = path.basename(targetPath).replace(/["\r\n\\]/g, '_');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
     return res.sendFile(targetPath);
   });
 
@@ -67,6 +94,15 @@ export function createApp() {
       return res.status(404).json({ error: 'Endpoint tidak ditemukan.' });
     }
     return res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
+  });
+
+  // Safe error handler (returns clean JSON without leaking stack traces)
+  app.use((err, req, res, _next) => {
+    const status = Number(err?.status || err?.statusCode) || (err?.name === 'MulterError' ? 400 : 400);
+    if (req.path.startsWith('/api/') || req.xhr || req.headers.accept?.includes('application/json')) {
+      return res.status(status).json({ error: err?.message || 'Permintaan tidak dapat diproses.' });
+    }
+    return res.status(status).send(err?.message || 'Permintaan tidak dapat diproses.');
   });
 
   return app;

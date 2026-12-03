@@ -47,6 +47,13 @@ import {
 import { getCurrentUserId, runWithUserContext } from '../config/userContext.js';
 import { verifyPassword } from '../services/crypto.js';
 import { recordAccessEvent } from '../services/audit.js';
+import {
+  checkRateLimit,
+  clearRateLimit,
+  formatRetryWait,
+  getClientIp,
+  recordRateLimitHit,
+} from '../services/rateLimit.js';
 import { checkBudgetThresholds } from '../services/budget.js';
 import { generateCalendarIcs } from '../services/calendar.js';
 import { emitDataChange, onDataChange } from '../services/events.js';
@@ -144,8 +151,18 @@ function resolveRequestAuth(req) {
 
   if (pin) {
     const headerPin = req.headers['x-web-pin'];
-    if (headerPin && safeEqual(headerPin, pin)) {
-      return { authorized: true, via: 'pin', user: safeAdmin };
+    if (headerPin !== undefined && String(headerPin).trim() !== '') {
+      const clientIp = getClientIp(req);
+      const rl = checkRateLimit('pin', clientIp);
+      if (!rl.allowed) {
+        return { authorized: false, via: null, user: null, rateLimited: rl };
+      }
+      if (safeEqual(headerPin, pin)) {
+        clearRateLimit('pin', clientIp);
+        return { authorized: true, via: 'pin', user: safeAdmin };
+      }
+      recordRateLimitHit('pin', clientIp);
+      return { authorized: false, via: null, user: null, invalidHeaderPin: true };
     }
     const expectedToken = derivePinToken(pin);
     if (cookies.assistant_auth && safeEqual(cookies.assistant_auth, expectedToken)) {
@@ -168,11 +185,22 @@ export function isRequestAuthorized(req) {
 
 export function requirePinMiddleware(req, res, next) {
   const auth = resolveRequestAuth(req);
+  if (auth.rateLimited) {
+    res.setHeader('Retry-After', String(auth.rateLimited.retryAfterSec));
+    return res.status(429).json({
+      error: `Terlalu banyak percobaan PIN salah. Coba lagi dalam ${formatRetryWait(auth.rateLimited.retryAfterSec)}.`,
+      retryAfterSec: auth.rateLimited.retryAfterSec,
+    });
+  }
   if (auth.authorized && auth.user) {
     req.user = auth.user;
     return runWithUserContext(auth.user.id, () => next());
   }
-  runWithUserContext(1, () => recordAccessEvent(req, 'AKSES_DITOLAK'));
+  if (auth.invalidHeaderPin) {
+    runWithUserContext(1, () => recordAccessEvent(req, 'PIN_SALAH', { notifyOnFail: true }));
+  } else {
+    runWithUserContext(1, () => recordAccessEvent(req, 'AKSES_DITOLAK'));
+  }
   return res.status(401).json({ error: 'Login atau PIN diperlukan untuk mengakses dashboard.' });
 }
 
@@ -206,7 +234,7 @@ router.get('/auth/status', (req, res) => {
   });
 });
 
-// Admin quick PIN login (backward-compatible)
+// Admin quick PIN login (backward-compatible, brute-force rate-limited)
 router.post('/auth/verify', (req, res) => {
   const pin = getConfiguredPin();
   const adminUser = userRepo.getById(1);
@@ -216,11 +244,26 @@ router.post('/auth/verify', (req, res) => {
       user: adminUser ? { id: adminUser.id, username: adminUser.username, display_name: adminUser.display_name, role: adminUser.role } : null,
     });
   }
+  const clientIp = getClientIp(req);
+  const rl = checkRateLimit('pin', clientIp);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    return res.status(429).json({
+      error: `Terlalu banyak percobaan PIN salah. Coba lagi dalam ${formatRetryWait(rl.retryAfterSec)}.`,
+      retryAfterSec: rl.retryAfterSec,
+    });
+  }
   const submitted = String(req.body?.pin || '').trim();
   if (!submitted || !safeEqual(submitted, pin)) {
+    const hit = recordRateLimitHit('pin', clientIp);
     runWithUserContext(1, () => recordAccessEvent(req, 'PIN_SALAH', { notifyOnFail: true }));
-    return res.status(401).json({ error: 'PIN salah. Silakan coba lagi.' });
+    const suffix =
+      hit.remaining > 0
+        ? ` (sisa ${hit.remaining} percobaan)`
+        : ` Akses PIN dibatasi sementara selama ${formatRetryWait(hit.retryAfterSec)}.`;
+    return res.status(401).json({ error: `PIN salah. Silakan coba lagi.${suffix}` });
   }
+  clearRateLimit('pin', clientIp);
   const token = derivePinToken(pin);
   const sess = sessionRepo.create(1, { ip: req.ip, userAgent: req.headers['user-agent'] });
   res.setHeader('Set-Cookie', [
@@ -234,8 +277,17 @@ router.post('/auth/verify', (req, res) => {
   });
 });
 
-// Multi-user Username + Password login
+// Multi-user Username + Password login (brute-force rate-limited)
 router.post('/auth/login', (req, res) => {
+  const clientIp = getClientIp(req);
+  const rl = checkRateLimit('login', clientIp);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    return res.status(429).json({
+      error: `Terlalu banyak percobaan login gagal. Coba lagi dalam ${formatRetryWait(rl.retryAfterSec)}.`,
+      retryAfterSec: rl.retryAfterSec,
+    });
+  }
   const username = String(req.body?.username || '').trim();
   const password = String(req.body?.password || '');
   if (!username || !password) {
@@ -243,8 +295,14 @@ router.post('/auth/login', (req, res) => {
   }
   const user = userRepo.authenticate(username, password);
   if (!user) {
-    return res.status(401).json({ error: 'Username atau password salah (atau akun dinonaktifkan).' });
+    const hit = recordRateLimitHit('login', clientIp);
+    const suffix =
+      hit.remaining > 0
+        ? ` (sisa ${hit.remaining} percobaan)`
+        : ` Login dibatasi sementara selama ${formatRetryWait(hit.retryAfterSec)}.`;
+    return res.status(401).json({ error: `Username atau password salah (atau akun dinonaktifkan).${suffix}` });
   }
+  clearRateLimit('login', clientIp);
   const sess = sessionRepo.create(user.id, { ip: req.ip, userAgent: req.headers['user-agent'] });
   appendSessionCookie(res, sess.token);
   runWithUserContext(user.id, () => recordAccessEvent(req, 'LOGIN_BERHASIL'));
@@ -254,8 +312,18 @@ router.post('/auth/login', (req, res) => {
   });
 });
 
-// Multi-user Registration (with Invite Code when REQUIRE_INVITE_CODE=true)
+// Multi-user Registration (with Invite Code when REQUIRE_INVITE_CODE=true, rate-limited)
 router.post('/auth/register', (req, res) => {
+  const clientIp = getClientIp(req);
+  const rl = checkRateLimit('register', clientIp);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    return res.status(429).json({
+      error: `Terlalu banyak percobaan pendaftaran. Coba lagi dalam ${formatRetryWait(rl.retryAfterSec)}.`,
+      retryAfterSec: rl.retryAfterSec,
+    });
+  }
+  recordRateLimitHit('register', clientIp);
   try {
     const created = userRepo.register({
       username: req.body?.username,
@@ -353,14 +421,33 @@ function makeStorage(subDir) {
   });
 }
 
+const SAFE_RASTER_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/bmp',
+  'image/avif',
+]);
+const SAFE_RASTER_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.avif']);
+
+function isSafeRasterImage(file) {
+  const mime = String(file?.mimetype || '').toLowerCase();
+  const ext = path.extname(file?.originalname || '').toLowerCase();
+  if (!SAFE_RASTER_IMAGE_MIMES.has(mime)) return false;
+  if (ext && !SAFE_RASTER_IMAGE_EXTS.has(ext)) return false;
+  return true;
+}
+
 const uploadMemori = multer({
   storage: makeStorage('memori'),
   limits: { fileSize: 15 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-    if ((file.mimetype || '').startsWith('image/')) {
+    if (isSafeRasterImage(file)) {
       cb(null, true);
     } else {
-      cb(new Error('Hanya file gambar yang diperbolehkan untuk foto memori.'));
+      cb(new Error('Hanya file gambar raster (JPG, PNG, WEBP, GIF) yang diperbolehkan untuk foto memori.'));
     }
   },
 });
@@ -374,10 +461,10 @@ const uploadOutbound = multer({
   storage: makeStorage('outbound'),
   limits: { fileSize: 15 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-    if ((file.mimetype || '').startsWith('image/')) {
+    if (isSafeRasterImage(file)) {
       cb(null, true);
     } else {
-      cb(new Error('Hanya file gambar yang diperbolehkan untuk lampiran alarm.'));
+      cb(new Error('Hanya file gambar raster (JPG, PNG, WEBP, GIF) yang diperbolehkan untuk lampiran alarm.'));
     }
   },
 });
@@ -979,6 +1066,8 @@ router.get('/vault/:id/download', (req, res) => {
   if (!absPath || !absPath.startsWith(userVaultDir) || !fs.existsSync(absPath)) {
     return res.status(404).json({ error: 'File fisik tidak tersedia di server.' });
   }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
   return res.download(absPath, path.basename(absPath));
 });
 
