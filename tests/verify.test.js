@@ -1365,6 +1365,40 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     assert.equal(sentTargetImages[sentTargetImages.length - 1].caption, 'Selamat pagi sayang');
     assert.equal(outboundPendingRepo.listActiveByPhone('6281299988877').length, 0);
 
+    // 1b. Regression: short image caption "kirim ke pacarku" (without word "foto"/"gambar") hits 0ms fast-path & sends clean photo
+    const shortImgIntent = tryLocalFastIntent({ text: 'kirim ke pacarku', hasMedia: true, now });
+    assert.equal(shortImgIntent?.intent, 'KIRIM_ALARM_ORANG');
+    assert.equal(shortImgIntent?.payload?.target_kontak, 'pacarku');
+    assert.equal(shortImgIntent?.payload?.mode_jadwal, 'SEKARANG');
+    assert.equal(shortImgIntent?.payload?.ulang_sampai_ok, false);
+
+    const beforeShortImg = sentTargetImages.length;
+    const shortImgExec = await executeIntent({
+      result: shortImgIntent,
+      rawText: 'kirim ke pacarku',
+      mediaBuffer: fakePhoto,
+      mediaType: 'image',
+      mimeType: 'image/png',
+      fileName: 'coding-stats.png',
+      now,
+    });
+    assert.match(shortImgExec.text, /Gambar & Pesan Terkirim Sekarang/);
+    assert.equal(sentTargetImages.length, beforeShortImg + 1);
+    assert.equal(sentTargetImages[sentTargetImages.length - 1].phone, '6281299988877');
+    assert.equal(sentTargetImages[sentTargetImages.length - 1].caption, '');
+
+    // Non-contact destination like "kirim ke vault" MUST NOT trigger KIRIM_ALARM_ORANG
+    const nonContactCheck = tryLocalFastIntent({ text: 'kirim ke vault', hasMedia: true, now });
+    assert.notEqual(nonContactCheck?.intent, 'KIRIM_ALARM_ORANG');
+
+    // Follow-up text-only "kirim ke pacarku" helper + recent image cache
+    const { cacheRecentOwnerImage, getRecentOwnerImage, isShortMediaForwardText } = await import('../src/services/whatsapp.js');
+    assert.equal(isShortMediaForwardText('kirim ke pacarku'), true);
+    assert.equal(isShortMediaForwardText('kirim ke vault'), false);
+    cacheRecentOwnerImage(1, { buffer: fakePhoto, mimeType: 'image/png', fileName: 'recent.png' });
+    const cachedImg = getRecentOwnerImage(1);
+    assert.ok(cachedImg && Buffer.isBuffer(cachedImg.buffer));
+
     // 2. Schedule attached photo with daily outbound alarm -> fires image + caption at 06:05
     const imgSchedText = "kirim foto ini ke pacar tiap pagi jam 06:05 dengan pesan 'Bangun!' sampai dibalas ok";
     const imgSchedIntent = tryLocalFastIntent({ text: imgSchedText, hasMedia: true, now });

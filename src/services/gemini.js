@@ -393,11 +393,20 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
 
   // 1C. Send attached photo/image to another contact/number (immediately or scheduled!)
   if (hasMedia && clean) {
-    const mediaOutboundLead = clean.match(
-      /(?:kirim(?:kan|in)?|teruskan|forward|pasang(?:kan|in)?|buat(?:kan)?)\s+(?:foto|gambar|image|pic|alarm|pengingat)(?:\s+(?:ini|itu|juga|lagi|baru)){0,2}\s+(?:ke|untuk|buat)\s+([+\d][\d\-]{7,16}|[a-zA-Z][a-zA-Z0-9._-]{1,24})\b/i
-    );
-    if (mediaOutboundLead) {
-      const rawTarget = mediaOutboundLead[1].trim();
+    const mediaOutboundLead =
+      clean.match(
+        /(?:kirim(?:kan|in)?|teruskan|forward|send|kasih(?:in|kan)?)\s+(?:(?:foto|gambar|image|pic|file|dokumen|alarm|pengingat)\s+)?(?:(?:ini|itu|tadi|terakhir|juga|lagi|baru)\s+){0,2}(?:ke|untuk|buat)\s+([+\d][\d\-]{7,16}|[a-zA-Z][a-zA-Z0-9._-]{1,24})\b/i
+      ) ||
+      clean.match(
+        /(?:pasang(?:kan|in)?|buat(?:kan)?)\s+(?:foto|gambar|image|pic|alarm|pengingat)(?:\s+(?:ini|itu|juga|lagi|baru)){0,2}\s+(?:ke|untuk|buat)\s+([+\d][\d\-]{7,16}|[a-zA-Z][a-zA-Z0-9._-]{1,24})\b/i
+      );
+    const rawCandidateTarget = mediaOutboundLead ? mediaOutboundLead[1].trim() : '';
+    const isNonContactDestination =
+      /^(?:vault|quick|memori|catatan|kalender|dashboard|tugas|jadwal|keuangan|email|drive|wa|whatsapp|grup|group)$/i.test(
+        rawCandidateTarget
+      );
+    if (mediaOutboundLead && rawCandidateTarget && !isNonContactDestination) {
+      const rawTarget = rawCandidateTarget;
       const dailyPeriodMatch = clean.match(/\b(?:setiap|tiap)\s+(hari|pagi|siang|sore|malam)\b/i);
       const isDaily = Boolean(dailyPeriodMatch) || /\bharian\b/i.test(clean);
       const relDate = resolveRelativeIndonesianDate(clean, now);
@@ -458,7 +467,7 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
           ulang_sampai_ok: wantsRepeat,
           interval_menit: intervalMatch ? Number(intervalMatch[1]) : 10,
           max_repeats: maxMatch ? Number(maxMatch[1]) : 20,
-          judul: pesan || 'Foto untukmu',
+          judul: pesan || (wantsRepeat ? 'Foto untukmu' : ''),
           isi_catatan: pesan || '',
           kata_kunci: rawTarget,
         },
@@ -1489,10 +1498,10 @@ function buildUserPromptWithQuote(promptText, quotedText = '') {
   return `[Pesan sebelumnya yang sedang dibalas/di-quote pengguna]: "${cleanQuote}"\n\n[Balasan terbaru pengguna]: ${promptText}`;
 }
 
-function formatGroqHistoryMessages(chatHistory = []) {
+function formatGroqHistoryMessages(chatHistory = [], { maxTurns = 6, maxChars = 280 } = {}) {
   const out = [];
-  for (const item of Array.isArray(chatHistory) ? chatHistory.slice(-12) : []) {
-    const content = String(item?.content || '').trim().slice(0, 500);
+  for (const item of Array.isArray(chatHistory) ? chatHistory.slice(-maxTurns) : []) {
+    const content = String(item?.content || '').trim().slice(0, maxChars);
     if (!content) continue;
     const role = item.role === 'assistant' ? 'assistant' : 'user';
     if (out.length && out[out.length - 1].role === role) {
@@ -1707,7 +1716,7 @@ async function analyzeWithGroq({
       ]
     : promptText;
 
-  const historyMsgs = formatGroqHistoryMessages(chatHistory);
+  const historyMsgs = formatGroqHistoryMessages(chatHistory, isVision ? { maxTurns: 2, maxChars: 160 } : { maxTurns: 6, maxChars: 280 });
   const rawText = await callGroqChat({
     messages: [
       { role: 'system', content: systemPrompt },
@@ -1851,8 +1860,9 @@ ATURAN KLASIFIKASI INTENT:
 13. REKAP_PENGELUARAN: Pengguna meminta rekap keuangan, saldo, pemasukan, atau pengeluaran ("Pengeluaran hari ini berapa?", "rekap keuangan bulan ini", "saldo bulan ini berapa?", "rekap jajan minggu ini").
     - Hitung payload.tanggal_mulai dan payload.tanggal_akhir (YYYY-MM-DD) secara tepat berdasarkan ${nowParts.dateStr}.
 14. TAMBAH_REMINDER: Pengingat cepat berbasis durasi ("ingetin 30 menit lagi matiin kompor", "ingatkan 2 jam lagi bayar kos pakai ring"). Isi payload.menit_tunda (integer menit), payload.judul (pesan pengingat), dan payload.ring_loud = true jika pengguna menyebut ring/dering/telpon/call/alarm keras.
-14B. KIRIM_ALARM_ORANG: Pengguna menyuruh bot mengirim alarm/pengingat ke NOMOR WA LAIN atau kontak tersimpan (misal "kirim alarm ke pacar mulai jam 6 pagi 'Bangun tidur!' tiap 10 menit sampai jawab ok", "setiap hari jam 06:00 ingatkan 08123456789 bangun kuliah", "kirim alarm ke pacar sekarang minum obat").
-    - Isi payload.target_kontak (nama kontak misal "pacar" atau nomor WA), payload.isi_catatan (isi pesan untuk penerima), payload.mode_jadwal ("SEKARANG", "SEKALI", "HARIAN", atau "MINGGUAN"), payload.jam (HH:MM), payload.tanggal (YYYY-MM-DD jika SEKALI), payload.hari (jika MINGGUAN), payload.ulang_sampai_ok (default true, false jika "sekali saja"), payload.interval_menit (default 10), payload.max_repeats (default 20).
+14B. KIRIM_ALARM_ORANG: Pengguna menyuruh bot mengirim foto/gambar, pesan langsung, atau alarm/pengingat ke NOMOR WA LAIN atau kontak tersimpan (misal "kirim ke pacarku", "kirim foto ini ke pacar", "kirim alarm ke pacar mulai jam 6 pagi 'Bangun tidur!' tiap 10 menit sampai jawab ok", "setiap hari jam 06:00 ingatkan 08123456789 bangun kuliah", "kirim alarm ke pacar sekarang minum obat").
+    - PENTING: Bot BISA langsung mengirim foto/gambar/pesan/alarm ke kontak lain via WhatsApp! JANGAN PERNAH menolak atau bilang "tidak bisa mengirim file/gambar ke kontak lain". Selalu arahkan ke intent KIRIM_ALARM_ORANG!
+    - Isi payload.target_kontak (nama kontak misal "pacar" atau nomor WA), payload.isi_catatan (isi pesan untuk penerima, boleh kosong untuk kirim foto saja), payload.mode_jadwal ("SEKARANG", "SEKALI", "HARIAN", atau "MINGGUAN"), payload.jam (HH:MM), payload.tanggal (YYYY-MM-DD jika SEKALI), payload.hari (jika MINGGUAN), payload.ulang_sampai_ok (false untuk kirim foto/pesan biasa 1x, true untuk alarm sampai dibalas ok), payload.interval_menit (default 10), payload.max_repeats (default 20).
 14C. STOP_ALARM_ORANG: Pengguna menyuruh menghentikan alarm yang sedang berjalan ke nomor lain ("stop alarm ke pacar", "matikan pengingat ke 08123456789"). Isi payload.target_kontak (atau "SEMUA").
 14D. SIMPAN_KONTAK: Pengguna menyimpan nomor kontak alias untuk fitur kirim alarm ("simpan kontak pacar 08123456789"). Isi payload.target_kontak (nama kontak) dan payload.kata_kunci (nomor WA).
 14E. GENERATE_GAMBAR: Pengguna meminta AI membuat/menggambar gambar baru ("buatkan gambar kucing lucu pegang kopi", "generate ilustrasi matahari terbit lalu kirim ke pacarku dengan pesan selamat pagi").
@@ -1955,8 +1965,9 @@ export async function analyzeMessage({
 
   const errors = [];
 
-  // 3A. PDF files: prefer Gemini first (native PDF reading), fallback to Groq text context
-  if (isPdf) {
+  // 3A. PDF & Image files: prefer Gemini first (native 1M-token multimodal vision/PDF, avoids Groq 7k ITPM image overflow!),
+  // then seamlessly fallback to Groq if Gemini fails.
+  if (isPdf || isImage) {
     let geminiTried = false;
     if (hasGemini) {
       geminiTried = true;
@@ -1975,9 +1986,12 @@ export async function analyzeMessage({
       }
     }
     if (hasGroq) {
+      const canUseGroqImage = isImage && effectiveMediaBuffer && effectiveMediaBuffer.length <= 2 * 1024 * 1024;
       try {
         return await analyzeWithGroq({
           promptText,
+          imageBuffer: canUseGroqImage ? effectiveMediaBuffer : null,
+          imageMimeType: canUseGroqImage ? effectiveMimeType : null,
           nowParts,
           lastReminder,
           chatHistory,
@@ -1988,10 +2002,9 @@ export async function analyzeMessage({
       }
     }
   } else {
-    // 3B. Text, Voice Note (transcribed), Image, or Generic Document:
+    // 3B. Text, Voice Note (transcribed), or Generic Document:
     // Prefer Groq first (ultra-fast < 1s), seamlessly fallback to Gemini (gemini-3.8-flash)!
-    const canUseGroqImage = isImage && effectiveMediaBuffer && effectiveMediaBuffer.length <= 4 * 1024 * 1024;
-    const canUseGroqHere = hasGroq && (!effectiveMediaBuffer || canUseGroqImage || !isGeminiSupportedMime(effectiveMimeType));
+    const canUseGroqHere = hasGroq && (!effectiveMediaBuffer || !isGeminiSupportedMime(effectiveMimeType));
 
     let groqTried = false;
     if (canUseGroqHere) {
@@ -1999,8 +2012,6 @@ export async function analyzeMessage({
       try {
         return await analyzeWithGroq({
           promptText,
-          imageBuffer: canUseGroqImage ? effectiveMediaBuffer : null,
-          imageMimeType: canUseGroqImage ? effectiveMimeType : null,
           nowParts,
           lastReminder,
           chatHistory,
@@ -3265,7 +3276,7 @@ export async function analyzeVipMessage({
           },
         ]
       : promptText;
-    const historyMsgs = formatGroqHistoryMessages(chatHistory);
+    const historyMsgs = formatGroqHistoryMessages(chatHistory, isVision ? { maxTurns: 2, maxChars: 160 } : { maxTurns: 6, maxChars: 280 });
     const raw = await callGroqChat({
       messages: [
         { role: 'system', content: `${sysPrompt}\n${VIP_GROQ_JSON_HINT}` },
@@ -3312,9 +3323,9 @@ export async function analyzeVipMessage({
     return parseVipJsonIntentResult(response.text, 'Gemini-VIP');
   };
 
-  const canUseGroq = groqReady && (!mediaBuffer || hasImage || (hasAudio && Boolean(effectiveText)));
+  const canUseGroqFirst = groqReady && !hasImage && (!mediaBuffer || (hasAudio && Boolean(effectiveText)));
 
-  if (canUseGroq) {
+  if (canUseGroqFirst) {
     try {
       const res = await tryGroqVip(false);
       return { ...res, transcript: hasAudio ? effectiveText : undefined };
@@ -3331,10 +3342,17 @@ export async function analyzeVipMessage({
       return { ...res, transcript: hasAudio ? effectiveText : undefined };
     } catch (err) {
       console.warn('[VIP AI] Gemini error, falling back to Groq:', err?.message || err);
-      if (groqReady) {
+      if (groqReady && (!mediaBuffer || hasImage || (hasAudio && Boolean(effectiveText)))) {
         const res = await tryGroqVip(true);
         return { ...res, transcript: hasAudio ? effectiveText : undefined };
       }
+    }
+  } else if (groqReady && (!mediaBuffer || hasImage || (hasAudio && Boolean(effectiveText)))) {
+    try {
+      const res = await tryGroqVip(false);
+      return { ...res, transcript: hasAudio ? effectiveText : undefined };
+    } catch (err) {
+      console.warn('[VIP AI] Groq-only error:', err?.message || err);
     }
   }
 

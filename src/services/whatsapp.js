@@ -1218,7 +1218,7 @@ export async function executeIntent({
           {
             target_nama: resolved.target_nama,
             target_nomor: resolved.target_nomor,
-            pesan: pesan || 'Foto untukmu',
+            pesan: repeatUntilOk ? pesan || 'Foto untukmu' : pesan,
             repeat_until_ok: repeatUntilOk,
             interval_menit: intervalMenit,
             max_repeats: maxRepeats,
@@ -2351,6 +2351,45 @@ export function tryAcknowledgeOwnerOutboundPending(text, now = new Date()) {
   };
 }
 
+const LAST_OWNER_IMAGE_TTL_MS = 10 * 60 * 1000;
+const lastOwnerImageByUser = new Map();
+
+export function cacheRecentOwnerImage(userId, { buffer, mimeType, fileName }) {
+  if (!buffer) return;
+  const uid = Math.max(1, Math.round(Number(userId) || 1));
+  lastOwnerImageByUser.set(uid, {
+    buffer,
+    mimeType: mimeType || 'image/jpeg',
+    fileName: fileName || 'image.jpg',
+    at: Date.now(),
+  });
+}
+
+export function getRecentOwnerImage(userId = getCurrentUserId(), nowMs = Date.now()) {
+  const uid = Math.max(1, Math.round(Number(userId) || 1));
+  const entry = lastOwnerImageByUser.get(uid);
+  if (!entry) return null;
+  if (nowMs - entry.at > LAST_OWNER_IMAGE_TTL_MS) {
+    lastOwnerImageByUser.delete(uid);
+    return null;
+  }
+  return entry;
+}
+
+export function isShortMediaForwardText(text = '') {
+  const clean = String(text || '').trim();
+  if (!clean || clean.startsWith('/')) return false;
+  if (/\b(alarm|pengingat|ingetin|ingatkan|bangunin|buatkan|bikin|generate)\b/i.test(clean)) return false;
+  const m = clean.match(
+    /^(?:tolong\s+)?(?:kirim(?:kan|in)?|teruskan|forward|send|kasih(?:in|kan)?)\s+(?:(?:foto|gambar|image|pic)\s+)?(?:(?:ini|itu|tadi|barusan|terakhir)\s+){0,2}(?:ke|untuk|buat)\s+([+\d][\d\-]{7,16}|[a-zA-Z][a-zA-Z0-9._-]{1,24})\b/i
+  );
+  if (!m) return false;
+  const target = m[1].trim();
+  return !/^(?:vault|quick|memori|catatan|kalender|dashboard|tugas|jadwal|keuangan|email|drive|wa|whatsapp|grup|group)$/i.test(
+    target
+  );
+}
+
 async function processAllowedMessage(rawMsg) {
   const extracted = extractMessagePayload(rawMsg);
   if (!extracted) return;
@@ -2359,6 +2398,9 @@ async function processAllowedMessage(rawMsg) {
   if (!activeSock) return;
   const replyJid = rawMsg.key.remoteJid;
   let mediaBuffer = null;
+  let effectiveMediaType = extracted.mediaType;
+  let effectiveMimeType = extracted.mimeType;
+  let effectiveFileName = extracted.fileName;
 
   try {
     if (extracted.mediaType) {
@@ -2375,15 +2417,30 @@ async function processAllowedMessage(rawMsg) {
           reuploadRequest: activeSock.updateMediaMessage,
         }
       );
+      if (mediaBuffer && extracted.mediaType === 'image') {
+        cacheRecentOwnerImage(getCurrentUserId(), {
+          buffer: mediaBuffer,
+          mimeType: extracted.mimeType,
+          fileName: extracted.fileName,
+        });
+      }
+    } else if (isShortMediaForwardText(extracted.text)) {
+      const recentImg = getRecentOwnerImage(getCurrentUserId());
+      if (recentImg) {
+        mediaBuffer = recentImg.buffer;
+        effectiveMediaType = 'image';
+        effectiveMimeType = recentImg.mimeType;
+        effectiveFileName = recentImg.fileName;
+      }
     }
 
     // 0ms Slash Commands (bypass Gemini AI completely when message starts with `/`)
     let outcome = await handleSlashCommand({
       text: extracted.text,
       mediaBuffer,
-      mediaType: extracted.mediaType,
-      mimeType: extracted.mimeType,
-      fileName: extracted.fileName,
+      mediaType: effectiveMediaType,
+      mimeType: effectiveMimeType,
+      fileName: effectiveFileName,
     });
 
     if (outcome?.skipReply) {
@@ -2391,7 +2448,7 @@ async function processAllowedMessage(rawMsg) {
     }
 
     // 0ms Instant "ok" acknowledgment for active repeating presensi reminders & VIP alarms targeting owner
-    if (!outcome && !extracted.mediaType) {
+    if (!outcome && !effectiveMediaType) {
       const presensiAck = tryAcknowledgePendingPresensi(extracted.text);
       const ownerOutAck = tryAcknowledgeOwnerOutboundPending(extracted.text);
       if (ownerOutAck?.notifyCreators?.length) {
@@ -2415,8 +2472,8 @@ async function processAllowedMessage(rawMsg) {
       const analysis = await analyzeMessage({
         text: extracted.text,
         mediaBuffer,
-        mimeType: extracted.mimeType,
-        fileName: extracted.fileName,
+        mimeType: effectiveMimeType,
+        fileName: effectiveFileName,
         lastReminder: getLastReminder(),
         quotedText: extracted.quotedText,
         chatHistory: ownerHistory,
@@ -2426,9 +2483,9 @@ async function processAllowedMessage(rawMsg) {
         result: analysis,
         rawText: extracted.text,
         mediaBuffer,
-        mediaType: extracted.mediaType,
-        mimeType: extracted.mimeType,
-        fileName: extracted.fileName,
+        mediaType: effectiveMediaType,
+        mimeType: effectiveMimeType,
+        fileName: effectiveFileName,
       });
     }
 
