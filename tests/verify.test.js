@@ -1325,6 +1325,48 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     assert.ok(outApi.alarms.length >= 1 && outApi.contacts.length >= 1);
     assert.ok(outboundAlarmRepo.list().length >= 1);
 
+    // 10. Dual-recipient natural command ("nanti malem jam 8 ingetin aku dan pacarku buat steril in soflens") at 07:00 AM
+    const morningNow = new Date('2026-12-04T07:00:00+07:00');
+    const dualText = 'nanti malem jam 8 ingetin aku dan pacarku buat steril in soflens';
+    const dualIntent = tryLocalFastIntent({ text: dualText, hasMedia: false, now: morningNow });
+    assert.equal(dualIntent?.intent, 'KIRIM_ALARM_ORANG');
+    assert.equal(dualIntent?.payload?.also_notify_owner, true);
+    assert.equal(dualIntent?.payload?.target_kontak, 'pacarku');
+    assert.equal(dualIntent?.payload?.jam, '20:00');
+    assert.equal(dualIntent?.payload?.tanggal, '2026-12-04');
+    assert.equal(dualIntent?.payload?.judul, 'Steril in soflens');
+    assert.equal(dualIntent?.payload?.ulang_sampai_ok, false);
+
+    const dualExec = await executeIntent({ result: dualIntent, rawText: dualText, now: morningNow });
+    assert.match(dualExec.text, /Pengingat Ganda Tersimpan/i);
+    assert.match(dualExec.text, /Steril in soflens/);
+
+    const ownerDualRow = jadwalRepo.list().find((j) => j.nama === 'Steril in soflens' && j.jam === '20:00');
+    const targetDualRow = outboundAlarmRepo.list().find((a) => a.pesan === 'Steril in soflens' && a.jam === '20:00');
+    assert.ok(ownerDualRow, 'Owner schedule should be created for dual-recipient reminder');
+    assert.ok(targetDualRow, 'Outbound alarm for pacar should be created for dual-recipient reminder');
+    assert.equal(targetDualRow.target_nomor, '6281299988877');
+
+    // Verify both owner and target fire at 20:00 WIB
+    const beforeOwnerMsgs = sentWaMessages.length;
+    const beforeTargetMsgs = sentTargetMessages.length;
+    const fireTime = new Date('2026-12-04T20:00:00+07:00');
+    await checkSchedules(fireTime);
+    await checkOutboundAlarms(fireTime);
+    assert.ok(sentWaMessages.length > beforeOwnerMsgs, 'Owner should be notified at 20:00');
+    assert.ok(sentTargetMessages.length > beforeTargetMsgs, 'Target contact should be notified at 20:00');
+    assert.match(sentTargetMessages[sentTargetMessages.length - 1].text, /Steril in soflens/);
+
+    // Verify self-only "nanti malem jam 8 ingetin aku buat minum obat" at 07:00 AM also parses 20:00 + clean title
+    const selfMalem = tryLocalFastIntent({
+      text: 'nanti malem jam 8 ingetin aku buat minum obat',
+      hasMedia: false,
+      now: morningNow,
+    });
+    assert.equal(selfMalem?.intent, 'TAMBAH_JADWAL');
+    assert.equal(selfMalem?.payload?.jam, '20:00');
+    assert.equal(selfMalem?.payload?.judul, 'Minum obat');
+
     // Re-verify Zero-Emoji Policy on all frontend files after adding Outbound UI
     const emojiRe = /\p{Extended_Pictographic}/u;
     for (const rel of ['public/index.html', 'public/css/style.css', 'public/js/app.js']) {

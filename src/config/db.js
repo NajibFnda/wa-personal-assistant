@@ -768,7 +768,8 @@ export const jadwalRepo = {
     if (!cleanJam) throw new Error('Format jam tidak valid (gunakan HH:MM).');
 
     const rutinFlag = is_rutin === false || Number(is_rutin) === 0 ? 0 : 1;
-    let cleanHari = normalizeHari(hari);
+    const isDailyHari = /^\s*(?:setiap\s+hari|tiap\s+hari|harian|daily)\s*$/i.test(String(hari || ''));
+    let cleanHari = isDailyHari ? 'Setiap Hari' : normalizeHari(hari);
     let cleanTanggal = normalizeDateStr(tanggal);
 
     if (rutinFlag === 1) {
@@ -879,7 +880,7 @@ export const jadwalRepo = {
         `SELECT * FROM jadwal
          WHERE aktif = 1 AND jam = ?
          AND (
-           (is_rutin = 1 AND lower(hari) = lower(?))
+           (is_rutin = 1 AND (lower(hari) = lower(?) OR lower(hari) = 'setiap hari'))
            OR (is_rutin = 0 AND tanggal = ?)
          )`
       )
@@ -892,7 +893,7 @@ export const jadwalRepo = {
         `SELECT * FROM jadwal
          WHERE aktif = 1
          AND (
-           (is_rutin = 1 AND lower(hari) = lower(?))
+           (is_rutin = 1 AND (lower(hari) = lower(?) OR lower(hari) = 'setiap hari'))
            OR (is_rutin = 0 AND tanggal = ?)
          )
          ORDER BY jam ASC`

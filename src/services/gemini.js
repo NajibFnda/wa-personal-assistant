@@ -553,40 +553,85 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
     };
   }
 
-  // 2C. Outbound alarm to another contact/number (MUST run BEFORE CARI_VAULT & TAMBAH_JADWAL!)
-  const outboundLead =
+  // 2C. Outbound alarm to another contact/number — OR dual-recipient ("ingetin aku dan pacarku ...")!
+  // MUST run BEFORE CARI_VAULT & TAMBAH_JADWAL!
+  let alsoNotifyOwner = false;
+  let outboundLead = null;
+  let rawOutboundTarget = '';
+
+  const dualMeFirst = clean.match(
+    /(?:(?:kirim(?:kan|in)?|pasang(?:kan|in)?|buat(?:kan)?|bikin(?:in|kan)?)\s+(?:alarm|pengingat)(?:\s+(?:juga|lagi|baru|rutin|harian|otomatis|dong|ya|terus)){0,2}\s+(?:ke|untuk|buat)|(?:ingetin|ingatkan|bangunin|remind))\s+(?:aku|saya|gw|gue)\s+(?:dan|sama|&|\+|bareng)\s+([+\d][\d\-]{7,16}|[a-zA-Z][a-zA-Z0-9._-]{1,24})\b/i
+  );
+  const dualTargetFirst =
+    !dualMeFirst &&
     clean.match(
-      /(?:kirim(?:kan|in)?|pasang(?:kan|in)?|buat(?:kan)?|bikin(?:in|kan)?)\s+(?:alarm|pengingat)(?:\s+(?:juga|lagi|baru|rutin|harian|otomatis|dong|ya|terus)){0,2}\s+(?:ke|untuk|buat)\s+([+\d][\d\-]{7,16}|[a-zA-Z][a-zA-Z0-9._-]{1,24})\b/i
-    ) ||
-    clean.match(/(?:ingetin|ingatkan|bangunin)\s+([+\d][\d\-]{7,16}|pacar\w*|doi|dia)\b/i);
-  if (outboundLead && !/\b(tunda|snooze)\b/i.test(clean)) {
-    const rawTarget = outboundLead[1].trim();
+      /(?:(?:kirim(?:kan|in)?|pasang(?:kan|in)?|buat(?:kan)?|bikin(?:in|kan)?)\s+(?:alarm|pengingat)(?:\s+(?:juga|lagi|baru|rutin|harian|otomatis|dong|ya|terus)){0,2}\s+(?:ke|untuk|buat)|(?:ingetin|ingatkan|bangunin|remind))\s+([+\d][\d\-]{7,16}|pacar\w*|doi|dia)\s+(?:dan|sama|&|\+|bareng)\s+(?:aku|saya|gw|gue)\b/i
+    );
+  const dualKita =
+    !dualMeFirst &&
+    !dualTargetFirst &&
+    clean.match(/(?:ingetin|ingatkan|bangunin|remind)\s+(?:kita\s+berdua|kami\s+berdua|kita)\b/i);
+
+  if (dualMeFirst) {
+    outboundLead = dualMeFirst;
+    rawOutboundTarget = dualMeFirst[1].trim();
+    alsoNotifyOwner = true;
+  } else if (dualTargetFirst) {
+    outboundLead = dualTargetFirst;
+    rawOutboundTarget = dualTargetFirst[1].trim();
+    alsoNotifyOwner = true;
+  } else if (dualKita) {
+    outboundLead = dualKita;
+    rawOutboundTarget = 'pacar';
+    alsoNotifyOwner = true;
+  } else {
+    outboundLead =
+      clean.match(
+        /(?:kirim(?:kan|in)?|pasang(?:kan|in)?|buat(?:kan)?|bikin(?:in|kan)?)\s+(?:alarm|pengingat)(?:\s+(?:juga|lagi|baru|rutin|harian|otomatis|dong|ya|terus)){0,2}\s+(?:ke|untuk|buat)\s+([+\d][\d\-]{7,16}|[a-zA-Z][a-zA-Z0-9._-]{1,24})\b/i
+      ) || clean.match(/(?:ingetin|ingatkan|bangunin)\s+([+\d][\d\-]{7,16}|pacar\w*|doi|dia)\b/i);
+    if (outboundLead) rawOutboundTarget = outboundLead[1].trim();
+  }
+
+  if (outboundLead && rawOutboundTarget && !/\b(tunda|snooze)\b/i.test(clean)) {
+    const rawTarget = rawOutboundTarget;
     const isNow = /\b(sekarang|langsung|saat\s+ini)\b/i.test(clean);
-    const dailyPeriodMatch = clean.match(/\b(?:setiap|tiap)\s+(hari|pagi|siang|sore|malam)\b/i);
+    const dailyPeriodMatch = clean.match(/\b(?:setiap|tiap)\s+(hari|pagi|siang|sore|malam|malem|subuh)\b/i);
     const isDaily = Boolean(dailyPeriodMatch) || /\bharian\b/i.test(clean);
     const relDate = resolveRelativeIndonesianDate(clean, now);
     const isWeekly = !isDaily && /\b(tiap|setiap|rutin)\b/i.test(clean) && Boolean(relDate?.hari);
     const clockMatch = clean.match(
-      /\b(?:mulai\s+)?(?:dari\s+)?(?:jam|pukul|pkl)\s*(\d{1,2})(?:[:.](\d{2}))?(?:\s*(pagi|siang|sore|malam|dini\s+hari))?\b/i
+      /(?:(pagi|siang|sore|malam|malem|subuh|dini\s+hari)\s+(?:ini\s+)?)?(?:mulai\s+)?(?:dari\s+)?(?:jam|pukul|pkl)\s*(\d{1,2})(?:[:.](\d{2}))?(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari))?\b/i
     );
     const intervalMatch = clean.match(
       /\b(?:(?:tiap|setiap|interval(?:\s+(?:pengulangan|ulang))?|pengulangan|ulang(?:i|an)?)\s*(?:tiap|setiap)?\s*)(\d{1,3})\s*(?:menit|mnt|m)\b/i
     );
     const maxMatch = clean.match(/\b(?:maks(?:imal)?|max)\s+(\d{1,2})\s*(?:x|kali)?\b/i);
     const explicitOnce = /\b(sekali\s+saja|1x\s+saja|tanpa\s+ulang|jangan\s+ulang)\b/i.test(clean);
+    const explicitRepeat = /\b(alarm|bangunin|sampai\s+(?:dia\s+)?(?:dibalas|dijawab|balas|jawab)|ulang(?:i)?|tiap\s+\d+)\b/i.test(clean);
 
     let jam = null;
     if (clockMatch) {
-      let hour = Number(clockMatch[1]);
-      const min = clockMatch[2] !== undefined ? Number(clockMatch[2]) : 0;
-      const period = (clockMatch[3] || (dailyPeriodMatch && dailyPeriodMatch[1] !== 'hari' ? dailyPeriodMatch[1] : '') || '')
+      let hour = Number(clockMatch[2]);
+      const min = clockMatch[3] !== undefined ? Number(clockMatch[3]) : 0;
+      let period = (
+        clockMatch[4] ||
+        clockMatch[1] ||
+        (dailyPeriodMatch && dailyPeriodMatch[1] !== 'hari' ? dailyPeriodMatch[1] : '') ||
+        ''
+      )
         .toLowerCase()
         .trim();
+      if (period === 'malem') period = 'malam';
+      if (period === 'subuh') period = 'pagi';
       if (Number.isInteger(hour) && hour >= 0 && hour <= 23 && Number.isInteger(min) && min >= 0 && min <= 59) {
         if (period === 'siang' && hour >= 1 && hour <= 5) hour += 12;
         else if (period === 'sore' && hour >= 1 && hour <= 7) hour += 12;
         else if (period === 'malam') hour = hour === 12 ? 0 : hour <= 11 ? hour + 12 : hour;
         else if ((period === 'pagi' || period === 'dini hari') && hour === 12) hour = 0;
+        else if (!period && clockMatch[3] === undefined && hour >= 1 && hour <= 11 && !isDaily && !isWeekly && !relDate) {
+          const nowHour = Number(nowParts.timeStr.slice(0, 2));
+          if (hour <= nowHour && hour + 12 > nowHour) hour += 12;
+        }
         jam = `${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
       }
     }
@@ -597,14 +642,21 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
       if (!pesan) {
         pesan = clean
           .replace(outboundLead[0], ' ')
-          .replace(/\b(?:tolong|setiap\s+(?:hari|pagi|siang|sore|malam)|tiap\s+(?:hari|pagi|siang|sore|malam)|harian|rutin|tiap|setiap|mulai|dari|sekarang|langsung|saat\s+ini)\b/gi, ' ')
-          .replace(relDate ? relDate.matchedText : '', ' ')
           .replace(clockMatch ? clockMatch[0] : '', ' ')
+          .replace(relDate ? relDate.matchedText : '', ' ')
           .replace(intervalMatch ? intervalMatch[0] : '', ' ')
           .replace(maxMatch ? maxMatch[0] : '', ' ')
-          .replace(/\b(?:dengan\s+pesan|ulang(?:i)?|diulang|sampai\s+(?:dia\s+)?(?:balas|jawab|dibalas)\s*(?:ok|oke)|sampai\s+(?:ok|oke)|sekali\s+saja|1x\s+saja|tanpa\s+ulang|jangan\s+ulang|pesan(?:nya)?|isi(?:nya)?)\b/gi, ' ')
-          .replace(/^(?:untuk|buat|bilang|kasih\s+tahu)\s+/i, '')
+          .replace(
+            /\b(?:tolong|nanti|setiap\s+(?:hari|pagi|siang|sore|malam|malem|subuh)|tiap\s+(?:hari|pagi|siang|sore|malam|malem|subuh)|harian|rutin|tiap|setiap|mulai|dari|sekarang|langsung|saat\s+ini|malem|malam|pagi|siang|sore|subuh)\b/gi,
+            ' '
+          )
+          .replace(
+            /\b(?:dengan\s+pesan|ulang(?:i)?|diulang|sampai\s+(?:dia\s+)?(?:balas|jawab|dibalas)\s*(?:ok|oke)|sampai\s+(?:ok|oke)|sekali\s+saja|1x\s+saja|tanpa\s+ulang|jangan\s+ulang|pesan(?:nya)?|isi(?:nya)?|pakai\s+ring|pake\s+ring|tanpa\s+ring)\b/gi,
+            ' '
+          )
           .replace(/\s+/g, ' ')
+          .trim()
+          .replace(/^(?:untuk|buat|biar|supaya|agar|bilang|kasih\s+tahu)\s+/i, '')
           .trim();
       }
       if (!pesan) pesan = 'Jangan lupa ya!';
@@ -619,17 +671,22 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
               ? nowParts.dateStr
               : shiftDateStr(nowParts.dateStr, 1)
           : null;
+      const shouldRepeatOutbound = alsoNotifyOwner ? explicitRepeat && !explicitOnce : !explicitOnce;
 
       return {
         intent: 'KIRIM_ALARM_ORANG',
-        reply_message: 'Siap, alarm ke nomor tujuan langsung diproses!',
+        reply_message: alsoNotifyOwner
+          ? 'Siap, pengingat untuk kamu dan pasangan/kontak tujuan langsung dipasang!'
+          : 'Siap, alarm ke nomor tujuan langsung diproses!',
         payload: {
           target_kontak: rawTarget,
+          also_notify_owner: alsoNotifyOwner,
+          ring_loud: inferRingLoud(clean) === true,
           mode_jadwal: modeJadwal,
           hari: modeJadwal === 'MINGGUAN' ? relDate?.hari || nowParts.hari : null,
           tanggal: resolvedDate,
           jam: jam || nowParts.timeStr,
-          ulang_sampai_ok: !explicitOnce,
+          ulang_sampai_ok: shouldRepeatOutbound,
           interval_menit: intervalMatch ? Number(intervalMatch[1]) : 10,
           max_repeats: maxMatch ? Number(maxMatch[1]) : 20,
           judul: pesan,
@@ -938,11 +995,11 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
   })();
   const mentionsSavedContact = savedContactNames.some((n) => {
     const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return new RegExp(`(?:ke|untuk|buat|ingetin|ingatkan|bangunin)\\s+${esc}\\b`, 'i').test(clean);
+    return new RegExp(`(?:ke|untuk|buat|ingetin|ingatkan|bangunin|dan|sama|&)\\s+${esc}\\b`, 'i').test(clean);
   });
   const looksLikeOutboundOrComplex =
     mentionsSavedContact ||
-    /\b(kirim(?:kan|in)?\s+(?:alarm|pengingat)|(?:ke|untuk|buat)\s+(?:pacar\w*|doi|dia|[+]?0?8\d{7,}|62\d{7,})|dia\s+(?:balas|jawab)|sampai\s+(?:dia\s+)?(?:dibalas|dijawab|balas|jawab)|kontak|nomor\s+lain|orang\s+lain|pesannya)\b/i.test(
+    /\b(kirim(?:kan|in)?\s+(?:alarm|pengingat)|(?:ke|untuk|buat|dan|sama)\s+(?:pacar\w*|doi|dia|[+]?0?8\d{7,}|62\d{7,})|kita\s+berdua|kami\s+berdua|dia\s+(?:balas|jawab)|sampai\s+(?:dia\s+)?(?:dibalas|dijawab|balas|jawab)|kontak|nomor\s+lain|orang\s+lain|pesannya)\b/i.test(
       clean
     ) ||
     clean.length > 120 ||
@@ -954,13 +1011,15 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
     !/\b(tunda|snooze|(?:menit|mnt|jam)\s+lagi)\b/i.test(clean)
   ) {
     const clockMatch = clean.match(
-      /\b(?:jam|pukul|pkl)\s*(\d{1,2})(?:[:.](\d{2}))?(?:\s*(pagi|siang|sore|malam|dini\s+hari))?\b/i
+      /(?:(pagi|siang|sore|malam|malem|subuh|dini\s+hari)\s+(?:ini\s+)?)?\b(?:jam|pukul|pkl)\s*(\d{1,2})(?:[:.](\d{2}))?(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari))?\b/i
     );
     const relDate = resolveRelativeIndonesianDate(clean, now);
     if (clockMatch) {
-      let hour = Number(clockMatch[1]);
-      const min = clockMatch[2] !== undefined ? Number(clockMatch[2]) : 0;
-      const period = (clockMatch[3] || '').toLowerCase().trim();
+      let hour = Number(clockMatch[2]);
+      const min = clockMatch[3] !== undefined ? Number(clockMatch[3]) : 0;
+      let period = (clockMatch[4] || clockMatch[1] || '').toLowerCase().trim();
+      if (period === 'malem') period = 'malam';
+      if (period === 'subuh') period = 'pagi';
       const validClock = Number.isInteger(hour) && hour >= 0 && hour <= 23 && Number.isInteger(min) && min >= 0 && min <= 59;
 
       if (validClock) {
@@ -973,7 +1032,7 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
           else if (hour >= 1 && hour <= 11) hour += 12;
         } else if (period === 'pagi' || period === 'dini hari') {
           if (hour === 12) hour = 0;
-        } else if (clockMatch[2] === undefined && hour >= 1 && hour <= 11) {
+        } else if (clockMatch[3] === undefined && hour >= 1 && hour <= 11) {
           const nowHour = Number(nowParts.timeStr.slice(0, 2));
           if (!relDate && hour <= nowHour && hour + 12 > nowHour) {
             hour += 12;
@@ -989,19 +1048,20 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
             : shiftDateStr(nowParts.dateStr, 1);
 
         let nama = clean
+          .replace(clockMatch[0], ' ')
+          .replace(relDate ? relDate.matchedText : '', ' ')
           .replace(
-            /^(?:tolong\s+)?(?:(?:pasang|buat(?:kan)?|bikin(?:in)?|set)\s+)?(?:ingetin|ingatkan|tambah(?:kan)?\s+(?:jadwal|alarm)|catat\s+jadwal|jadwal|alarm(?:\s+biasa|\s+keras)?|telpon|telepon|call|bangunin)(?:\s+(?:aku|saya|dong))?\s*/i,
-            ''
+            /\b(?:tolong\s+)?(?:(?:pasang|buat(?:kan)?|bikin(?:in)?|set)\s+)?(?:ingetin|ingatkan|tambah(?:kan)?\s+(?:jadwal|alarm)|catat\s+jadwal|jadwal|alarm(?:\s+biasa|\s+keras)?|telpon|telepon|call|bangunin)(?:\s+(?:aku|saya|gw|gue|dong))?\b/gi,
+            ' '
           )
           .replace(/\b(?:tiap|setiap|rutin)\b/gi, ' ')
-          .replace(relDate ? relDate.matchedText : '', ' ')
-          .replace(clockMatch[0], ' ')
           .replace(/(?:pakai|pake|dengan)\s+(?:ring|dering(?:\s+keras)?|alarm\s+keras|bunyi\s+keras|telpon|telepon|call)\b/gi, ' ')
           .replace(/\b(?:tanpa\s+(?:ring|dering|telpon|telepon)|no\s+ring)\b/gi, ' ')
           .replace(/\b(?:ring|dering(?:\s+keras)?)\b/gi, ' ')
-          .replace(/\b(?:matkul|mata\s+kuliah|nanti)\b/gi, ' ')
-          .replace(/^(?:untuk|buat|soal)\s+/i, '')
+          .replace(/\b(?:matkul|mata\s+kuliah|nanti|malem|malam|pagi|siang|sore|subuh)\b/gi, ' ')
           .replace(/\s+/g, ' ')
+          .trim()
+          .replace(/^(?:untuk|buat|soal|biar|supaya|agar)\s+/i, '')
           .trim();
 
         const ringFlag = inferRingLoud(clean) === true;
@@ -1266,6 +1326,10 @@ const RESPONSE_SCHEMA = {
           type: Type.STRING,
           description: 'Nama kontak alias (misal "Pacar") atau nomor WA tujuan (misal "08123456789") khusus KIRIM_ALARM_ORANG / STOP_ALARM_ORANG / SIMPAN_KONTAK.',
         },
+        also_notify_owner: {
+          type: Type.BOOLEAN,
+          description: 'true jika pengguna meminta mengingatkan DIRINYA SENDIRI SEKALIGUS ORANG LAIN (misal "ingetin aku dan pacarku...", "ingetin kita berdua...").',
+        },
         mode_jadwal: {
           type: Type.STRING,
           enum: ['SEKARANG', 'SEKALI', 'HARIAN', 'MINGGUAN'],
@@ -1420,6 +1484,7 @@ FORMAT OUTPUT JSON WAJIB (hanya keluarkan 1 objek JSON valid tanpa teks tambahan
     "is_presensi": true/false (true HANYA untuk jadwal presensi/absen/kuliah/kelas/praktikum/KRS; false untuk alarm biasa/pengingat kegiatan umum),
     "ring_loud": true/false (true jika pengguna meminta ring/dering keras/telpon/call/alarm keras/bangunin; false jika tidak),
     "target_kontak": "string (nama kontak alias atau nomor WA tujuan khusus KIRIM_ALARM_ORANG/STOP_ALARM_ORANG/SIMPAN_KONTAK)",
+    "also_notify_owner": true/false (true jika mengingatkan DIRI SENDIRI SEKALIGUS kontak/pacar, misal "ingetin aku dan pacarku"),
     "mode_jadwal": "SEKARANG|SEKALI|HARIAN|MINGGUAN (khusus KIRIM_ALARM_ORANG)",
     "ulang_sampai_ok": true/false (khusus KIRIM_ALARM_ORANG),
     "interval_menit": integer_menit_default_10,
@@ -1860,9 +1925,10 @@ ATURAN KLASIFIKASI INTENT:
 13. REKAP_PENGELUARAN: Pengguna meminta rekap keuangan, saldo, pemasukan, atau pengeluaran ("Pengeluaran hari ini berapa?", "rekap keuangan bulan ini", "saldo bulan ini berapa?", "rekap jajan minggu ini").
     - Hitung payload.tanggal_mulai dan payload.tanggal_akhir (YYYY-MM-DD) secara tepat berdasarkan ${nowParts.dateStr}.
 14. TAMBAH_REMINDER: Pengingat cepat berbasis durasi ("ingetin 30 menit lagi matiin kompor", "ingatkan 2 jam lagi bayar kos pakai ring"). Isi payload.menit_tunda (integer menit), payload.judul (pesan pengingat), dan payload.ring_loud = true jika pengguna menyebut ring/dering/telpon/call/alarm keras.
-14B. KIRIM_ALARM_ORANG: Pengguna menyuruh bot mengirim foto/gambar, pesan langsung, atau alarm/pengingat ke NOMOR WA LAIN atau kontak tersimpan (misal "kirim ke pacarku", "kirim foto ini ke pacar", "kirim alarm ke pacar mulai jam 6 pagi 'Bangun tidur!' tiap 10 menit sampai jawab ok", "setiap hari jam 06:00 ingatkan 08123456789 bangun kuliah", "kirim alarm ke pacar sekarang minum obat").
+14B. KIRIM_ALARM_ORANG: Pengguna menyuruh bot mengirim foto/gambar, pesan langsung, atau alarm/pengingat ke NOMOR WA LAIN atau kontak tersimpan — TERMASUK jika mengingatkan DIRINYA SENDIRI SEKALIGUS ORANG LAIN ("nanti malem jam 8 ingetin aku dan pacarku buat sterilin soflens", "ingetin kita berdua jam 7 pagi minum vitamin", "kirim ke pacarku", "kirim alarm ke pacar mulai jam 6 pagi 'Bangun tidur!' tiap 10 menit sampai jawab ok").
     - PENTING: Bot BISA langsung mengirim foto/gambar/pesan/alarm ke kontak lain via WhatsApp! JANGAN PERNAH menolak atau bilang "tidak bisa mengirim file/gambar ke kontak lain". Selalu arahkan ke intent KIRIM_ALARM_ORANG!
-    - Isi payload.target_kontak (nama kontak misal "pacar" atau nomor WA), payload.isi_catatan (isi pesan untuk penerima, boleh kosong untuk kirim foto saja), payload.mode_jadwal ("SEKARANG", "SEKALI", "HARIAN", atau "MINGGUAN"), payload.jam (HH:MM), payload.tanggal (YYYY-MM-DD jika SEKALI), payload.hari (jika MINGGUAN), payload.ulang_sampai_ok (false untuk kirim foto/pesan biasa 1x, true untuk alarm sampai dibalas ok), payload.interval_menit (default 10), payload.max_repeats (default 20).
+    - Jika pengguna menyebut "aku dan pacarku" / "aku sama <kontak>" / "kita berdua", WAJIB set payload.also_notify_owner = true agar pemilik DAN kontak tujuan sama-sama diingatkan!
+    - Isi payload.target_kontak (nama kontak misal "pacar" atau nomor WA), payload.isi_catatan (isi pesan singkat & bersih untuk penerima, misal "Sterilin soflens"), payload.mode_jadwal ("SEKARANG", "SEKALI", "HARIAN", atau "MINGGUAN"), payload.jam (HH:MM), payload.tanggal (YYYY-MM-DD jika SEKALI), payload.hari (jika MINGGUAN), payload.ulang_sampai_ok (false untuk kirim foto/pesan/pengingat biasa 1x, true untuk alarm sampai dibalas ok), payload.interval_menit (default 10), payload.max_repeats (default 20).
 14C. STOP_ALARM_ORANG: Pengguna menyuruh menghentikan alarm yang sedang berjalan ke nomor lain ("stop alarm ke pacar", "matikan pengingat ke 08123456789"). Isi payload.target_kontak (atau "SEMUA").
 14D. SIMPAN_KONTAK: Pengguna menyimpan nomor kontak alias untuk fitur kirim alarm ("simpan kontak pacar 08123456789"). Isi payload.target_kontak (nama kontak) dan payload.kata_kunci (nomor WA).
 14E. GENERATE_GAMBAR: Pengguna meminta AI membuat/menggambar gambar baru ("buatkan gambar kucing lucu pegang kopi", "generate ilustrasi matahari terbit lalu kirim ke pacarku dengan pesan selamat pagi").

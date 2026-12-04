@@ -1203,6 +1203,8 @@ export async function executeIntent({
 
       const pesan = String(payload.isi_catatan || payload.judul || '').trim() || (mediaBuffer ? '' : 'Jangan lupa ya!');
       const modeRaw = String(payload.mode_jadwal || 'SEKALI').trim().toUpperCase();
+      const alsoNotifyOwner = Boolean(payload.also_notify_owner);
+      const ringLoud = payload.ring_loud === true || inferRingLoud(rawText) === true ? 1 : 0;
       const repeatUntilOk = payload.ulang_sampai_ok === false ? 0 : 1;
       const intervalMenit = Math.max(2, Math.min(180, Math.round(Number(payload.interval_menit) || 10)));
       const maxRepeats = Math.max(1, Math.min(60, Math.round(Number(payload.max_repeats) || 20)));
@@ -1232,7 +1234,8 @@ export async function executeIntent({
         return {
           text:
             `📤 *${mediaPath ? 'Gambar & Pesan Terkirim Sekarang!' : 'Alarm Terkirim Sekarang!'}*\n` +
-            `• Tujuan: *${resolved.target_nama}* (\`${resolved.target_nomor}\`)\n` +
+            (alsoNotifyOwner ? `• Penerima 1: *Kamu sendiri*\n` : '') +
+            `• ${alsoNotifyOwner ? 'Penerima 2' : 'Tujuan'}: *${resolved.target_nama}* (\`${resolved.target_nomor}\`)\n` +
             (pesan ? `• Pesan: *${pesan}*\n` : '') +
             (mediaPath ? '• Lampiran: 🖼️ Gambar ikut dikirim\n' : '') +
             `• Mode: ${modeInfo}` +
@@ -1248,13 +1251,14 @@ export async function executeIntent({
       }
 
       const dbMode = normalizeOutboundMode(modeRaw);
+      const targetDate = dbMode === 'SEKALI' ? normalizeDateStr(payload.tanggal) || nowParts.dateStr : null;
       const saved = outboundAlarmRepo.create({
         target_nama: resolved.target_nama,
         target_nomor: resolved.target_nomor,
         pesan: pesan || 'Foto pengingat',
         mode: dbMode,
         hari: payload.hari || nowParts.hari,
-        tanggal: dbMode === 'SEKALI' ? normalizeDateStr(payload.tanggal) || nowParts.dateStr : null,
+        tanggal: targetDate,
         jam: cleanJam,
         repeat_until_ok: repeatUntilOk,
         interval_menit: intervalMenit,
@@ -1262,6 +1266,21 @@ export async function executeIntent({
         aktif: 1,
         media_path: mediaPath,
       });
+
+      let savedOwnerJadwal = null;
+      if (alsoNotifyOwner) {
+        savedOwnerJadwal = jadwalRepo.create({
+          nama: pesan || 'Pengingat',
+          hari: dbMode === 'HARIAN' ? 'Setiap Hari' : dbMode === 'MINGGUAN' ? saved.hari : saved.hari,
+          tanggal: dbMode === 'SEKALI' ? targetDate : null,
+          jam: cleanJam,
+          is_rutin: dbMode === 'SEKALI' ? 0 : 1,
+          aktif: 1,
+          repeat_until_ok: 0,
+          ring_loud: ringLoud,
+        });
+        emitDataChange('jadwal', 'whatsapp');
+      }
 
       emitDataChange('outbound', 'whatsapp');
       const jadwalDesc =
@@ -1273,6 +1292,21 @@ export async function executeIntent({
       const repeatDesc = saved.repeat_until_ok
         ? `Ulang tiap *${saved.interval_menit} menit* sampai dia balas *"ok"* (maks ${saved.max_repeats}x)`
         : '1x kirim saja (tanpa ulang)';
+
+      if (savedOwnerJadwal) {
+        const ringNote = ringLoud ? ' • 🔊 Dering Keras [RING]' : '';
+        return {
+          text:
+            `${reply_message}\n\n` +
+            `📤 *Pengingat Ganda Tersimpan (Kamu & ${saved.target_nama}):*\n` +
+            `• Penerima 1: *Kamu sendiri* (Jadwal & Notif Pribadi${ringNote})\n` +
+            `• Penerima 2: *${saved.target_nama}* (\`${saved.target_nomor}\`)\n` +
+            `• Pesan: *${saved.pesan}*\n` +
+            (saved.media_path ? '• Lampiran: 🖼️ Foto ikut dikirim saat jadwal berbunyi\n' : '') +
+            `• Jadwal: ${jadwalDesc}\n` +
+            `• Pengulangan (${saved.target_nama}): ${repeatDesc}`,
+        };
+      }
 
       return {
         text:
