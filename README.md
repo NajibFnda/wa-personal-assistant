@@ -95,8 +95,10 @@ Kode Regis: INV-E451-871A
 | Modul | Perintah | Fungsi |
 | :--- | :--- | :--- |
 | **Bantuan** | `/help` atau `/menu` | Menampilkan daftar seluruh perintah cepat |
-| **Jadwal & Presensi** | `/j` | Lihat jadwal aktif hari ini |
+| **Jadwal & Presensi** | `/j` | Lihat jadwal aktif hari ini (beserta `#id`) |
 | | `/j <hari/YYYY-MM-DD> <HH:MM> <nama> [ring]` | Tambah jadwal rutin/sekali jalan (opsional `ring`) |
+| | `/hj [kata kunci / jam / #id / semua]` | Hapus jadwal/alarm pribadi (atau `/j hapus ...`) |
+| | `/ha [kata kunci / jam / #id / semua]` | Hapus alarm lintas jenis (jadwal pribadi, pengingat cepat, nomor lain) |
 | | `/ok` _(atau balas `ok`)_ | Hentikan pengingat presensi berulang (tiap 20m) |
 | | `/s <menit>` | Snooze pengingat terakhir |
 | **Dering Keras (`ntfy`)** | `/ntfy` | Lihat topik rahasia & panduan pasang `ntfy` di Android |
@@ -105,6 +107,7 @@ Kode Regis: INV-E451-871A
 | | `/vip` / `/vip <kontak/no> <on\|off>` | Atur izin akses Mode Tamu VIP Terbatas |
 | | `/kirim` | Lihat jadwal & antrean alarm nomor lain yang aktif |
 | | `/kirim <kontak/no> <sekarang\|harian\|hari\|YYYY-MM-DD> [HH:MM] \| <pesan> [\| interval_m] [\| max]` | Kirim / jadwalkan alarm atau foto ke nomor lain sampai balas `ok` |
+| | `/hk [kontak / pesan / #id / semua]` | Hapus jadwal alarm ke nomor lain & hentikan pengulangannya |
 | | `/stopkirim [kontak/no]` | Hentikan alarm berulang ke nomor lain secara manual |
 | | `/gambar <deskripsi>` / `/gambar ke <kontak> \| <deskripsi> [\| pesan]` | Generate gambar AI (FLUX) untuk diri sendiri atau kirim ke kontak |
 | **Tugas** | `/t` | Lihat semua tugas aktif |
@@ -122,7 +125,7 @@ Kode Regis: INV-E451-871A
 | **Keuangan** | `/k <item> <nominal>, ...` | Catat pengeluaran |
 | | `/pm <sumber> <nominal>, ...` | Catat pemasukan |
 | | `/rk [hari\|minggu\|bulan]` | Rekap keuangan & saldo bersih |
-| **Produktivitas** | `/r <30m\|2j> <pesan> [ring]` | Pengingat cepat berbasis durasi |
+| **Produktivitas** | `/r <30m\|2j> <pesan> [ring]` / `/hr [pesan\|#id\|semua]` | Pasang, lihat, atau hapus pengingat cepat berbasis durasi |
 | | `/h` / `/h + <nama>` / `/h <kata kunci>` | Habit tracker & check-in harian |
 | | `/fokus [menit] [topik]` / `/fokus stop` | Mulai atau hentikan sesi Pomodoro |
 | **Utilitas** | `/log`, `/briefing`, `/backup` | Log keamanan web, kirim Morning Briefing, kirim backup DB |

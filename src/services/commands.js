@@ -119,6 +119,771 @@ function parsePipe(str) {
   return [str.slice(0, idx).trim(), str.slice(idx + 1).trim()];
 }
 
+const ALARM_DELETE_STOPWORDS = new Set([
+  'yang',
+  'di',
+  'pada',
+  'pukul',
+  'jam',
+  'pkl',
+  'hari',
+  'tanggal',
+  'tgl',
+  'untuk',
+  'buat',
+  'ke',
+  'ku',
+  'aku',
+  'saya',
+  'gw',
+  'gue',
+  'dong',
+  'ya',
+  'yah',
+  'tolong',
+  'alarm',
+  'jadwal',
+  'pengingat',
+  'reminder',
+  'cepat',
+  'pribadi',
+  'biasa',
+  'keras',
+  'rutin',
+  'sekali',
+  'jalan',
+  'orang',
+  'nomor',
+  'lain',
+  'kirim',
+  'pesan',
+  'pesannya',
+  'bernama',
+  'namanya',
+  'judul',
+  'judulnya',
+  'tentang',
+  'soal',
+  'itu',
+  'ini',
+  'nya',
+  'wib',
+]);
+
+function formatJadwalLabel(j) {
+  const when = j.is_rutin
+    ? `${j.hari === 'Setiap Hari' ? 'Setiap Hari' : `Tiap ${j.hari}`} ${j.jam} WIB`
+    : `${j.hari}, ${j.tanggal} ${j.jam} WIB`;
+  return `\`#${j.id}\` — *${j.nama}* _(${when})_`;
+}
+
+function formatReminderLabel(r) {
+  return `\`#${r.id}\` — *${r.pesan}* _(${r.trigger_at} WIB)_`;
+}
+
+function formatOutboundLabel(a) {
+  const when =
+    a.mode === 'HARIAN'
+      ? `Setiap Hari ${a.jam}`
+      : a.mode === 'MINGGUAN'
+        ? `Tiap ${a.hari} ${a.jam}`
+        : `${a.tanggal} ${a.jam}`;
+  return `\`#${a.id}\` — *${a.target_nama}* (${when} WIB) — "${a.pesan}"`;
+}
+
+function extractClockFromDeleteQuery(str) {
+  const text = String(str || '');
+  const withPrefix = text.match(
+    /(?:(pagi|siang|sore|malam|malem|subuh|dini\s+hari)\s+(?:ini\s+)?)?\b(?:jam|pukul|pkl)\s*(\d{1,2})(?:[:.](\d{2}))?(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari|wib))?\b/i
+  );
+  if (withPrefix) {
+    let hour = Number(withPrefix[2]);
+    const min = withPrefix[3] !== undefined ? Number(withPrefix[3]) : 0;
+    let period = (withPrefix[4] || withPrefix[1] || '').toLowerCase().trim();
+    if (period === 'wib') period = '';
+    if (period === 'malem') period = 'malam';
+    if (period === 'subuh') period = 'pagi';
+    if (Number.isInteger(hour) && hour >= 0 && hour <= 23 && Number.isInteger(min) && min >= 0 && min <= 59) {
+      if (period === 'siang' && hour >= 1 && hour <= 5) hour += 12;
+      else if (period === 'sore' && hour >= 1 && hour <= 7) hour += 12;
+      else if (period === 'malam') hour = hour === 12 ? 0 : hour <= 11 ? hour + 12 : hour;
+      else if ((period === 'pagi' || period === 'dini hari') && hour === 12) hour = 0;
+      return {
+        jam: `${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')}`,
+        matched: withPrefix[0],
+      };
+    }
+  }
+
+  const bareClock = text.match(
+    /\b(\d{1,2})[:.](\d{2})(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari|wib))?\b/i
+  );
+  if (bareClock) {
+    let hour = Number(bareClock[1]);
+    const min = Number(bareClock[2]);
+    let period = (bareClock[3] || '').toLowerCase().trim();
+    if (period === 'wib') period = '';
+    if (period === 'malem') period = 'malam';
+    if (period === 'subuh') period = 'pagi';
+    if (Number.isInteger(hour) && hour >= 0 && hour <= 23 && Number.isInteger(min) && min >= 0 && min <= 59) {
+      if (period === 'siang' && hour >= 1 && hour <= 5) hour += 12;
+      else if (period === 'sore' && hour >= 1 && hour <= 7) hour += 12;
+      else if (period === 'malam') hour = hour === 12 ? 0 : hour <= 11 ? hour + 12 : hour;
+      else if ((period === 'pagi' || period === 'dini hari') && hour === 12) hour = 0;
+      return {
+        jam: `${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')}`,
+        matched: bareClock[0],
+      };
+    }
+  }
+  return null;
+}
+
+function normalizeSearchStr(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/["“”'‘’!?(),;]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokenizeDeleteKeyword(str) {
+  const cleaned = normalizeSearchStr(str);
+  if (!cleaned) return [];
+  const rawTokens = cleaned.split(/\s+/).filter(Boolean);
+  const meaningful = rawTokens.filter((t) => !ALARM_DELETE_STOPWORDS.has(t));
+  return meaningful;
+}
+
+function resolveDeleteContactFilter(rawTarget) {
+  const raw = String(rawTarget || '').trim();
+  if (!raw) return null;
+  const saved = contactRepo.findByNameOrNumber(raw);
+  if (saved) {
+    return {
+      raw,
+      nomor: saved.nomor,
+      namaLower: saved.nama.toLowerCase(),
+      rawLower: raw.toLowerCase(),
+      rawStripped: raw.toLowerCase().replace(/(?:ku|nya)$/i, '').trim(),
+    };
+  }
+  const phone = normalizeWaPhone(raw);
+  return {
+    raw,
+    nomor: phone || null,
+    namaLower: '',
+    rawLower: raw.toLowerCase(),
+    rawStripped: raw.toLowerCase().replace(/(?:ku|nya)$/i, '').trim(),
+  };
+}
+
+function matchesOutboundContact(alarm, contactFilter) {
+  if (!contactFilter) return true;
+  if (contactFilter.nomor && alarm.target_nomor === contactFilter.nomor) return true;
+  const targetName = String(alarm.target_nama || '').toLowerCase();
+  if (contactFilter.namaLower && targetName.includes(contactFilter.namaLower)) return true;
+  if (contactFilter.rawStripped && contactFilter.rawStripped.length >= 2 && targetName.includes(contactFilter.rawStripped)) {
+    return true;
+  }
+  if (contactFilter.rawLower && targetName.includes(contactFilter.rawLower)) return true;
+  return false;
+}
+
+function matchesOutboundTokens(alarm, tokens) {
+  if (!tokens.length) return true;
+  const hay = normalizeSearchStr(
+    `${alarm.target_nama} ${alarm.target_nomor} ${alarm.pesan} ${alarm.mode} ${alarm.hari || ''} ${alarm.tanggal || ''} ${alarm.jam}`
+  );
+  return tokens.every((tok) => {
+    if (hay.includes(tok)) return true;
+    const stripped = tok.replace(/(?:ku|nya)$/i, '').trim();
+    if (stripped.length >= 2 && hay.includes(stripped)) return true;
+    const asPhone = normalizeWaPhone(tok);
+    if (asPhone && alarm.target_nomor === asPhone) return true;
+    const contact = contactRepo.findByNameOrNumber(tok);
+    if (contact && alarm.target_nomor === contact.nomor) return true;
+    return false;
+  });
+}
+
+export function formatActiveAlarmsForDelete(scope = 'ALL') {
+  const normScope = String(scope || 'ALL').toUpperCase();
+  const blocks = [];
+
+  if (normScope === 'ALL' || normScope === 'JADWAL') {
+    const jadwal = jadwalRepo.list({ aktif: 1 });
+    if (jadwal.length) {
+      blocks.push(
+        `📅 *Jadwal / Alarm Pribadi (${jadwal.length}):*\n` +
+          jadwal.map((j) => `• ${formatJadwalLabel(j)}`).join('\n')
+      );
+    }
+  }
+
+  if (normScope === 'ALL' || normScope === 'REMINDER') {
+    const reminders = reminderRepo.list({ selesai: 0 });
+    if (reminders.length) {
+      blocks.push(
+        `⏰ *Pengingat Cepat (${reminders.length}):*\n` +
+          reminders.map((r) => `• ${formatReminderLabel(r)}`).join('\n')
+      );
+    }
+  }
+
+  if (normScope === 'ALL' || normScope === 'OUTBOUND') {
+    const outbound = outboundAlarmRepo.list({ aktif: 1 });
+    if (outbound.length) {
+      blocks.push(
+        `📤 *Alarm Nomor Lain (${outbound.length}):*\n` +
+          outbound.map((a) => `• ${formatOutboundLabel(a)}`).join('\n')
+      );
+    }
+  }
+
+  if (!blocks.length) {
+    const emptyLabel =
+      normScope === 'JADWAL'
+        ? 'jadwal/alarm pribadi'
+        : normScope === 'REMINDER'
+          ? 'pengingat cepat'
+          : normScope === 'OUTBOUND'
+            ? 'alarm ke nomor lain'
+            : 'alarm atau jadwal';
+    return `✅ Tidak ada ${emptyLabel} aktif saat ini.`;
+  }
+
+  const cmdHint =
+    normScope === 'JADWAL'
+      ? '`/hj #id`, `/hj <nama/jam/hari>`, `/hj terakhir`, atau `/hj semua`'
+      : normScope === 'REMINDER'
+        ? '`/hr #id`, `/hr <pesan>`, `/hr terakhir`, atau `/hr semua`'
+        : normScope === 'OUTBOUND'
+          ? '`/hk #id`, `/hk <kontak/pesan/jam>`, `/hk terakhir`, atau `/hk semua`'
+          : '`/ha <kata kunci/jam>`, `/hj #id`, `/hr #id`, `/hk #id`, atau `"hapus alarm <nama/jam>"`';
+
+  return `🗑️ *Daftar Alarm Aktif*\n\n${blocks.join('\n\n')}\n\n_Cara hapus: ${cmdHint}._`;
+}
+
+/**
+ * Shared owner alarm deletion engine used by both 0ms Slash Commands (/ha, /hj, /hr, /hk)
+ * and natural-language AI / fast-path (HAPUS_ALARM).
+ */
+export function deleteOwnerAlarms({
+  scope = 'ALL',
+  query = '',
+  jam = null,
+  hari = null,
+  tanggal = null,
+  targetKontak = '',
+  deleteAll = false,
+  allowFallbackAll = false,
+  now = new Date(),
+} = {}) {
+  const nowParts = getWibParts(now);
+  let normScope = ['ALL', 'JADWAL', 'REMINDER', 'OUTBOUND'].includes(String(scope || '').toUpperCase())
+    ? String(scope).toUpperCase()
+    : 'ALL';
+
+  let rawQuery = stripOuterQuotes(String(query || '').trim());
+  const rawTarget = String(targetKontak || '').trim();
+  if (rawTarget && normScope === 'ALL') {
+    normScope = 'OUTBOUND';
+  }
+
+  // 1. Direct deletion by explicit ID (#5 or bare 5 for scoped commands)
+  const idMatch =
+    normScope === 'ALL' ? rawQuery.match(/^#(\d{1,6})$/) : rawQuery.match(/^#?(\d{1,6})$/);
+  if (idMatch && !jam && !hari && !tanggal && !rawTarget && !deleteAll) {
+    const targetId = Number(idMatch[1]);
+    const foundJadwal =
+      normScope === 'ALL' || normScope === 'JADWAL' ? jadwalRepo.getById(targetId) : null;
+    const foundReminder =
+      normScope === 'ALL' || normScope === 'REMINDER' ? reminderRepo.getById(targetId) : null;
+    const foundOutbound =
+      normScope === 'ALL' || normScope === 'OUTBOUND' ? outboundAlarmRepo.getById(targetId) : null;
+
+    const candidates = [];
+    if (foundJadwal) candidates.push({ type: 'JADWAL', item: foundJadwal });
+    if (foundReminder) candidates.push({ type: 'REMINDER', item: foundReminder });
+    if (foundOutbound) candidates.push({ type: 'OUTBOUND', item: foundOutbound });
+
+    if (!candidates.length) {
+      const cmdScope = normScope === 'JADWAL' ? '/hj' : normScope === 'REMINDER' ? '/hr' : normScope === 'OUTBOUND' ? '/hk' : '/ha';
+      return {
+        deletedCount: 0,
+        text: `Alarm dengan ID \`#${targetId}\` tidak ditemukan.\nKetik \`${cmdScope}\` untuk melihat daftar ID yang tersedia.`,
+      };
+    }
+
+    if (candidates.length > 1) {
+      const lines = candidates.map((c) => {
+        if (c.type === 'JADWAL') return `• Jadwal Pribadi: ${formatJadwalLabel(c.item)} → hapus dengan \`/hj #${c.item.id}\``;
+        if (c.type === 'REMINDER') return `• Pengingat Cepat: ${formatReminderLabel(c.item)} → hapus dengan \`/hr #${c.item.id}\``;
+        return `• Alarm Nomor Lain: ${formatOutboundLabel(c.item)} → hapus dengan \`/hk #${c.item.id}\``;
+      });
+      return {
+        deletedCount: 0,
+        ambiguous: true,
+        text: `🗑️ *ID \`#${targetId}\` ada di beberapa kategori:*\n\n${lines.join('\n')}`,
+      };
+    }
+
+    const chosen = candidates[0];
+    let stoppedPendingCount = 0;
+    if (chosen.type === 'JADWAL') {
+      stoppedPendingCount = presensiPendingRepo.acknowledgeByJadwalId(chosen.item.id, nowParts.dateTimeStr).length;
+      jadwalRepo.remove(chosen.item.id);
+      emitDataChange('jadwal', 'whatsapp');
+      const extra = stoppedPendingCount ? '\n_Pengingat presensi berulang yang sedang aktif juga ikut dihentikan._' : '';
+      return {
+        deletedCount: 1,
+        text: `🗑️ *Jadwal / Alarm Dihapus:*\n• ${formatJadwalLabel(chosen.item)}${extra}`,
+      };
+    }
+    if (chosen.type === 'REMINDER') {
+      reminderRepo.remove(chosen.item.id);
+      emitDataChange('reminder', 'whatsapp');
+      return {
+        deletedCount: 1,
+        text: `🗑️ *Pengingat Cepat Dihapus:*\n• ${formatReminderLabel(chosen.item)}`,
+      };
+    }
+    stoppedPendingCount = outboundPendingRepo.acknowledgeByAlarmId(
+      chosen.item.id,
+      nowParts.dateTimeStr,
+      'OWNER'
+    ).length;
+    outboundAlarmRepo.remove(chosen.item.id);
+    emitDataChange('outbound', 'whatsapp');
+    const extra = stoppedPendingCount ? '\n_Pengingat berulang yang sedang berjalan juga ikut dihentikan._' : '';
+    return {
+      deletedCount: 1,
+      text: `🗑️ *Alarm Nomor Lain Dihapus:*\n• ${formatOutboundLabel(chosen.item)}${extra}`,
+    };
+  }
+
+  // 2. Detect explicit "semua" / "all" flag inside query
+  let effectiveDeleteAll = Boolean(deleteAll);
+  if (/^(?:semua|seluruh|all)\b/i.test(rawQuery)) {
+    effectiveDeleteAll = true;
+    rawQuery = rawQuery.replace(/^(?:semua|seluruh|all)\s*/i, '').trim();
+  } else if (/\b(?:semua|semuanya|seluruhnya|all)$/i.test(rawQuery)) {
+    effectiveDeleteAll = true;
+    rawQuery = rawQuery.replace(/\s*\b(?:semua|semuanya|seluruhnya|all)$/i, '').trim();
+  }
+
+  // 3. Extract time, date, weekday, daily hint from rawQuery if not already provided
+  let workingQuery = rawQuery;
+  let effectiveJam = jam ? normalizeJam(jam) : null;
+  if (!effectiveJam && workingQuery) {
+    const clk = extractClockFromDeleteQuery(workingQuery);
+    if (clk) {
+      effectiveJam = clk.jam;
+      workingQuery = workingQuery.replace(clk.matched, ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  let effectiveTanggal = tanggal ? normalizeDateStr(tanggal) : null;
+  if (!effectiveTanggal && workingQuery) {
+    const isoMatch = workingQuery.match(/\b(\d{4}-\d{1,2}-\d{1,2})\b/);
+    if (isoMatch && normalizeDateStr(isoMatch[1])) {
+      effectiveTanggal = normalizeDateStr(isoMatch[1]);
+      workingQuery = workingQuery.replace(isoMatch[0], ' ').replace(/\s+/g, ' ').trim();
+    } else if (/\blusa\b/i.test(workingQuery)) {
+      effectiveTanggal = shiftDateStr(nowParts.dateStr, 2);
+      workingQuery = workingQuery.replace(/\blusa\b/gi, ' ').replace(/\s+/g, ' ').trim();
+    } else if (/\bbesok\b/i.test(workingQuery)) {
+      effectiveTanggal = shiftDateStr(nowParts.dateStr, 1);
+      workingQuery = workingQuery.replace(/\bbesok\b/gi, ' ').replace(/\s+/g, ' ').trim();
+    } else if (/\bhari\s+ini\b/i.test(workingQuery)) {
+      effectiveTanggal = nowParts.dateStr;
+      workingQuery = workingQuery.replace(/\bhari\s+ini\b/gi, ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  let isHarian = false;
+  if (workingQuery && /\b(?:setiap\s+hari|tiap\s+hari|harian|daily)\b/i.test(workingQuery)) {
+    isHarian = true;
+    workingQuery = workingQuery.replace(/\b(?:setiap\s+hari|tiap\s+hari|harian|daily)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  let effectiveHari = hari ? normalizeHari(hari) : null;
+  if (!effectiveHari && workingQuery) {
+    const dayMatch = workingQuery.match(/\b(?:hari\s+)?(senin|selasa|rabu|kamis|jum'?at|sabtu|minggu|ahad)\b/i);
+    if (dayMatch) {
+      effectiveHari = normalizeHari(dayMatch[1]);
+      workingQuery = workingQuery.replace(dayMatch[0], ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  const contactFilter = resolveDeleteContactFilter(rawTarget);
+  const keywordTokens = tokenizeDeleteKeyword(workingQuery);
+
+  // 4. Special shortcut: "terakhir" / "terbaru" / "tadi" (delete latest active alarm in scope)
+  const isLatestShortcut =
+    !effectiveDeleteAll &&
+    !effectiveJam &&
+    !effectiveHari &&
+    !effectiveTanggal &&
+    !isHarian &&
+    keywordTokens.length === 1 &&
+    /^(?:terakhir|terbaru|barusan|tadi|last|latest)$/.test(keywordTokens[0]);
+
+  if (isLatestShortcut) {
+    const latestJadwal =
+      normScope === 'ALL' || normScope === 'JADWAL'
+        ? jadwalRepo.list({ aktif: 1 }).sort((a, b) => b.id - a.id)[0] || null
+        : null;
+    const latestReminder =
+      normScope === 'ALL' || normScope === 'REMINDER'
+        ? reminderRepo.list({ selesai: 0 }).sort((a, b) => b.id - a.id)[0] || null
+        : null;
+    const latestOutbound =
+      normScope === 'ALL' || normScope === 'OUTBOUND'
+        ? outboundAlarmRepo
+            .list({ aktif: 1 })
+            .filter((a) => matchesOutboundContact(a, contactFilter))
+            .sort((a, b) => b.id - a.id)[0] || null
+        : null;
+
+    const latestCandidates = [];
+    if (latestJadwal) latestCandidates.push({ type: 'JADWAL', item: latestJadwal });
+    if (latestReminder) latestCandidates.push({ type: 'REMINDER', item: latestReminder });
+    if (latestOutbound) latestCandidates.push({ type: 'OUTBOUND', item: latestOutbound });
+
+    if (!latestCandidates.length) {
+      return { deletedCount: 0, text: formatActiveAlarmsForDelete(normScope) };
+    }
+    if (latestCandidates.length === 1) {
+      const only = latestCandidates[0];
+      return deleteOwnerAlarms({
+        scope: only.type,
+        query: `#${only.item.id}`,
+        now,
+      });
+    }
+    const lines = latestCandidates.map((c) => {
+      if (c.type === 'JADWAL') return `• Jadwal Pribadi: ${formatJadwalLabel(c.item)} → \`/hj #${c.item.id}\``;
+      if (c.type === 'REMINDER') return `• Pengingat Cepat: ${formatReminderLabel(c.item)} → \`/hr #${c.item.id}\``;
+      return `• Alarm Nomor Lain: ${formatOutboundLabel(c.item)} → \`/hk #${c.item.id}\``;
+    });
+    return {
+      deletedCount: 0,
+      ambiguous: true,
+      text: `🗑️ *Ada beberapa kategori alarm aktif. Pilih alarm terakhir yang ingin dihapus:*\n\n${lines.join('\n')}`,
+    };
+  }
+
+  // 5. If no criteria at all and not deleteAll -> safely show active alarms list
+  const hasFilter =
+    Boolean(effectiveJam) ||
+    Boolean(effectiveHari) ||
+    Boolean(effectiveTanggal) ||
+    isHarian ||
+    Boolean(contactFilter) ||
+    keywordTokens.length > 0;
+
+  if (!hasFilter && !effectiveDeleteAll) {
+    return {
+      deletedCount: 0,
+      listed: true,
+      text: formatActiveAlarmsForDelete(normScope),
+    };
+  }
+
+  // 6. Match across active alarms in target scope
+  const collectMatches = (targetScope) => {
+    const matchedJadwal = [];
+    const matchedReminders = [];
+    const matchedOutbound = [];
+
+    if (targetScope === 'ALL' || targetScope === 'JADWAL') {
+      const allJadwal = jadwalRepo.list({ aktif: 1 });
+      for (const j of allJadwal) {
+        if (effectiveJam && j.jam !== effectiveJam) continue;
+        if (isHarian && String(j.hari || '').toLowerCase() !== 'setiap hari') continue;
+        if (effectiveHari) {
+          const jHari = String(j.hari || '').toLowerCase();
+          if (jHari !== effectiveHari.toLowerCase()) continue;
+        }
+        if (effectiveTanggal && !effectiveHari) {
+          const targetDay = getHariFromDateStr(effectiveTanggal).toLowerCase();
+          const sameDate = j.tanggal === effectiveTanggal;
+          const rutinSameDay = Number(j.is_rutin) === 1 && String(j.hari || '').toLowerCase() === targetDay;
+          if (!sameDate && !rutinSameDay) continue;
+        }
+        if (keywordTokens.length > 0) {
+          const hay = normalizeSearchStr(`${j.nama} ${j.hari || ''} ${j.tanggal || ''} ${j.jam}`);
+          if (!keywordTokens.every((t) => hay.includes(t))) continue;
+        }
+        matchedJadwal.push(j);
+      }
+    }
+
+    if (targetScope === 'ALL' || targetScope === 'REMINDER') {
+      const allRem = reminderRepo.list({ selesai: 0 });
+      for (const r of allRem) {
+        if (isHarian) continue;
+        const rDate = String(r.trigger_at || '').slice(0, 10);
+        const rJam = String(r.trigger_at || '').slice(11, 16);
+        const rHari = rDate ? getHariFromDateStr(rDate) : '';
+        if (effectiveJam && rJam !== effectiveJam) continue;
+        if (effectiveTanggal && rDate !== effectiveTanggal) continue;
+        if (effectiveHari && !effectiveTanggal && rHari.toLowerCase() !== effectiveHari.toLowerCase()) continue;
+        if (keywordTokens.length > 0) {
+          const hay = normalizeSearchStr(`${r.pesan} ${r.trigger_at} ${rHari}`);
+          if (!keywordTokens.every((t) => hay.includes(t))) continue;
+        }
+        matchedReminders.push(r);
+      }
+    }
+
+    if (targetScope === 'ALL' || targetScope === 'OUTBOUND') {
+      const allOut = outboundAlarmRepo.list({ aktif: 1 });
+      for (const a of allOut) {
+        if (!matchesOutboundContact(a, contactFilter)) continue;
+        if (effectiveJam && a.jam !== effectiveJam) continue;
+        if (isHarian && a.mode !== 'HARIAN') continue;
+        if (effectiveHari && !String(a.hari || '').toLowerCase().includes(effectiveHari.toLowerCase())) continue;
+        if (effectiveTanggal && a.tanggal !== effectiveTanggal) continue;
+        if (!matchesOutboundTokens(a, keywordTokens)) continue;
+        matchedOutbound.push(a);
+      }
+    }
+
+    return { matchedJadwal, matchedReminders, matchedOutbound };
+  };
+
+  let { matchedJadwal, matchedReminders, matchedOutbound } = collectMatches(normScope);
+  let totalMatches = matchedJadwal.length + matchedReminders.length + matchedOutbound.length;
+
+  // Natural-language fallback: if "hapus jadwal <x>" had 0 matches in jadwal and !deleteAll, check ALL
+  if (totalMatches === 0 && allowFallbackAll && !effectiveDeleteAll && normScope !== 'ALL' && !contactFilter) {
+    const fallback = collectMatches('ALL');
+    const fbTotal =
+      fallback.matchedJadwal.length + fallback.matchedReminders.length + fallback.matchedOutbound.length;
+    if (fbTotal > 0) {
+      matchedJadwal = fallback.matchedJadwal;
+      matchedReminders = fallback.matchedReminders;
+      matchedOutbound = fallback.matchedOutbound;
+      totalMatches = fbTotal;
+    }
+  }
+
+  // 7. If no scheduled alarms matched, check standalone active repeating queues (e.g. /kirim sekarang or active presensi)
+  if (totalMatches === 0) {
+    const stoppedOutboundPending = [];
+    const stoppedPresensiPending = [];
+
+    if (normScope === 'ALL' || normScope === 'OUTBOUND') {
+      const activePending = outboundPendingRepo.listActive();
+      const matchedPending = activePending.filter((p) => {
+        if (!matchesOutboundContact(p, contactFilter)) return false;
+        if (effectiveJam && p.jam_awal !== effectiveJam) return false;
+        if (keywordTokens.length > 0) {
+          const hay = normalizeSearchStr(`${p.target_nama} ${p.target_nomor} ${p.pesan} ${p.jam_awal}`);
+          if (!keywordTokens.every((tok) => hay.includes(tok) || (contactRepo.findByNameOrNumber(tok)?.nomor === p.target_nomor))) {
+            return false;
+          }
+        }
+        return true;
+      });
+      if (matchedPending.length && (matchedPending.length === 1 || effectiveDeleteAll || Boolean(contactFilter))) {
+        for (const p of matchedPending) {
+          const ack = outboundPendingRepo.acknowledgeById(p.id, nowParts.dateTimeStr, 'OWNER');
+          if (ack) stoppedOutboundPending.push(ack);
+        }
+        if (stoppedOutboundPending.length) emitDataChange('outbound', 'whatsapp');
+      }
+    }
+
+    if (!stoppedOutboundPending.length && (normScope === 'ALL' || normScope === 'JADWAL')) {
+      const activePresensi = presensiPendingRepo.listActive();
+      const matchedPres = activePresensi.filter((p) => {
+        if (effectiveJam && p.jam_awal !== effectiveJam) return false;
+        if (keywordTokens.length > 0) {
+          const hay = normalizeSearchStr(`${p.nama} ${p.jam_awal} ${p.tanggal}`);
+          if (!keywordTokens.every((t) => hay.includes(t))) return false;
+        }
+        return true;
+      });
+      if (matchedPres.length && (matchedPres.length === 1 || effectiveDeleteAll)) {
+        for (const p of matchedPres) {
+          const ack = presensiPendingRepo.acknowledgeById(p.id, nowParts.dateTimeStr);
+          if (ack) stoppedPresensiPending.push(ack);
+        }
+        if (stoppedPresensiPending.length) emitDataChange('jadwal', 'whatsapp');
+      }
+    }
+
+    if (stoppedOutboundPending.length || stoppedPresensiPending.length) {
+      const lines = [
+        ...stoppedOutboundPending.map((p) => `• *${p.target_nama}* (\`${p.target_nomor}\`) — "${p.pesan}"`),
+        ...stoppedPresensiPending.map((p) => `• *${p.nama}* (${p.jam_awal} WIB)`),
+      ];
+      return {
+        deletedCount: stoppedOutboundPending.length + stoppedPresensiPending.length,
+        text: `🛑 *Pengingat Berulang Aktif Dihentikan (${lines.length}):*\n${lines.join('\n')}`,
+      };
+    }
+
+    const descParts = [];
+    if (rawTarget) descParts.push(`ke ${rawTarget}`);
+    if (effectiveHari) descParts.push(effectiveHari);
+    if (effectiveTanggal) descParts.push(effectiveTanggal);
+    if (effectiveJam) descParts.push(`${effectiveJam} WIB`);
+    if (isHarian) descParts.push('Harian');
+    if (keywordTokens.length) descParts.push(keywordTokens.join(' '));
+    const desc = descParts.join(' ') || rawQuery || 'kriteria tersebut';
+    const listCmd = normScope === 'JADWAL' ? '/hj' : normScope === 'REMINDER' ? '/hr' : normScope === 'OUTBOUND' ? '/hk' : '/ha';
+    return {
+      deletedCount: 0,
+      text: `Tidak ditemukan alarm aktif yang cocok dengan *"${desc}"*.\nKetik \`${listCmd}\` untuk melihat daftar alarm aktif beserta ID-nya.`,
+    };
+  }
+
+  // 8. Detect single dual-recipient alarm pair (same jam & same message in jadwal + outbound)
+  const isDualPair =
+    matchedJadwal.length === 1 &&
+    matchedOutbound.length === 1 &&
+    matchedReminders.length === 0 &&
+    matchedJadwal[0].jam === matchedOutbound[0].jam &&
+    normalizeSearchStr(matchedJadwal[0].nama) === normalizeSearchStr(matchedOutbound[0].pesan);
+
+  // 9. Disambiguate safely when multiple distinct alarms match without explicit "semua"
+  if (totalMatches > 1 && !effectiveDeleteAll && !isDualPair) {
+    const sections = [];
+    if (matchedJadwal.length) {
+      sections.push(
+        `📅 *Jadwal / Alarm Pribadi (${matchedJadwal.length}):*\n` +
+          matchedJadwal.map((j) => `• ${formatJadwalLabel(j)}`).join('\n')
+      );
+    }
+    if (matchedReminders.length) {
+      sections.push(
+        `⏰ *Pengingat Cepat (${matchedReminders.length}):*\n` +
+          matchedReminders.map((r) => `• ${formatReminderLabel(r)}`).join('\n')
+      );
+    }
+    if (matchedOutbound.length) {
+      sections.push(
+        `📤 *Alarm Nomor Lain (${matchedOutbound.length}):*\n` +
+          matchedOutbound.map((a) => `• ${formatOutboundLabel(a)}`).join('\n')
+      );
+    }
+
+    const sampleCmd = matchedJadwal.length
+      ? `/hj #${matchedJadwal[0].id}`
+      : matchedReminders.length
+        ? `/hr #${matchedReminders[0].id}`
+        : `/hk #${matchedOutbound[0].id}`;
+    const allCmd =
+      normScope === 'JADWAL'
+        ? '/hj semua'
+        : normScope === 'REMINDER'
+          ? '/hr semua'
+          : normScope === 'OUTBOUND'
+            ? '/hk semua'
+            : '/ha semua';
+    const allCmdExample = rawQuery ? `${allCmd} ${rawQuery}` : allCmd;
+
+    return {
+      deletedCount: 0,
+      ambiguous: true,
+      text:
+        `🗑️ *Ditemukan ${totalMatches} alarm yang cocok:*\n\n${sections.join('\n\n')}\n\n` +
+        `_Sebutkan lebih spesifik (nama/jam), hapus pakai ID (misal \`${sampleCmd}\`), atau tambahkan \`semua\` (misal \`${allCmdExample}\` / "hapus semua alarm ...") untuk menghapus semuanya._`,
+    };
+  }
+
+  // 10. Execute deletion across matched records + stop linked active pending loops
+  const deletedLines = [];
+  let stoppedPendingTotal = 0;
+
+  if (matchedJadwal.length) {
+    for (const j of matchedJadwal) {
+      stoppedPendingTotal += presensiPendingRepo.acknowledgeByJadwalId(j.id, nowParts.dateTimeStr).length;
+      if (jadwalRepo.remove(j.id)) {
+        deletedLines.push(`• [Jadwal] ${formatJadwalLabel(j)}`);
+      }
+    }
+    emitDataChange('jadwal', 'whatsapp');
+  }
+
+  if (matchedReminders.length) {
+    for (const r of matchedReminders) {
+      if (reminderRepo.remove(r.id)) {
+        deletedLines.push(`• [Pengingat Cepat] ${formatReminderLabel(r)}`);
+      }
+    }
+    emitDataChange('reminder', 'whatsapp');
+  }
+
+  if (matchedOutbound.length) {
+    for (const a of matchedOutbound) {
+      stoppedPendingTotal += outboundPendingRepo.acknowledgeByAlarmId(
+        a.id,
+        nowParts.dateTimeStr,
+        'OWNER'
+      ).length;
+      if (outboundAlarmRepo.remove(a.id)) {
+        deletedLines.push(`• [Nomor Lain] ${formatOutboundLabel(a)}`);
+      }
+    }
+    emitDataChange('outbound', 'whatsapp');
+  }
+
+  // If user explicitly asked to delete ALL in scope, also stop any remaining standalone repeating queues
+  if (effectiveDeleteAll) {
+    if (normScope === 'ALL' || normScope === 'OUTBOUND') {
+      const extraPending = outboundPendingRepo.listActive().filter((p) => {
+        if (!matchesOutboundContact(p, contactFilter)) return false;
+        if (effectiveJam && p.jam_awal !== effectiveJam) return false;
+        if (keywordTokens.length > 0) {
+          const hay = normalizeSearchStr(`${p.target_nama} ${p.target_nomor} ${p.pesan} ${p.jam_awal}`);
+          return keywordTokens.every(
+            (tok) => hay.includes(tok) || contactRepo.findByNameOrNumber(tok)?.nomor === p.target_nomor
+          );
+        }
+        return true;
+      });
+      for (const p of extraPending) {
+        if (outboundPendingRepo.acknowledgeById(p.id, nowParts.dateTimeStr, 'OWNER')) {
+          stoppedPendingTotal += 1;
+        }
+      }
+      if (extraPending.length) emitDataChange('outbound', 'whatsapp');
+    }
+    if (normScope === 'ALL' || normScope === 'JADWAL') {
+      const extraPres = presensiPendingRepo.listActive().filter((p) => {
+        if (effectiveJam && p.jam_awal !== effectiveJam) return false;
+        if (keywordTokens.length > 0) {
+          const hay = normalizeSearchStr(`${p.nama} ${p.jam_awal} ${p.tanggal}`);
+          return keywordTokens.every((t) => hay.includes(t));
+        }
+        return true;
+      });
+      for (const p of extraPres) {
+        if (presensiPendingRepo.acknowledgeById(p.id, nowParts.dateTimeStr)) {
+          stoppedPendingTotal += 1;
+        }
+      }
+      if (extraPres.length) emitDataChange('jadwal', 'whatsapp');
+    }
+  }
+
+  const pendingNote =
+    stoppedPendingTotal > 0
+      ? `\n\n_🛑 ${stoppedPendingTotal} pengingat berulang yang sedang berjalan juga otomatis dihentikan._`
+      : '';
+
+  return {
+    deletedCount: deletedLines.length,
+    text: `🗑️ *${deletedLines.length} Alarm Berhasil Dihapus:*\n${deletedLines.join('\n')}${pendingNote}`,
+  };
+}
+
 function buildHelpText() {
   return [
     '⚡ *Daftar Perintah Cepat (0ms Instan)*',
@@ -146,6 +911,8 @@ function buildHelpText() {
     '📅 *Jadwal, Presensi & Snooze*',
     '• `/j` — Lihat jadwal hari ini',
     '• `/j <hari/YYYY-MM-DD> <HH:MM> <nama> [ring]`',
+    '• `/hj [kata kunci / jam / #id / semua]` — Hapus jadwal/alarm pribadi',
+    '• `/ha [kata kunci / jam / #id / semua]` — Hapus alarm (semua jenis)',
     '• `/ok` _(atau balas `ok`)_ — Hentikan pengingat presensi berulang (tiap 20m)',
     '• `/s <menit>` — Snooze pengingat terakhir',
     '• `/ring [detik]` — Tes dering keras HP (`ntfy` Urgent + `[ALARM-RING]`)',
@@ -156,6 +923,7 @@ function buildHelpText() {
     '• `/vip` atau `/vip <kontak/no> <on|off>` — Atur izin Mode Pacar VIP Terbatas',
     '• `/kirim` — Lihat daftar alarm ke nomor lain & antrean aktif',
     '• `/kirim <kontak/no> <sekarang|harian|hari|YYYY-MM-DD> [HH:MM] | <pesan> [| interval_m]` _(bisa lampirkan foto)_',
+    '• `/hk [kontak / pesan / #id / semua]` — Hapus jadwal alarm ke nomor lain',
     '• `/stopkirim [kontak/no]` — Hentikan pengingat berulang ke nomor lain',
     '• `/gambar <deskripsi>` — Generate gambar AI gratis',
     '• `/gambar ke <kontak/no> | <deskripsi> [| pesan]` — Generate gambar AI & kirim ke orang lain',
@@ -176,7 +944,7 @@ function buildHelpText() {
     '• `/rk [hari|minggu|bulan]` — Rekap keuangan & saldo',
     '',
     '🔥 *Produktivitas & Pengingat Cepat*',
-    '• `/r <30m|2j> <pesan>` — Pengingat instan (`/r` lihat daftar)',
+    '• `/r <30m|2j> <pesan>` — Pengingat instan (`/r` lihat daftar, `/hr` hapus)',
     '• `/h` — Lihat habit hari ini & streak',
     '• `/h + <nama>` — Tambah habit baru',
     '• `/h <kata kunci>` — Centang habit hari ini',
@@ -537,11 +1305,17 @@ export async function handleSlashCommand({
           };
         }
         const lines = today.map(
-          (j, i) => `${i + 1}. *${j.jam} WIB* — ${j.nama} _(${j.is_rutin ? 'Rutin' : 'Sekali'})_`
+          (j, i) => `${i + 1}. \`#${j.id}\` *${j.jam} WIB* — ${j.nama} _(${j.is_rutin ? 'Rutin' : 'Sekali'})_`
         );
         return {
-          text: `📅 *Jadwal Hari Ini (${nowParts.hari}, ${nowParts.dateStr}):*\n\n${lines.join('\n')}`,
+          text: `📅 *Jadwal Hari Ini (${nowParts.hari}, ${nowParts.dateStr}):*\n\n${lines.join('\n')}\n\n_Hapus cepat: \`/hj #id\` atau \`/hj <nama/jam>\`._`,
         };
+      }
+
+      const jDelSub = args.match(/^(?:hapus|del|delete)(?:\s+([\s\S]*))?$/i);
+      if (jDelSub) {
+        const res = deleteOwnerAlarms({ scope: 'JADWAL', query: (jDelSub[1] || '').trim(), now });
+        return { text: res.text };
       }
 
       const jMatch = args.match(/^(\S+)\s+(\d{1,2}[:.]\d{2})\s+([\s\S]+)$/);
@@ -626,6 +1400,34 @@ export async function handleSlashCommand({
       return {
         text: `✅ *Presensi Dikonfirmasi!*\nPengingat berulang untuk ${names} telah dihentikan.`,
       };
+    }
+
+    case 'hj':
+    case 'hapusjadwal':
+    case 'dj': {
+      const res = deleteOwnerAlarms({ scope: 'JADWAL', query: args, now });
+      return { text: res.text };
+    }
+
+    case 'ha':
+    case 'hapusalarm':
+    case 'da': {
+      const res = deleteOwnerAlarms({ scope: 'ALL', query: args, now });
+      return { text: res.text };
+    }
+
+    case 'hr':
+    case 'hapusreminder':
+    case 'dr': {
+      const res = deleteOwnerAlarms({ scope: 'REMINDER', query: args, now });
+      return { text: res.text };
+    }
+
+    case 'hk':
+    case 'hapuskirim':
+    case 'dk': {
+      const res = deleteOwnerAlarms({ scope: 'OUTBOUND', query: args, now });
+      return { text: res.text };
     }
 
     /* ==================== TUGAS & DEADLINE ==================== */
@@ -822,8 +1624,16 @@ export async function handleSlashCommand({
             text: '⏰ Tidak ada pengingat cepat aktif.\nPasang dengan `/r 30m angkat jemuran` atau `/r 2j bayar kos`.',
           };
         }
-        const lines = active.map((r, i) => `${i + 1}. *${r.pesan}* — ${r.trigger_at} WIB`);
-        return { text: `⏰ *Pengingat Cepat Aktif (${active.length}):*\n\n${lines.join('\n')}` };
+        const lines = active.map((r, i) => `${i + 1}. \`#${r.id}\` *${r.pesan}* — ${r.trigger_at} WIB`);
+        return {
+          text: `⏰ *Pengingat Cepat Aktif (${active.length}):*\n\n${lines.join('\n')}\n\n_Hapus cepat: \`/hr #id\` atau \`/hr <pesan>\`._`,
+        };
+      }
+
+      const rDelSub = args.match(/^(?:hapus|del|delete)(?:\s+([\s\S]*))?$/i);
+      if (rDelSub) {
+        const res = deleteOwnerAlarms({ scope: 'REMINDER', query: (rDelSub[1] || '').trim(), now });
+        return { text: res.text };
       }
 
       const rMatch = args.match(/^(\d{1,3})\s*(m|mnt|menit|j|jam)?\s+([\s\S]+)$/i);
@@ -1184,9 +1994,10 @@ export async function handleSlashCommand({
                 .map((a, i) => {
                   const when = a.mode === 'HARIAN' ? `Setiap Hari ${a.jam}` : a.mode === 'MINGGUAN' ? `Tiap ${a.hari} ${a.jam}` : `${a.tanggal} ${a.jam}`;
                   const rep = a.repeat_until_ok ? `ulang tiap ${a.interval_menit}m s/d OK` : '1x';
-                  return `${i + 1}. *${a.target_nama}* — ${when} WIB (${rep})\n    "${a.pesan}"`;
+                  return `${i + 1}. \`#${a.id}\` *${a.target_nama}* — ${when} WIB (${rep})\n    "${a.pesan}"`;
                 })
-                .join('\n')
+                .join('\n') +
+              '\n\n_Hapus jadwal: `/hk #id` atau `/hk <kontak/pesan>`._'
           );
         }
         if (!blocks.length) {
@@ -1199,6 +2010,12 @@ export async function handleSlashCommand({
           };
         }
         return { text: blocks.join('\n\n') };
+      }
+
+      const kDelSub = args.match(/^(?:hapus|del|delete)(?:\s+([\s\S]*))?$/i);
+      if (kDelSub && !args.includes('|')) {
+        const res = deleteOwnerAlarms({ scope: 'OUTBOUND', query: (kDelSub[1] || '').trim(), now });
+        return { text: res.text };
       }
 
       const parts = args.split('|').map((s) => s.trim());

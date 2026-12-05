@@ -58,7 +58,7 @@ import {
   generatePartnerRecommendation,
   synthesizeMemoryAnswer,
 } from './gemini.js';
-import { handleSlashCommand } from './commands.js';
+import { deleteOwnerAlarms, handleSlashCommand } from './commands.js';
 import { emitDataChange } from './events.js';
 import {
   getLastReminder,
@@ -771,12 +771,29 @@ export async function executeIntent({
 
       const lines = filtered.map((j, i) =>
         j.is_rutin
-          ? `${i + 1}. *${j.nama}* — Tiap ${j.hari} pukul ${j.jam} WIB`
-          : `${i + 1}. *${j.nama}* — ${j.hari}, ${j.tanggal} pukul ${j.jam} WIB`
+          ? `${i + 1}. \`#${j.id}\` *${j.nama}* — Tiap ${j.hari} pukul ${j.jam} WIB`
+          : `${i + 1}. \`#${j.id}\` *${j.nama}* — ${j.hari}, ${j.tanggal} pukul ${j.jam} WIB`
       );
       return {
-        text: `📅 *${headerLabel} (${filtered.length}):*\n\n${lines.join('\n')}`,
+        text: `📅 *${headerLabel} (${filtered.length}):*\n\n${lines.join('\n')}\n\n_Hapus cepat: \`/hj #id\` atau ketik "hapus alarm <nama/jam>"._`,
       };
+    }
+
+    case 'HAPUS_ALARM': {
+      const scopeRaw = String(payload.scope_alarm || 'ALL').toUpperCase();
+      const queryStr = String(payload.kata_kunci || payload.judul || '').trim();
+      const res = deleteOwnerAlarms({
+        scope: scopeRaw,
+        query: queryStr,
+        jam: payload.jam || null,
+        hari: payload.hari || null,
+        tanggal: payload.tanggal || null,
+        targetKontak: payload.target_kontak || '',
+        deleteAll: Boolean(payload.hapus_semua),
+        allowFallbackAll: scopeRaw === 'JADWAL' && !payload.hapus_semua,
+        now,
+      });
+      return { text: res.text };
     }
 
     case 'CARI_MEMORI': {
@@ -1381,7 +1398,9 @@ export async function executeIntent({
       }
 
       if (!stopped.length) {
-        return { text: '✅ Tidak ada alarm nomor lain yang sedang berulang aktif saat ini.' };
+        return {
+          text: '✅ Tidak ada alarm nomor lain yang sedang berulang aktif saat ini.\n_Untuk menghapus jadwal alarm ke nomor lain secara permanen, gunakan `/hk <kontak/pesan>` atau ketik "hapus alarm ke <kontak>"._',
+        };
       }
       emitDataChange('outbound', 'whatsapp');
       const lines = stopped.map((s) => `• *${s.target_nama}* (\`${s.target_nomor}\`) — ${s.pesan}`).join('\n');

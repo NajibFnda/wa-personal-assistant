@@ -2254,4 +2254,270 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
       }
     }
   });
+
+  it('18. Owner Alarm Deletion via WhatsApp Chat (/ha, /hj, /hr, /hk, Natural Language HAPUS_ALARM & Linked Pending Stop)', async () => {
+    const { handleSlashCommand } = await import('../src/services/commands.js');
+    const { tryLocalFastIntent } = await import('../src/services/gemini.js');
+    const { handleVipMessageInput } = await import('../src/services/whatsapp.js');
+    const {
+      contactRepo,
+      outboundAlarmRepo,
+      outboundPendingRepo,
+      presensiPendingRepo,
+      reminderRepo,
+    } = await import('../src/config/db.js');
+
+    const now = new Date('2026-12-05T09:00:00+07:00');
+
+    // Clean active alarms from earlier tests so assertions are 100% deterministic
+    for (const j of jadwalRepo.list()) jadwalRepo.remove(j.id);
+    for (const r of reminderRepo.list()) reminderRepo.remove(r.id);
+    for (const a of outboundAlarmRepo.list()) outboundAlarmRepo.remove(a.id);
+    presensiPendingRepo.acknowledgeAll('2026-12-05 09:00');
+    outboundPendingRepo.acknowledgeAll('2026-12-05 09:00', 'OWNER');
+
+    // Ensure saved contact "Pacar" exists
+    contactRepo.upsert({ nama: 'Pacar', nomor: '6281299988877', can_use_bot: 1 });
+
+    // Seed alarms across all 3 stores
+    const j1 = jadwalRepo.create({
+      nama: 'Presensi Sistem Terdistribusi',
+      hari: 'Selasa',
+      jam: '07:50',
+      is_rutin: 1,
+      aktif: 1,
+      repeat_until_ok: 1,
+    });
+    const j2 = jadwalRepo.create({
+      nama: 'Presensi Kecerdasan Buatan',
+      hari: 'Kamis',
+      jam: '08:30',
+      is_rutin: 1,
+      aktif: 1,
+      repeat_until_ok: 1,
+    });
+    const j3 = jadwalRepo.create({
+      nama: 'Minum Obat Malam',
+      tanggal: '2026-12-05',
+      jam: '21:00',
+      is_rutin: 0,
+      aktif: 1,
+      repeat_until_ok: 0,
+    });
+    // Active repeating presensi pending linked to j1
+    presensiPendingRepo.create({
+      jadwal_id: j1.id,
+      nama: j1.nama,
+      tanggal: '2026-12-05',
+      jam_awal: '07:50',
+      interval_menit: 20,
+      next_trigger_at: '2026-12-05 09:20',
+    });
+
+    const r1 = reminderRepo.create({ pesan: 'Angkat jemuran', trigger_at: '2026-12-05 10:30' });
+    const r2 = reminderRepo.create({ pesan: 'Matiin kompor', trigger_at: '2026-12-05 11:00' });
+
+    const o1 = outboundAlarmRepo.create({
+      target_nama: 'Pacar',
+      target_nomor: '6281299988877',
+      pesan: 'Bangun kuliah!',
+      mode: 'HARIAN',
+      jam: '06:00',
+      repeat_until_ok: 1,
+    });
+    const o2 = outboundAlarmRepo.create({
+      target_nama: 'Pacar',
+      target_nomor: '6281299988877',
+      pesan: 'Jangan lupa makan malam',
+      mode: 'HARIAN',
+      jam: '19:00',
+      repeat_until_ok: 1,
+    });
+    // Active repeating outbound pending linked to o1
+    outboundPendingRepo.create({
+      alarm_id: o1.id,
+      target_nama: o1.target_nama,
+      target_nomor: o1.target_nomor,
+      pesan: o1.pesan,
+      tanggal: '2026-12-05',
+      jam_awal: '06:00',
+      interval_menit: 10,
+      next_trigger_at: '2026-12-05 09:10',
+    });
+
+    // 1. /help includes new alarm deletion commands
+    const helpRes = await handleSlashCommand({ text: '/help', now });
+    assert.match(helpRes.text, /\/hj/);
+    assert.match(helpRes.text, /\/ha/);
+    assert.match(helpRes.text, /\/hr/);
+    assert.match(helpRes.text, /\/hk/);
+
+    // 2. Empty /ha lists all active alarms with IDs without deleting anything
+    const haList = await handleSlashCommand({ text: '/ha', now });
+    assert.match(haList.text, /Daftar Alarm Aktif/);
+    assert.match(haList.text, new RegExp(`#${j1.id}`));
+    assert.match(haList.text, new RegExp(`#${r1.id}`));
+    assert.match(haList.text, new RegExp(`#${o1.id}`));
+    assert.equal(jadwalRepo.list({ aktif: 1 }).length, 3);
+
+    // 3. Ambiguous match ("/hj presensi") safely disambiguates instead of deleting both
+    const ambig = await handleSlashCommand({ text: '/hj presensi', now });
+    assert.match(ambig.text, /Ditemukan 2 alarm yang cocok/);
+    assert.ok(jadwalRepo.getById(j1.id));
+    assert.ok(jadwalRepo.getById(j2.id));
+
+    // 4. Delete by specific day+time ("/hj selasa 07:50") deletes j1 AND auto-stops linked presensi_pending!
+    const delJ1 = await handleSlashCommand({ text: '/hj selasa 07:50', now });
+    assert.match(delJ1.text, /1 Alarm Berhasil Dihapus/);
+    assert.match(delJ1.text, /Presensi Sistem Terdistribusi/);
+    assert.match(delJ1.text, /otomatis dihentikan/i);
+    assert.equal(jadwalRepo.getById(j1.id), undefined);
+    assert.equal(presensiPendingRepo.listActive().length, 0, 'Linked presensi_pending must stop when jadwal is deleted');
+
+    // 5. Delete jadwal by #ID via subcommand "/j hapus #<id>"
+    const delJ2 = await handleSlashCommand({ text: `/j hapus #${j2.id}`, now });
+    assert.match(delJ2.text, /Jadwal \/ Alarm Dihapus/);
+    assert.equal(jadwalRepo.getById(j2.id), undefined);
+
+    // 6. Natural language fast-path: "hapus alarm buat minum obat" MUST NOT mistake "minum" as outbound contact!
+    const natSelf = tryLocalFastIntent({ text: 'hapus alarm buat minum obat', hasMedia: false, now });
+    assert.equal(natSelf?.intent, 'HAPUS_ALARM');
+    assert.equal(natSelf?.payload?.scope_alarm, 'ALL');
+    assert.equal(natSelf?.payload?.target_kontak, undefined);
+    assert.equal(natSelf?.payload?.kata_kunci, 'minum obat');
+    const execSelf = await executeIntent({ result: natSelf, rawText: 'hapus alarm buat minum obat', now });
+    assert.match(execSelf.text, /1 Alarm Berhasil Dihapus/);
+    assert.equal(jadwalRepo.getById(j3.id), undefined);
+
+    // 7. Quick reminder deletion via natural language + slash command (/hr)
+    const natRem = tryLocalFastIntent({ text: 'hapus pengingat angkat jemuran', hasMedia: false, now });
+    assert.equal(natRem?.intent, 'HAPUS_ALARM');
+    const execRem = await executeIntent({ result: natRem, rawText: 'hapus pengingat angkat jemuran', now });
+    assert.match(execRem.text, /Angkat jemuran/);
+    assert.equal(reminderRepo.getById(r1.id), undefined);
+
+    const delR2 = await handleSlashCommand({ text: '/hr terakhir', now });
+    assert.match(delR2.text, /Matiin kompor/);
+    assert.equal(reminderRepo.getById(r2.id), undefined);
+
+    // 8. Outbound alarm deletion via natural language ("hapus alarm ke pacar jam 6 pagi") deletes o1 AND auto-stops linked outbound_pending!
+    const natOut = tryLocalFastIntent({ text: 'hapus alarm ke pacar jam 6 pagi', hasMedia: false, now });
+    assert.equal(natOut?.intent, 'HAPUS_ALARM');
+    assert.equal(natOut?.payload?.scope_alarm, 'OUTBOUND');
+    assert.equal(natOut?.payload?.target_kontak, 'pacar');
+    assert.equal(natOut?.payload?.jam, '06:00');
+    const execOut = await executeIntent({ result: natOut, rawText: 'hapus alarm ke pacar jam 6 pagi', now });
+    assert.match(execOut.text, /Bangun kuliah!/);
+    assert.match(execOut.text, /otomatis dihentikan/i);
+    assert.equal(outboundAlarmRepo.getById(o1.id), undefined);
+    assert.equal(outboundPendingRepo.listActive().length, 0, 'Linked outbound_pending must stop when outbound alarm is deleted');
+
+    // 9. Delete remaining outbound alarm via /hk subcommand "/kirim hapus pacar"
+    const delO2 = await handleSlashCommand({ text: '/kirim hapus pacar', now });
+    assert.match(delO2.text, /Jangan lupa makan malam/);
+    assert.equal(outboundAlarmRepo.getById(o2.id), undefined);
+
+    // 10. Dual-recipient alarm pair ("Steril soflens" at 20:00 in both jadwal & outbound) deleted together cleanly
+    const dualJ = jadwalRepo.create({
+      nama: 'Steril soflens',
+      tanggal: '2026-12-05',
+      jam: '20:00',
+      is_rutin: 0,
+      aktif: 1,
+    });
+    const dualO = outboundAlarmRepo.create({
+      target_nama: 'Pacar',
+      target_nomor: '6281299988877',
+      pesan: 'Steril soflens',
+      mode: 'SEKALI',
+      tanggal: '2026-12-05',
+      jam: '20:00',
+      repeat_until_ok: 0,
+    });
+    const delDual = await handleSlashCommand({ text: '/ha steril soflens', now });
+    assert.match(delDual.text, /2 Alarm Berhasil Dihapus/);
+    assert.equal(jadwalRepo.getById(dualJ.id), undefined);
+    assert.equal(outboundAlarmRepo.getById(dualO.id), undefined);
+
+    // 11. Explicit "hapus semua jadwal" deletes only jadwal without touching quick_reminders
+    const bulkJ1 = jadwalRepo.create({ nama: 'Alarm Pagi 1', hari: 'Senin', jam: '05:00', is_rutin: 1 });
+    const bulkJ2 = jadwalRepo.create({ nama: 'Alarm Pagi 2', hari: 'Selasa', jam: '05:30', is_rutin: 1 });
+    const keepRem = reminderRepo.create({ pesan: 'Tetap ada', trigger_at: '2026-12-05 15:00' });
+    const natBulk = tryLocalFastIntent({ text: 'hapus semua jadwal', hasMedia: false, now });
+    assert.equal(natBulk?.intent, 'HAPUS_ALARM');
+    assert.equal(natBulk?.payload?.scope_alarm, 'JADWAL');
+    assert.equal(natBulk?.payload?.hapus_semua, true);
+    const execBulk = await executeIntent({ result: natBulk, rawText: 'hapus semua jadwal', now });
+    assert.match(execBulk.text, /2 Alarm Berhasil Dihapus/);
+    assert.equal(jadwalRepo.getById(bulkJ1.id), undefined);
+    assert.equal(jadwalRepo.getById(bulkJ2.id), undefined);
+    assert.ok(reminderRepo.getById(keepRem.id), 'hapus semua jadwal must NOT delete quick_reminders');
+    reminderRepo.remove(keepRem.id);
+
+    // 12. Safety checks on fast-path distinctions
+    // "matikan alarm jam 06:00" -> HAPUS_ALARM (NOT STOP_ALARM_ORANG!)
+    const matikanSelf = tryLocalFastIntent({ text: 'matikan alarm jam 06:00', hasMedia: false, now });
+    assert.equal(matikanSelf?.intent, 'HAPUS_ALARM');
+    assert.equal(matikanSelf?.payload?.jam, '06:00');
+    // "stop alarm ke pacar" -> remains STOP_ALARM_ORANG
+    const stopOut = tryLocalFastIntent({ text: 'stop alarm ke pacar', hasMedia: false, now });
+    assert.equal(stopOut?.intent, 'STOP_ALARM_ORANG');
+    assert.equal(stopOut?.payload?.target_kontak, 'pacar');
+    // Bare "hapus alarm" lists safely instead of deleting
+    const bareDel = tryLocalFastIntent({ text: 'hapus alarm', hasMedia: false, now });
+    assert.equal(bareDel?.intent, 'HAPUS_ALARM');
+    assert.equal(bareDel?.payload?.hapus_semua, false);
+    // "hapus tugas kriptografi" MUST NOT be hijacked as HAPUS_ALARM
+    assert.equal(tryLocalFastIntent({ text: 'hapus tugas kriptografi', hasMedia: false, now }), null);
+    // Conversational deletion phrasing MUST NOT be hijacked as TAMBAH_JADWAL
+    assert.notEqual(
+      tryLocalFastIntent({ text: 'alarm jam 8 besok hapus aja dong', hasMedia: false, now })?.intent,
+      'TAMBAH_JADWAL'
+    );
+
+    // 13. Web API DELETE /api/jadwal/:id & /api/outbound/:id also stop linked active repeating queues
+    const apiJ = jadwalRepo.create({ nama: 'Presensi Web Del', hari: 'Jumat', jam: '09:00', is_rutin: 1, repeat_until_ok: 1 });
+    presensiPendingRepo.create({
+      jadwal_id: apiJ.id,
+      nama: apiJ.nama,
+      tanggal: '2026-12-05',
+      jam_awal: '09:00',
+      interval_menit: 20,
+      next_trigger_at: '2026-12-05 09:20',
+    });
+    const apiDelJ = await fetch(`${baseUrl}/api/jadwal/${apiJ.id}`, { method: 'DELETE' });
+    assert.equal(apiDelJ.status, 200);
+    assert.equal((await apiDelJ.json()).stoppedPending, 1);
+    assert.equal(presensiPendingRepo.listActive().length, 0);
+
+    const apiO = outboundAlarmRepo.create({
+      target_nama: 'Pacar',
+      target_nomor: '6281299988877',
+      pesan: 'Outbound Web Del',
+      mode: 'HARIAN',
+      jam: '09:15',
+      repeat_until_ok: 1,
+    });
+    outboundPendingRepo.create({
+      alarm_id: apiO.id,
+      target_nama: apiO.target_nama,
+      target_nomor: apiO.target_nomor,
+      pesan: apiO.pesan,
+      tanggal: '2026-12-05',
+      jam_awal: '09:15',
+      interval_menit: 10,
+      next_trigger_at: '2026-12-05 09:25',
+    });
+    const apiDelO = await fetch(`${baseUrl}/api/outbound/${apiO.id}`, { method: 'DELETE' });
+    assert.equal(apiDelO.status, 200);
+    assert.equal((await apiDelO.json()).stoppedPending, 1);
+    assert.equal(outboundPendingRepo.listActive().length, 0);
+
+    // 14. VIP Zero-Leak guard: owner alarm deletion slash commands remain strictly blocked for VIP users
+    const vipKey = { remoteJid: '6281299988877@s.whatsapp.net', fromMe: false };
+    for (const ownerDelCmd of ['/ha', '/hj', '/hr', '/hk', '/hapusalarm']) {
+      const vipRes = await handleVipMessageInput({ msgKey: vipKey, text: ownerDelCmd, now });
+      assert.match(vipRes.text, /khusus untuk pemilik bot/i, `VIP must be blocked from ${ownerDelCmd}`);
+    }
+  });
 });

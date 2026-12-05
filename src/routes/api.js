@@ -806,9 +806,12 @@ router.patch('/jadwal/:id', (req, res) => {
 });
 
 router.delete('/jadwal/:id', (req, res) => {
-  const deleted = jadwalRepo.remove(req.params.id);
-  if (!deleted) return res.status(404).json({ error: 'Jadwal tidak ditemukan.' });
-  return res.json({ ok: true });
+  const existing = jadwalRepo.getById(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'Jadwal tidak ditemukan.' });
+  const stoppedPending = presensiPendingRepo.acknowledgeByJadwalId(existing.id, getWibParts().dateTimeStr).length;
+  jadwalRepo.remove(existing.id);
+  emitDataChange('jadwal', 'api');
+  return res.json({ ok: true, stoppedPending });
 });
 
 /* ==================== MODUL 2: TUGAS ==================== */
@@ -1638,10 +1641,16 @@ router.post('/ai/generate-image', async (req, res) => {
 });
 
 router.delete('/outbound/:id', (req, res) => {
-  const deleted = outboundAlarmRepo.remove(req.params.id);
-  if (!deleted) return res.status(404).json({ error: 'Alarm nomor lain tidak ditemukan.' });
+  const existing = outboundAlarmRepo.getById(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'Alarm nomor lain tidak ditemukan.' });
+  const stoppedPending = outboundPendingRepo.acknowledgeByAlarmId(
+    existing.id,
+    getWibParts().dateTimeStr,
+    'OWNER'
+  ).length;
+  outboundAlarmRepo.remove(existing.id);
   emitDataChange('outbound', 'api');
-  return res.json({ ok: true });
+  return res.json({ ok: true, stoppedPending });
 });
 
 router.post('/outbound/stop', (req, res) => {

@@ -1487,7 +1487,7 @@ function renderJadwal() {
       (j) => `
     <tr>
       <td>
-        <strong>${escapeHtml(j.nama)}</strong>
+        <strong>${escapeHtml(j.nama)}</strong> <span class="mono text-xs muted">#${j.id}</span>
         ${
           Number(j.repeat_until_ok) === 1 && !/\(Snooze\)/i.test(j.nama || '')
             ? `<div class="text-xs muted" style="margin-top:3px;">Presensi • Ulang tiap ${Number(j.repeat_interval_min) || 20}m sampai balas OK${Number(j.ring_loud) === 1 ? ' • Dering Keras' : ''}</div>`
@@ -1724,7 +1724,7 @@ function renderOutboundAlarms() {
       return `
       <tr>
         <td>
-          <strong>${escapeHtml(a.target_nama)}</strong>
+          <strong>${escapeHtml(a.target_nama)}</strong> <span class="mono text-xs muted">#${a.id}</span>
           <div class="text-xs muted mono">${escapeHtml(a.target_nomor)}</div>
           ${
             a.created_by && a.created_by !== 'OWNER'
@@ -3219,7 +3219,7 @@ function renderReminders(list) {
   if (!wrap) return;
   if (!hasSnapshotChanged('reminders', list)) return;
   if (!list || !list.length) {
-    wrap.innerHTML = '<div class="text-xs muted">Belum ada pengingat cepat aktif. Bisa juga lewat WA: <code>/r 30m angkat jemuran</code>.</div>';
+    wrap.innerHTML = '<div class="text-xs muted">Belum ada pengingat cepat aktif. Bisa lewat WA: <code>/r 30m angkat jemuran</code> atau hapus dengan <code>/hr</code>.</div>';
     return;
   }
   wrap.innerHTML = list
@@ -3227,7 +3227,7 @@ function renderReminders(list) {
       (r) => `
       <div class="mini-item">
         <div>
-          <div class="fw-600 text-sm">${escapeHtml(r.pesan)}${Number(r.ring_loud) === 1 ? ' <span class="pill pill-amber" style="margin-left:4px;">Dering Keras</span>' : ''}</div>
+          <div class="fw-600 text-sm">${escapeHtml(r.pesan)} <span class="mono text-xs muted">#${r.id}</span>${Number(r.ring_loud) === 1 ? ' <span class="pill pill-amber" style="margin-left:4px;">Dering Keras</span>' : ''}</div>
           <div class="text-xs muted mono">${escapeHtml(r.trigger_at)} WIB</div>
         </div>
         <button class="icon-btn danger" type="button" data-del-rem="${r.id}" title="Hapus Pengingat" aria-label="Hapus Pengingat">
@@ -5066,7 +5066,7 @@ function connectLiveEvents() {
 
       if (payload.source === 'whatsapp') {
         const labels = {
-          jadwal: 'Jadwal baru masuk dari WhatsApp.',
+          jadwal: 'Jadwal diperbarui dari WhatsApp.',
           outbound: 'Alarm ke nomor lain diperbarui dari WhatsApp.',
           tugas: 'Tugas diperbarui dari WhatsApp.',
           catatan: 'Catatan kuliah/ide baru masuk dari WhatsApp.',
@@ -5076,9 +5076,9 @@ function connectLiveEvents() {
           pengeluaran: 'Transaksi keuangan baru masuk dari WhatsApp.',
           habits: 'Habit harian diperbarui dari WhatsApp.',
           focus: 'Status Focus Timer diperbarui dari WhatsApp.',
-          reminder: 'Pengingat cepat baru masuk dari WhatsApp.',
+          reminder: 'Pengingat cepat diperbarui dari WhatsApp.',
         };
-        toast(labels[mod] || 'Data baru masuk dari WhatsApp.', 'success');
+        toast(labels[mod] || 'Data diperbarui dari WhatsApp.', 'success');
       }
     } catch {
       refreshAll();

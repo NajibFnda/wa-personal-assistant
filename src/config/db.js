@@ -967,6 +967,19 @@ export const presensiPendingRepo = {
     return this.getById(id);
   },
 
+  acknowledgeByJadwalId(jadwalId, ackAt = getWibParts().dateTimeStr) {
+    const id = Number(jadwalId);
+    if (!Number.isFinite(id) || id <= 0) return [];
+    const active = db
+      .prepare('SELECT * FROM presensi_pending WHERE jadwal_id = ? AND acknowledged = 0 ORDER BY id ASC')
+      .all(id);
+    if (!active.length) return [];
+    db.prepare(
+      'UPDATE presensi_pending SET acknowledged = 1, acknowledged_at = ? WHERE jadwal_id = ? AND acknowledged = 0'
+    ).run(String(ackAt || ''), id);
+    return active;
+  },
+
   acknowledgeAll(ackAt = getWibParts().dateTimeStr) {
     const active = this.listActive();
     if (!active.length) return [];
@@ -2704,6 +2717,19 @@ export const outboundPendingRepo = {
       Number(id)
     );
     return this.getById(id);
+  },
+
+  acknowledgeByAlarmId(alarmId, ackAt = getWibParts().dateTimeStr, ackBy = 'OWNER') {
+    const id = Number(alarmId);
+    if (!Number.isFinite(id) || id <= 0) return [];
+    const active = db
+      .prepare('SELECT * FROM outbound_pending WHERE alarm_id = ? AND acknowledged = 0 ORDER BY id ASC')
+      .all(id);
+    if (!active.length) return [];
+    db.prepare(
+      'UPDATE outbound_pending SET acknowledged = 1, acknowledged_by = ?, acknowledged_at = ? WHERE alarm_id = ? AND acknowledged = 0'
+    ).run(String(ackBy || 'OWNER'), String(ackAt || ''), id);
+    return active;
   },
 
   acknowledgeByPhone(nomor, ackAt = getWibParts().dateTimeStr, ackBy = 'TARGET') {

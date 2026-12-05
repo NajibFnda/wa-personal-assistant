@@ -534,21 +534,173 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
     }
   }
 
-  // 2B. Stop outbound alarm ("stop alarm ke pacar", "matikan pengingat ke 08123456789", "hentikan alarm orang lain")
+  // 2B. Stop active repeating outbound alarm ("stop alarm ke pacar", "matikan pengingat ke 08123456789", "hentikan alarm orang lain")
   const stopOutboundMatch = clean.match(
-    /^(?:tolong\s+)?(?:stop|hentikan|matikan|batal(?:kan)?)\s+(?:semua\s+)?(?:alarm|pengingat)(?:\s+(?:ke|untuk|buat))?\s+(.+)$/i
+    /^(?:tolong\s+)?(?:stop|hentikan|matikan)\s+(?:semua\s+)?(?:alarm|pengingat)\s+(?:(?:berulang|aktif)\s+)?(?:(?:ke|untuk|buat)\s+(.+)|(orang\s+lain|nomor\s+lain))$/i
   );
   if (stopOutboundMatch && !/\b(fokus|focus|pomodoro|presensi)\b/i.test(clean)) {
-    const rawTarget = stopOutboundMatch[1]
-      .replace(/\b(orang\s+lain|nomor\s+lain|semua)\b/gi, '')
+    const rawStopTarget = (stopOutboundMatch[1] || stopOutboundMatch[2] || '').trim();
+    const firstWord = rawStopTarget.split(/\s+/)[0] || '';
+    const isExplicitRecipient =
+      Boolean(stopOutboundMatch[2]) ||
+      /\bke\s+/i.test(clean) ||
+      /^(?:pacar\w*|doi|dia|ayang|sayang)$/i.test(firstWord) ||
+      Boolean(normalizeWaPhone(firstWord)) ||
+      (() => {
+        try {
+          return Boolean(contactRepo.findByNameOrNumber(firstWord));
+        } catch {
+          return false;
+        }
+      })();
+    if (isExplicitRecipient) {
+      const rawTarget = rawStopTarget
+        .replace(/\b(orang\s+lain|nomor\s+lain|semua)\b/gi, '')
+        .trim();
+      return {
+        intent: 'STOP_ALARM_ORANG',
+        reply_message: 'Siap, menghentikan alarm ke nomor tujuan...',
+        payload: {
+          target_kontak: rawTarget || 'SEMUA',
+          kata_kunci: rawTarget || 'SEMUA',
+          isi_catatan: '',
+        },
+      };
+    }
+  }
+
+  // 2B2. Delete personal schedule, quick reminder, or outbound alarm ("hapus alarm bangun pagi", "hapus jadwal selasa 07:50", "hapus alarm ke pacar jam 6 pagi", "hapus semua jadwal")
+  const deleteAlarmMatch = clean.match(
+    /^(?:tolong\s+)?(?:hapus(?:kan|in)?|delete|del|buang|hilang(?:kan|in)?|batal(?:kan|in)?|cancel|copot|cabut|matikan|nonaktif(?:kan|in)?)\s+(?:(semua|seluruh|all)\s+)?(jadwal(?:\s+(?:kuliah|presensi|kirim))?|alarm(?:\s+(?:pribadi|biasa|keras|rutin|harian|orang\s+lain|nomor\s+lain|kirim))?|pengingat(?:\s+(?:cepat|presensi|rutin|orang\s+lain|nomor\s+lain))?|reminder(?:\s+cepat)?|presensi)(?:\s+([\s\S]+))?$/i
+  );
+  if (deleteAlarmMatch && !/\b(fokus|focus|pomodoro)\b/i.test(clean)) {
+    let deleteAll = Boolean(deleteAlarmMatch[1]);
+    const nounRaw = (deleteAlarmMatch[2] || '').toLowerCase();
+    let rest = (deleteAlarmMatch[3] || '').trim();
+
+    if (/^(?:semua|seluruh|all)\b/i.test(rest)) {
+      deleteAll = true;
+      rest = rest.replace(/^(?:semua|seluruh|all)\s*/i, '').trim();
+    } else if (/\b(?:semua|semuanya|seluruhnya|all)$/i.test(rest)) {
+      deleteAll = true;
+      rest = rest.replace(/\s*\b(?:semua|semuanya|seluruhnya|all)$/i, '').trim();
+    }
+
+    rest = rest
+      .replace(/^(?:yang\s+)+/i, '')
+      .replace(/\s+(?:dong|ya|yah|please|pls)$/i, '')
       .trim();
+
+    let scopeAlarm = 'ALL';
+    if (/(?:orang\s+lain|nomor\s+lain|kirim)/i.test(nounRaw)) {
+      scopeAlarm = 'OUTBOUND';
+    } else if (/(?:pengingat\s+cepat|reminder\s+cepat)/i.test(nounRaw)) {
+      scopeAlarm = 'REMINDER';
+    } else if (/^(?:jadwal|presensi)/i.test(nounRaw)) {
+      scopeAlarm = 'JADWAL';
+    }
+
+    // Detect explicit outbound recipient ("ke pacar", "ke 0812...", "untuk/buat <kontak/pacar/nomor>")
+    let targetKontak = '';
+    const recipientMatch = rest.match(
+      /^(?:(ke|untuk|buat)\s+)([+\d][\d\-]{7,16}|[a-zA-Z][a-zA-Z0-9._-]{1,24})\b([\s\S]*)$/i
+    );
+    if (recipientMatch) {
+      const prep = recipientMatch[1].toLowerCase();
+      const cand = recipientMatch[2].trim();
+      const tail = (recipientMatch[3] || '').trim();
+      const isKnownRecipient =
+        prep === 'ke' ||
+        /^(?:pacar\w*|doi|dia|ayang|sayang)$/i.test(cand) ||
+        Boolean(normalizeWaPhone(cand)) ||
+        (() => {
+          try {
+            return Boolean(contactRepo.findByNameOrNumber(cand));
+          } catch {
+            return false;
+          }
+        })();
+      if (isKnownRecipient) {
+        targetKontak = cand;
+        scopeAlarm = 'OUTBOUND';
+        rest = tail;
+      } else {
+        // Purpose preposition like "buat minum obat" / "untuk angkat jemuran"
+        rest = `${cand}${tail ? ` ${tail}` : ''}`.trim();
+      }
+    }
+
+    // Extract optional clock time ("jam 6 pagi", "jam 8 malam", "07:50")
+    let extractedJam = null;
+    const delClockPrefix = rest.match(
+      /(?:(pagi|siang|sore|malam|malem|subuh|dini\s+hari)\s+(?:ini\s+)?)?\b(?:jam|pukul|pkl)\s*(\d{1,2})(?:[:.](\d{2}))?(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari|wib))?\b/i
+    );
+    const delClockBare = !delClockPrefix
+      ? rest.match(/\b(\d{1,2})[:.](\d{2})(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari|wib))?\b/i)
+      : null;
+
+    if (delClockPrefix) {
+      let hour = Number(delClockPrefix[2]);
+      const min = delClockPrefix[3] !== undefined ? Number(delClockPrefix[3]) : 0;
+      let period = (delClockPrefix[4] || delClockPrefix[1] || '').toLowerCase().trim();
+      if (period === 'wib') period = '';
+      if (period === 'malem') period = 'malam';
+      if (period === 'subuh') period = 'pagi';
+      if (Number.isInteger(hour) && hour >= 0 && hour <= 23 && Number.isInteger(min) && min >= 0 && min <= 59) {
+        if (period === 'siang' && hour >= 1 && hour <= 5) hour += 12;
+        else if (period === 'sore' && hour >= 1 && hour <= 7) hour += 12;
+        else if (period === 'malam') hour = hour === 12 ? 0 : hour <= 11 ? hour + 12 : hour;
+        else if ((period === 'pagi' || period === 'dini hari') && hour === 12) hour = 0;
+        extractedJam = `${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+        rest = rest.replace(delClockPrefix[0], ' ').replace(/\s+/g, ' ').trim();
+      }
+    } else if (delClockBare) {
+      let hour = Number(delClockBare[1]);
+      const min = Number(delClockBare[2]);
+      let period = (delClockBare[3] || '').toLowerCase().trim();
+      if (period === 'wib') period = '';
+      if (period === 'malem') period = 'malam';
+      if (period === 'subuh') period = 'pagi';
+      if (Number.isInteger(hour) && hour >= 0 && hour <= 23 && Number.isInteger(min) && min >= 0 && min <= 59) {
+        if (period === 'siang' && hour >= 1 && hour <= 5) hour += 12;
+        else if (period === 'sore' && hour >= 1 && hour <= 7) hour += 12;
+        else if (period === 'malam') hour = hour === 12 ? 0 : hour <= 11 ? hour + 12 : hour;
+        else if ((period === 'pagi' || period === 'dini hari') && hour === 12) hour = 0;
+        extractedJam = `${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+        rest = rest.replace(delClockBare[0], ' ').replace(/\s+/g, ' ').trim();
+      }
+    }
+
+    // Extract optional relative/ISO date or weekday
+    let extractedHari = null;
+    let extractedTanggal = null;
+    const relDate = resolveRelativeIndonesianDate(rest, now);
+    if (relDate) {
+      if (relDate.hari && !/\b(besok|depan)\b/i.test(relDate.matchedText)) {
+        extractedHari = relDate.hari;
+      } else {
+        extractedTanggal = relDate.dateStr;
+      }
+      rest = rest.replace(relDate.matchedText, ' ').replace(/\s+/g, ' ').trim();
+    }
+
+    rest = rest
+      .replace(/^(?:yang|di|pada|untuk|buat)(?:\s+|$)/i, '')
+      .replace(/^["“'‘]+|["”'’]+$/g, '')
+      .trim();
+
     return {
-      intent: 'STOP_ALARM_ORANG',
-      reply_message: 'Siap, menghentikan alarm ke nomor tujuan...',
+      intent: 'HAPUS_ALARM',
+      reply_message: 'Siap, memproses penghapusan alarm...',
       payload: {
-        target_kontak: rawTarget || 'SEMUA',
-        kata_kunci: rawTarget || 'SEMUA',
-        isi_catatan: '',
+        kata_kunci: rest,
+        judul: rest,
+        jam: extractedJam || undefined,
+        hari: extractedHari || undefined,
+        tanggal: extractedTanggal || undefined,
+        target_kontak: targetKontak || undefined,
+        scope_alarm: scopeAlarm,
+        hapus_semua: deleteAll,
       },
     };
   }
@@ -1008,7 +1160,7 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
   if (
     !looksLikeOutboundOrComplex &&
     /\b(ingetin|ingatkan|jadwal|presensi|absen|alarm|telpon|telepon|bangunin)\b/i.test(clean) &&
-    !/\b(tunda|snooze|(?:menit|mnt|jam)\s+lagi)\b/i.test(clean)
+    !/\b(tunda|snooze|(?:menit|mnt|jam)\s+lagi|hapus\w*|delete|buang|hilang\w*|batal\w*|cancel|nonaktif\w*)\b/i.test(clean)
   ) {
     const clockMatch = clean.match(
       /(?:(pagi|siang|sore|malam|malem|subuh|dini\s+hari)\s+(?:ini\s+)?)?\b(?:jam|pukul|pkl)\s*(\d{1,2})(?:[:.](\d{2}))?(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari))?\b/i
@@ -1260,6 +1412,7 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
 export const INTENTS = [
   'TAMBAH_JADWAL',
   'CEK_JADWAL',
+  'HAPUS_ALARM',
   'SNOOZE_JADWAL',
   'TAMBAH_REMINDER',
   'KIRIM_ALARM_ORANG',
@@ -1324,7 +1477,16 @@ const RESPONSE_SCHEMA = {
         },
         target_kontak: {
           type: Type.STRING,
-          description: 'Nama kontak alias (misal "Pacar") atau nomor WA tujuan (misal "08123456789") khusus KIRIM_ALARM_ORANG / STOP_ALARM_ORANG / SIMPAN_KONTAK.',
+          description: 'Nama kontak alias (misal "Pacar") atau nomor WA tujuan (misal "08123456789") khusus KIRIM_ALARM_ORANG / STOP_ALARM_ORANG / HAPUS_ALARM / SIMPAN_KONTAK.',
+        },
+        scope_alarm: {
+          type: Type.STRING,
+          enum: ['ALL', 'JADWAL', 'REMINDER', 'OUTBOUND'],
+          description: 'Cakupan penghapusan khusus HAPUS_ALARM: JADWAL (jadwal/alarm pribadi), REMINDER (pengingat cepat), OUTBOUND (alarm ke nomor lain), atau ALL (semua jenis).',
+        },
+        hapus_semua: {
+          type: Type.BOOLEAN,
+          description: 'true HANYA jika pengguna secara eksplisit meminta menghapus SEMUA alarm/jadwal yang cocok pada intent HAPUS_ALARM.',
         },
         also_notify_owner: {
           type: Type.BOOLEAN,
@@ -1483,7 +1645,9 @@ FORMAT OUTPUT JSON WAJIB (hanya keluarkan 1 objek JSON valid tanpa teks tambahan
     "is_rutin": true/false,
     "is_presensi": true/false (true HANYA untuk jadwal presensi/absen/kuliah/kelas/praktikum/KRS; false untuk alarm biasa/pengingat kegiatan umum),
     "ring_loud": true/false (true jika pengguna meminta ring/dering keras/telpon/call/alarm keras/bangunin; false jika tidak),
-    "target_kontak": "string (nama kontak alias atau nomor WA tujuan khusus KIRIM_ALARM_ORANG/STOP_ALARM_ORANG/SIMPAN_KONTAK)",
+    "target_kontak": "string (nama kontak alias atau nomor WA tujuan khusus KIRIM_ALARM_ORANG/STOP_ALARM_ORANG/HAPUS_ALARM/SIMPAN_KONTAK)",
+    "scope_alarm": "ALL|JADWAL|REMINDER|OUTBOUND (khusus HAPUS_ALARM)",
+    "hapus_semua": true/false (khusus HAPUS_ALARM, true hanya jika pengguna eksplisit bilang 'semua')",
     "also_notify_owner": true/false (true jika mengingatkan DIRI SENDIRI SEKALIGUS kontak/pacar, misal "ingetin aku dan pacarku"),
     "mode_jadwal": "SEKARANG|SEKALI|HARIAN|MINGGUAN (khusus KIRIM_ALARM_ORANG)",
     "ulang_sampai_ok": true/false (khusus KIRIM_ALARM_ORANG),
@@ -1881,6 +2045,9 @@ ATURAN KLASIFIKASI INTENT:
    - Jika gambar/teks memuat banyak jadwal sekaligus (misal KRS), isi array payload.schedules (dan sertakan is_presensi di tiap item)!
 1B. CEK_JADWAL: Pengguna ingin melihat daftar jadwal kuliah/presensi/kegiatan ("cek jadwal", "jadwal hari ini apa?", "jadwal besok", "jadwal hari Selasa").
    - Jika spesifik hari/tanggal, isi payload.hari atau payload.tanggal; jika umum ("cek jadwal"), kosongkan keduanya.
+1C. HAPUS_ALARM: Pengguna ingin MENGHAPUS atau MEMBATALKAN jadwal/alarm pribadi, pengingat cepat, atau jadwal alarm ke nomor lain secara permanen ("hapus alarm bangun pagi", "hapus jadwal presensi selasa", "batalkan alarm jam 07:50", "hapus pengingat angkat jemuran", "hapus alarm ke pacar jam 06:00", "hapus semua jadwal").
+   - Isi payload.kata_kunci (nama/pesan alarm atau "#id" atau "terakhir"), payload.jam (HH:MM jika disebut), payload.hari (Senin-Minggu jika disebut), payload.tanggal (YYYY-MM-DD jika disebut), payload.target_kontak (jika menghapus alarm ke orang/nomor lain), payload.scope_alarm ("JADWAL", "REMINDER", "OUTBOUND", atau "ALL"), dan payload.hapus_semua = true HANYA jika pengguna eksplisit menulis "semua".
+   - Bedakan dari STOP_ALARM_ORANG: jika pengguna bilang "hapus/batalkan alarm ke pacar", gunakan HAPUS_ALARM (menghapus jadwal permanen); jika hanya bilang "stop/hentikan alarm ke pacar" untuk menghentikan dering berulang yang sedang aktif sekarang, gunakan STOP_ALARM_ORANG.
 2. SNOOZE_JADWAL: Pengguna membalas pengingat untuk menunda/mengingatkan lagi ("ingetin lagi 10 menit lagi", "tunda 15 menit", "snooze 5 menit").
    - Isi menit_tunda (integer, default 10 jika tidak disebut) dan judul dari pengingat terakhir bila relevan.
 3. TAMBAH_TUGAS: Pengguna mencatat tugas kuliah/deadline dari teks, copy-paste pengumuman grup, screenshot, voice note, atau PDF.
