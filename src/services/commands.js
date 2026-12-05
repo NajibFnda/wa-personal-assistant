@@ -33,6 +33,7 @@ import {
   formatRupiah,
   getHariFromDateStr,
   getWibParts,
+  HARI_ID,
   normalizeDateStr,
   normalizeDeadline,
   normalizeHari,
@@ -193,6 +194,30 @@ function formatOutboundLabel(a) {
 
 function extractClockFromDeleteQuery(str) {
   const text = String(str || '');
+  const halfMatch = text.match(
+    /(?:(pagi|siang|sore|malam|malem|subuh|dini\s+hari)\s+(?:ini\s+)?)?\b(?:(?:jam|pukul|pkl)\s+)?setengah\s+(\d{1,2})(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari|wib))?\b/i
+  );
+  if (halfMatch) {
+    let rawH = Number(halfMatch[2]);
+    let period = (halfMatch[3] || halfMatch[1] || '').toLowerCase().trim();
+    if (period === 'wib') period = '';
+    if (period === 'malem') period = 'malam';
+    if (period === 'subuh') period = 'pagi';
+    if (Number.isInteger(rawH) && rawH >= 1 && rawH <= 24) {
+      let hour = rawH - 1;
+      if (period === 'siang' && hour >= 0 && hour <= 5) hour = hour === 0 ? 12 : hour + 12;
+      else if (period === 'sore' && hour >= 1 && hour <= 7) hour += 12;
+      else if (period === 'malam') hour = hour === 12 ? 0 : hour <= 11 ? hour + 12 : hour;
+      else if ((period === 'pagi' || period === 'dini hari') && hour === 12) hour = 0;
+      if (hour >= 0 && hour <= 23) {
+        return {
+          jam: `${String(hour).padStart(2, '0')}:30`,
+          matched: halfMatch[0],
+        };
+      }
+    }
+  }
+
   const withPrefix = text.match(
     /(?:(pagi|siang|sore|malam|malem|subuh|dini\s+hari)\s+(?:ini\s+)?)?\b(?:jam|pukul|pkl)\s*(\d{1,2})(?:[:.](\d{2}))?(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari|wib))?\b/i
   );
@@ -884,6 +909,1228 @@ export function deleteOwnerAlarms({
   };
 }
 
+const EDIT_MONTH_MAP = {
+  jan: 1,
+  januari: 1,
+  feb: 2,
+  februari: 2,
+  mar: 3,
+  maret: 3,
+  apr: 4,
+  april: 4,
+  mei: 5,
+  jun: 6,
+  juni: 6,
+  jul: 7,
+  juli: 7,
+  agu: 8,
+  agt: 8,
+  agustus: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  okt: 10,
+  oktober: 10,
+  nov: 11,
+  november: 11,
+  des: 12,
+  desember: 12,
+};
+
+const EDIT_CHANGE_STOPWORDS = new Set([
+  'jadi',
+  'menjadi',
+  'ke',
+  'di',
+  'pada',
+  'pukul',
+  'jam',
+  'pkl',
+  'hari',
+  'tanggal',
+  'tgl',
+  'wib',
+  'dong',
+  'ya',
+  'yah',
+  'please',
+  'pls',
+  'mode',
+  'alarm',
+  'jadwal',
+  'pengingat',
+  'reminder',
+  'pakai',
+  'pake',
+  'dengan',
+  'saja',
+  'aja',
+  'lagi',
+  'ulang',
+]);
+
+function getNextDateForHari(targetHari, now = new Date()) {
+  const norm = normalizeHari(targetHari);
+  const nowParts = getWibParts(now);
+  if (!norm) return nowParts.dateStr;
+  const todayIdx = HARI_ID.indexOf(nowParts.hari);
+  const targetIdx = HARI_ID.indexOf(norm);
+  if (todayIdx === -1 || targetIdx === -1) return nowParts.dateStr;
+  let delta = (targetIdx - todayIdx + 7) % 7;
+  if (delta === 0) delta = 7;
+  return shiftDateStr(nowParts.dateStr, delta);
+}
+
+function shiftClockMinutes(jam, deltaMinutes) {
+  const norm = normalizeJam(jam) || '00:00';
+  const [h, m] = norm.split(':').map(Number);
+  const total = h * 60 + m + Math.round(Number(deltaMinutes) || 0);
+  const dayDelta = Math.floor(total / 1440);
+  const rem = ((total % 1440) + 1440) % 1440;
+  return {
+    jam: `${String(Math.floor(rem / 60)).padStart(2, '0')}:${String(rem % 60).padStart(2, '0')}`,
+    dayDelta,
+  };
+}
+
+function formatJadwalDetail(j) {
+  const when = j.is_rutin
+    ? `${j.hari === 'Setiap Hari' ? 'Setiap Hari' : `Tiap ${j.hari}`} ${j.jam} WIB`
+    : `${j.hari}, ${j.tanggal} ${j.jam} WIB`;
+  const flags = [];
+  if (Number(j.repeat_until_ok) === 1) flags.push(`Presensi ulang ${Number(j.repeat_interval_min) || 20}m`);
+  else flags.push('1x');
+  if (Number(j.ring_loud) === 1) flags.push('Ring Keras');
+  return `${when} _(${flags.join(' • ')})_`;
+}
+
+function formatReminderDetail(r) {
+  const ringTag = Number(r.ring_loud) === 1 ? ' _(Ring Keras)_' : '';
+  return `${r.trigger_at} WIB${ringTag}`;
+}
+
+function formatOutboundDetail(a) {
+  const when =
+    a.mode === 'HARIAN'
+      ? `Setiap Hari ${a.jam} WIB`
+      : a.mode === 'MINGGUAN'
+        ? `Tiap ${a.hari} ${a.jam} WIB`
+        : `${a.tanggal} ${a.jam} WIB`;
+  const rep = Number(a.repeat_until_ok) === 1 ? `ulang ${Number(a.interval_menit) || 10}m s/d OK` : '1x';
+  return `${when} _(${rep})_`;
+}
+
+export function formatActiveAlarmsForEdit(scope = 'ALL') {
+  const normScope = String(scope || 'ALL').toUpperCase();
+  const blocks = [];
+
+  if (normScope === 'ALL' || normScope === 'JADWAL') {
+    const jadwal = jadwalRepo.list({ aktif: 1 });
+    if (jadwal.length) {
+      blocks.push(
+        `📅 *Jadwal / Alarm Pribadi (${jadwal.length}):*\n` +
+          jadwal.map((j) => `• ${formatJadwalLabel(j)}`).join('\n')
+      );
+    }
+  }
+
+  if (normScope === 'ALL' || normScope === 'REMINDER') {
+    const reminders = reminderRepo.list({ selesai: 0 });
+    if (reminders.length) {
+      blocks.push(
+        `⏰ *Pengingat Cepat (${reminders.length}):*\n` +
+          reminders.map((r) => `• ${formatReminderLabel(r)}`).join('\n')
+      );
+    }
+  }
+
+  if (normScope === 'ALL' || normScope === 'OUTBOUND') {
+    const outbound = outboundAlarmRepo.list({ aktif: 1 });
+    if (outbound.length) {
+      blocks.push(
+        `📤 *Alarm Nomor Lain (${outbound.length}):*\n` +
+          outbound.map((a) => `• ${formatOutboundLabel(a)}`).join('\n')
+      );
+    }
+  }
+
+  if (!blocks.length) {
+    const emptyLabel =
+      normScope === 'JADWAL'
+        ? 'jadwal/alarm pribadi'
+        : normScope === 'REMINDER'
+          ? 'pengingat cepat'
+          : normScope === 'OUTBOUND'
+            ? 'alarm ke nomor lain'
+            : 'alarm atau jadwal';
+    return `✅ Tidak ada ${emptyLabel} aktif saat ini.`;
+  }
+
+  const cmdHint =
+    normScope === 'JADWAL'
+      ? '`/uj #id | <hari/tgl/jam/nama baru>`, `/uj <nama/hari> | <jam baru>`, atau `"ubah jadwal <nama> jadi jam 08:30"`'
+      : normScope === 'REMINDER'
+        ? '`/ur #id | <jam/durasi/pesan baru>` atau `"ubah pengingat <pesan> jadi jam 11:30"`'
+        : normScope === 'OUTBOUND'
+          ? '`/uk #id | <hari/harian/jam> [| <pesan baru>]` atau `"ubah alarm ke <kontak> jadi jam 06:30"`'
+          : '`/uj #id | <perubahan>`, `/ur #id | <perubahan>`, `/uk #id | <perubahan>`, atau `"ubah jadwal <nama> jadi <hari/jam baru>"`';
+
+  return `✏️ *Daftar Alarm Aktif untuk Diubah*\n\n${blocks.join('\n\n')}\n\n_Cara ubah: ${cmdHint}._`;
+}
+
+/**
+ * Parse a schedule/alarm change specification string into structured patch fields.
+ */
+function parseEditChangeSpec(rawSpec, { now = new Date(), itemType = 'JADWAL' } = {}) {
+  const nowParts = getWibParts(now);
+  let spec = String(rawSpec || '').trim();
+  const parsed = {
+    newNama: null,
+    newJam: null,
+    newHari: null,
+    newTanggal: null,
+    newIsDaily: false,
+    newIsRutin: null,
+    newMode: null,
+    newRingLoud: null,
+    newRepeatUntilOk: null,
+    newIntervalMin: null,
+    shiftMinutes: null,
+    relativeTriggerAt: null,
+  };
+  if (!spec) return parsed;
+
+  // Support secondary pipe inside change spec (e.g. "/uk #1 | 06:30 | Bangun sayang!")
+  let pipedExtraName = null;
+  if (spec.includes('|')) {
+    const [left, right] = parsePipe(spec);
+    spec = left;
+    if (right) {
+      const rightInt = right.match(/^(?:interval\s+)?(\d{1,3})\s*(?:menit|mnt|m)?$/i);
+      if (itemType === 'OUTBOUND' && rightInt && Number(rightInt[1]) >= 2 && Number(rightInt[1]) <= 180) {
+        parsed.newIntervalMin = Number(rightInt[1]);
+      } else {
+        pipedExtraName = stripOuterQuotes(right);
+      }
+    }
+  }
+
+  spec = spec
+    .replace(/^(?:menjadi|jadi|ke|->|=>)\s+/i, '')
+    .replace(/\s+(?:dong|ya|yah|please|pls)$/i, '')
+    .trim();
+
+  // Explicit rename-only form ("nama Rapat Senin Pagi", "judul Kuliah AI", "pesan Bangun tidur!")
+  const explicitRenameOnly = spec.match(/^(?:nama|judul|pesan|teks)(?:nya)?\s*(?:menjadi|jadi|:|=)?\s+([\s\S]+)$/i);
+  if (explicitRenameOnly) {
+    const candidate = stripOuterQuotes(explicitRenameOnly[1].trim());
+    if (candidate) {
+      parsed.newNama = candidate;
+      return parsed;
+    }
+  }
+
+  // Extract explicit quoted name/message if present alongside other tokens
+  let quotedName = null;
+  const quoteMatch = spec.match(/["“]([^"”]{1,200})["”]/);
+  if (quoteMatch) {
+    quotedName = quoteMatch[1].trim();
+    spec = spec.replace(quoteMatch[0], ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  let working = spec;
+
+  // 1. Relative time shift ("mundur 30 menit", "maju 15 menit", "diundur 1 jam", "geser +20m")
+  const shiftMatch = working.match(
+    /\b(?:(?:di)?(maju(?:kan|in)?|lebih\s+cepat)|(di)?(mundur(?:kan|in)?|undur(?:kan|in)?|tunda|lebih\s+lambat)|geser\s*([+-]))\s*(\d{1,3})\s*(menit|mnt|m|jam|j)\b/i
+  );
+  if (shiftMatch) {
+    const isEarlier = Boolean(shiftMatch[1]) || shiftMatch[4] === '-';
+    const val = Number(shiftMatch[5]);
+    const unit = (shiftMatch[6] || '').toLowerCase();
+    const mins = unit.startsWith('j') ? val * 60 : val;
+    if (mins > 0 && mins <= 1440) {
+      parsed.shiftMinutes = isEarlier ? -mins : mins;
+      working = working.replace(shiftMatch[0], ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  // 2. Relative duration from now ("45m", "2j", "30 menit lagi")
+  const relDurLagi = working.match(/\b(\d{1,3})\s*(menit|mnt|m|jam|j)\s+lagi\b/i);
+  const relDurCompact =
+    !relDurLagi && itemType === 'REMINDER'
+      ? working.match(/(?:^|\s)(\d{1,3})\s*(menit|mnt|m|jam|j)(?=\s|$)/i)
+      : null;
+  const relDur = relDurLagi || relDurCompact;
+  if (relDur && parsed.shiftMinutes === null) {
+    const val = Number(relDur[1]);
+    const unit = (relDur[2] || '').toLowerCase();
+    const mins = unit.startsWith('j') ? val * 60 : val;
+    if (mins >= 1 && mins <= 10080) {
+      const target = addMinutesWib(mins, now);
+      parsed.relativeTriggerAt = target.dateTimeStr;
+      parsed.newTanggal = target.dateStr;
+      parsed.newJam = target.timeStr;
+      parsed.newIsRutin = false;
+      working = working.replace(relDur[0], ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  // 3. Loud ring toggle ("tanpa ring", "pakai ring", "ring on/off", "dering keras")
+  const ringOffMatch = working.match(
+    /\b(?:tanpa\s+(?:ring|dering(?:\s+keras)?|alarm\s+keras)|no\s+ring|ring\s*off|matikan\s+ring|nonaktif(?:kan)?\s+ring)\b/i
+  );
+  if (ringOffMatch) {
+    parsed.newRingLoud = false;
+    working = working.replace(ringOffMatch[0], ' ').replace(/\s+/g, ' ').trim();
+  } else {
+    const ringOnMatch = working.match(
+      /\b(?:(?:pakai|pake|dengan)\s+(?:ring|dering(?:\s+keras)?|alarm\s+keras)|ring\s*on|dering\s+keras|alarm\s+keras)\b|\bring\b/i
+    );
+    if (ringOnMatch) {
+      parsed.newRingLoud = true;
+      working = working.replace(ringOnMatch[0], ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  // 4. Interval & repeat toggle
+  const intMatch = working.match(/\b(?:interval|tiap|setiap)\s+(\d{1,3})\s*(?:menit|mnt|m)\b/i);
+  if (intMatch) {
+    const iv = Number(intMatch[1]);
+    if (iv >= 1 && iv <= 180) {
+      parsed.newIntervalMin = iv;
+      working = working.replace(intMatch[0], ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  const noRepeatMatch = working.match(
+    /\b(?:1x|sekali\s+(?:bunyi|kirim|ingetin|saja)|tanpa\s+ulang|tidak\s+ulang|alarm\s+biasa|non\s*presensi)\b/i
+  );
+  if (noRepeatMatch) {
+    parsed.newRepeatUntilOk = false;
+    working = working.replace(noRepeatMatch[0], ' ').replace(/\s+/g, ' ').trim();
+  } else {
+    const repeatOnMatch = working.match(/\b(?:ulang\s+sampai\s+ok|sampai\s+ok|mode\s+presensi|berulang\s+ok)\b/i);
+    if (repeatOnMatch) {
+      parsed.newRepeatUntilOk = true;
+      working = working.replace(repeatOnMatch[0], ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  // 5. Clock time ("jam 8 malam", "setengah 7 pagi", "08:30", "14.00")
+  if (!parsed.newJam) {
+    const clk = extractClockFromDeleteQuery(working);
+    if (clk) {
+      parsed.newJam = clk.jam;
+      working = working.replace(clk.matched, ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  // 6. Daily / ISO date / Indonesian named date / relative date / weekday / rutin-sekali flags
+  if (/\b(?:setiap\s+hari|tiap\s+hari|harian|daily)\b/i.test(working)) {
+    parsed.newIsDaily = true;
+    parsed.newIsRutin = true;
+    parsed.newHari = 'Setiap Hari';
+    parsed.newMode = 'HARIAN';
+    working = working.replace(/\b(?:setiap\s+hari|tiap\s+hari|harian|daily)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  if (!parsed.newTanggal) {
+    const isoMatch = working.match(/\b(\d{4}-\d{1,2}-\d{1,2})\b/);
+    if (isoMatch && normalizeDateStr(isoMatch[1])) {
+      parsed.newTanggal = normalizeDateStr(isoMatch[1]);
+      parsed.newIsRutin = false;
+      parsed.newMode = 'SEKALI';
+      working = working.replace(isoMatch[0], ' ').replace(/\s+/g, ' ').trim();
+    } else {
+      const dmMatch = working.match(
+        /\b(?:(?:tanggal|tgl)\s+)?(\d{1,2})\s+(jan(?:uari)?|feb(?:ruari)?|mar(?:et)?|apr(?:il)?|mei|jun(?:i)?|jul(?:i)?|agu(?:stus)?|agt|sep(?:t(?:ember)?)?|okt(?:ober)?|nov(?:ember)?|des(?:ember)?)(?:\s+(\d{4}))?\b/i
+      );
+      if (dmMatch) {
+        const dayNum = Number(dmMatch[1]);
+        const monthNum = EDIT_MONTH_MAP[dmMatch[2].toLowerCase()];
+        const yearNum = dmMatch[3] ? Number(dmMatch[3]) : nowParts.year;
+        if (monthNum && dayNum >= 1 && dayNum <= 31) {
+          let candidate = `${String(yearNum).padStart(4, '0')}-${String(monthNum).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+          if (!dmMatch[3] && candidate < nowParts.dateStr) {
+            candidate = `${String(yearNum + 1).padStart(4, '0')}-${String(monthNum).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+          }
+          parsed.newTanggal = candidate;
+          parsed.newIsRutin = false;
+          parsed.newMode = 'SEKALI';
+          working = working.replace(dmMatch[0], ' ').replace(/\s+/g, ' ').trim();
+        }
+      } else if (/\blusa\b/i.test(working)) {
+        parsed.newTanggal = shiftDateStr(nowParts.dateStr, 2);
+        parsed.newIsRutin = false;
+        parsed.newMode = 'SEKALI';
+        working = working.replace(/\blusa\b/gi, ' ').replace(/\s+/g, ' ').trim();
+      } else if (/\bbesok\b/i.test(working)) {
+        parsed.newTanggal = shiftDateStr(nowParts.dateStr, 1);
+        parsed.newIsRutin = false;
+        parsed.newMode = 'SEKALI';
+        working = working.replace(/\bbesok\b/gi, ' ').replace(/\s+/g, ' ').trim();
+      } else if (/\bhari\s+ini\b/i.test(working)) {
+        parsed.newTanggal = nowParts.dateStr;
+        parsed.newIsRutin = false;
+        parsed.newMode = 'SEKALI';
+        working = working.replace(/\bhari\s+ini\b/gi, ' ').replace(/\s+/g, ' ').trim();
+      }
+    }
+  }
+
+  let explicitRutin = false;
+  let explicitSekali = false;
+  if (/\b(?:tiap|setiap|rutin|mingguan)\b/i.test(working)) {
+    explicitRutin = true;
+    working = working.replace(/\b(?:tiap|setiap|rutin|mingguan)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+  }
+  if (/\b(?:sekali(?:\s+jalan)?|tidak\s+rutin|non\s*rutin)\b/i.test(working)) {
+    explicitSekali = true;
+    working = working.replace(/\b(?:sekali(?:\s+jalan)?|tidak\s+rutin|non\s*rutin)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  if (!parsed.newHari && !parsed.newIsDaily) {
+    const dayMatch = working.match(/\b(?:hari\s+)?(senin|selasa|rabu|kamis|jum'?at|sabtu|minggu|ahad)\b/i);
+    if (dayMatch) {
+      parsed.newHari = normalizeHari(dayMatch[1]);
+      working = working.replace(dayMatch[0], ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  if (explicitRutin && !parsed.newTanggal) {
+    parsed.newIsRutin = true;
+    if (!parsed.newMode) parsed.newMode = parsed.newIsDaily ? 'HARIAN' : 'MINGGUAN';
+  } else if (explicitSekali) {
+    parsed.newIsRutin = false;
+    parsed.newMode = 'SEKALI';
+  }
+
+  // 7. Remaining non-stopword text becomes new name/pesan
+  if (pipedExtraName) {
+    parsed.newNama = pipedExtraName;
+  } else if (quotedName) {
+    parsed.newNama = quotedName;
+  } else if (working) {
+    const stripped = working
+      .replace(/^(?:nama|judul|pesan|teks)(?:nya)?\s*(?:menjadi|jadi|:|=)?\s+/i, '')
+      .replace(/^(?:menjadi|jadi|ke|di|pada|pukul|jam|pkl|hari|tanggal|tgl)\s+/gi, '')
+      .replace(/\s+(?:wib|dong|ya|yah|please|pls)$/gi, '')
+      .replace(/^["“'‘]+|["”'’]+$/g, '')
+      .trim();
+    const tokens = stripped
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter(Boolean);
+    const hasMeaningful = tokens.some((t) => !EDIT_CHANGE_STOPWORDS.has(t));
+    if (stripped && hasMeaningful) {
+      parsed.newNama = stripped;
+    }
+  }
+
+  return parsed;
+}
+
+function splitEditCommandArgs(rawArgs, scope = 'JADWAL') {
+  const text = String(rawArgs || '').trim();
+  if (!text) return { query: '', changeSpec: '' };
+
+  // 1. Explicit pipe separator ("/uj #5 | rabu 09:00", "/uj presensi selasa | 08:30")
+  if (text.includes('|')) {
+    const [left, right] = parsePipe(text);
+    return { query: left.trim(), changeSpec: right.trim() };
+  }
+
+  // 2. Direct ID shorthand ("/uj #5 08:30", "/uj 5 rabu 09:00", "/ua #5 08:30")
+  const idLead =
+    scope === 'ALL'
+      ? text.match(/^(#\d{1,6})(?:\s+([\s\S]+))?$/)
+      : text.match(/^(#?\d{1,6})(?:\s+([\s\S]+))?$/);
+  if (idLead) {
+    return { query: idLead[1].trim(), changeSpec: (idLead[2] || '').trim() };
+  }
+
+  // 3. Explicit natural separators ("jadi", "menjadi", "->", "=>")
+  const sepMatch = text.match(/^([\s\S]+?)\s+(?:menjadi|jadi|->|=>)\s+([\s\S]+)$/i);
+  if (sepMatch) {
+    return { query: sepMatch[1].trim(), changeSpec: sepMatch[2].trim() };
+  }
+
+  // 4. Relative shift ("/uj bimbingan mundur 30 menit", "/uj rapat maju 15 menit")
+  const shiftSplit = text.match(
+    /^([\s\S]+?)\s+((?:di)?(?:maju(?:kan|in)?|lebih\s+cepat|mundur(?:kan|in)?|undur(?:kan|in)?|tunda|lebih\s+lambat)\s+\d{1,3}\s*(?:menit|mnt|m|jam|j)[\s\S]*|geser\s*[+-]\s*\d{1,3}\s*(?:menit|mnt|m|jam|j)[\s\S]*)$/i
+  );
+  if (shiftSplit) {
+    return { query: shiftSplit[1].trim(), changeSpec: shiftSplit[2].trim() };
+  }
+
+  // 5. "ke <schedule/time/day/date>" (only when what follows "ke" is time/day/date, not a contact)
+  const keSplit = text.match(
+    /^([\s\S]+?)\s+ke\s+((?:hari\s+)?(?:senin|selasa|rabu|kamis|jum'?at|sabtu|minggu|ahad|besok|lusa|hari\s+ini|setiap\s+hari|tiap\s+hari|harian|jam\s+\d|pukul\s+\d|pkl\s+\d|setengah\s+\d|\d{1,2}[:.]\d{2}|\d{4}-\d{1,2}-\d{1,2})[\s\S]*)$/i
+  );
+  if (keSplit) {
+    return { query: keSplit[1].trim(), changeSpec: keSplit[2].trim() };
+  }
+
+  // 6. Trailing ring toggle ("/uj bangun pagi pakai ring", "/uj bangun pagi tanpa ring")
+  const ringSplit = text.match(
+    /^([\s\S]+?)\s+((?:tanpa|no|pakai|pake|dengan|matikan)\s+(?:ring|dering(?:\s+keras)?|alarm\s+keras)|ring\s*(?:on|off))$/i
+  );
+  if (ringSplit) {
+    return { query: ringSplit[1].trim(), changeSpec: ringSplit[2].trim() };
+  }
+
+  return { query: text, changeSpec: '' };
+}
+
+function hasAnyEditChange(c) {
+  return Boolean(
+    c.newNama ||
+      c.newJam ||
+      c.newHari ||
+      c.newTanggal ||
+      c.newIsDaily ||
+      c.newIsRutin !== null ||
+      c.newMode ||
+      c.newRingLoud !== null ||
+      c.newRepeatUntilOk !== null ||
+      c.newIntervalMin !== null ||
+      c.shiftMinutes !== null ||
+      c.relativeTriggerAt
+  );
+}
+
+function applySingleAlarmEdit(type, item, changes, { nowParts, now }) {
+  if (type === 'JADWAL') {
+    const beforeSummary = `${item.nama} — ${formatJadwalDetail(item)}`;
+    let nextNama = changes.newNama || item.nama;
+    let nextJam = changes.newJam || item.jam;
+    let nextIsRutin = Number(item.is_rutin) === 1 ? 1 : 0;
+    let nextHari = item.hari;
+    let nextTanggal = item.tanggal;
+
+    if (changes.shiftMinutes !== null && !changes.newJam) {
+      const shifted = shiftClockMinutes(nextJam, changes.shiftMinutes);
+      nextJam = shifted.jam;
+      if (shifted.dayDelta !== 0) {
+        if (nextIsRutin === 0) {
+          nextTanggal = shiftDateStr(nextTanggal || nowParts.dateStr, shifted.dayDelta);
+          nextHari = getHariFromDateStr(nextTanggal);
+        } else if (nextHari && nextHari !== 'Setiap Hari') {
+          const idx = HARI_ID.indexOf(nextHari);
+          if (idx !== -1) {
+            nextHari = HARI_ID[((idx + shifted.dayDelta) % 7 + 7) % 7];
+          }
+        }
+      }
+    }
+
+    if (changes.newIsDaily) {
+      nextIsRutin = 1;
+      nextHari = 'Setiap Hari';
+      nextTanggal = null;
+    } else if (changes.newTanggal) {
+      nextIsRutin = 0;
+      nextTanggal = changes.newTanggal;
+      nextHari = getHariFromDateStr(nextTanggal);
+    } else if (changes.newHari) {
+      const wantRutin =
+        changes.newIsRutin !== null ? Boolean(changes.newIsRutin) : Number(item.is_rutin) === 1;
+      if (wantRutin) {
+        nextIsRutin = 1;
+        nextHari = changes.newHari;
+        nextTanggal = null;
+      } else {
+        nextIsRutin = 0;
+        nextTanggal = getNextDateForHari(changes.newHari, now);
+        nextHari = changes.newHari;
+      }
+    } else if (changes.newIsRutin !== null) {
+      if (changes.newIsRutin) {
+        nextIsRutin = 1;
+        nextHari = item.hari || (item.tanggal ? getHariFromDateStr(item.tanggal) : nowParts.hari);
+        nextTanggal = null;
+      } else {
+        nextIsRutin = 0;
+        nextTanggal =
+          item.tanggal ||
+          (item.hari && item.hari !== 'Setiap Hari' ? getNextDateForHari(item.hari, now) : nowParts.dateStr);
+        nextHari = getHariFromDateStr(nextTanggal);
+      }
+    }
+
+    const nextRingLoud =
+      changes.newRingLoud !== null ? (changes.newRingLoud ? 1 : 0) : Number(item.ring_loud) === 1 ? 1 : 0;
+    const nextRepeat =
+      changes.newRepeatUntilOk !== null
+        ? changes.newRepeatUntilOk
+          ? 1
+          : 0
+        : Number(item.repeat_until_ok) === 1
+          ? 1
+          : 0;
+    const nextInterval =
+      changes.newIntervalMin !== null ? changes.newIntervalMin : Number(item.repeat_interval_min) || 20;
+
+    const updated = jadwalRepo.update(item.id, {
+      nama: nextNama,
+      hari: nextHari,
+      tanggal: nextTanggal,
+      jam: nextJam,
+      is_rutin: nextIsRutin,
+      aktif: 1,
+      repeat_until_ok: nextRepeat,
+      repeat_interval_min: nextInterval,
+      ring_loud: nextRingLoud,
+    });
+
+    const scheduleChanged =
+      item.jam !== updated.jam ||
+      item.hari !== updated.hari ||
+      item.tanggal !== updated.tanggal ||
+      Number(item.is_rutin) !== Number(updated.is_rutin);
+    const stoppedPending = scheduleChanged
+      ? presensiPendingRepo.acknowledgeByJadwalId(item.id, nowParts.dateTimeStr).length
+      : 0;
+    emitDataChange('jadwal', 'whatsapp');
+
+    return {
+      updated,
+      stoppedPending,
+      line:
+        `• [Jadwal] \`#${updated.id}\` *${updated.nama}*\n` +
+        `  Sebelum: ${beforeSummary}\n` +
+        `  Sesudah: ${updated.nama} — ${formatJadwalDetail(updated)}`,
+    };
+  }
+
+  if (type === 'REMINDER') {
+    const beforeSummary = `${item.pesan} — ${formatReminderDetail(item)}`;
+    const oldDate = String(item.trigger_at || '').slice(0, 10) || nowParts.dateStr;
+    const oldJam = String(item.trigger_at || '').slice(11, 16) || nowParts.timeStr;
+    const nextPesan = changes.newNama || item.pesan;
+    let nextTriggerAt = item.trigger_at;
+
+    if (changes.relativeTriggerAt) {
+      nextTriggerAt = changes.relativeTriggerAt;
+    } else if (changes.shiftMinutes !== null && !changes.newJam) {
+      const shifted = shiftClockMinutes(oldJam, changes.shiftMinutes);
+      const nextDate = shifted.dayDelta !== 0 ? shiftDateStr(oldDate, shifted.dayDelta) : oldDate;
+      nextTriggerAt = `${nextDate} ${shifted.jam}`;
+    } else if (changes.newTanggal || changes.newHari || changes.newJam) {
+      const nextDate =
+        changes.newTanggal || (changes.newHari ? getNextDateForHari(changes.newHari, now) : oldDate);
+      const nextJam = changes.newJam || oldJam;
+      nextTriggerAt = `${nextDate} ${nextJam}`;
+    }
+
+    const nextRingLoud =
+      changes.newRingLoud !== null ? (changes.newRingLoud ? 1 : 0) : Number(item.ring_loud) === 1 ? 1 : 0;
+
+    const updated = reminderRepo.update(item.id, {
+      pesan: nextPesan,
+      trigger_at: nextTriggerAt,
+      ring_loud: nextRingLoud,
+      selesai: 0,
+    });
+    emitDataChange('reminder', 'whatsapp');
+
+    return {
+      updated,
+      stoppedPending: 0,
+      line:
+        `• [Pengingat Cepat] \`#${updated.id}\` *${updated.pesan}*\n` +
+        `  Sebelum: ${beforeSummary}\n` +
+        `  Sesudah: ${updated.pesan} — ${formatReminderDetail(updated)}`,
+    };
+  }
+
+  // OUTBOUND
+  const beforeSummary = `${item.target_nama} — "${item.pesan}" (${formatOutboundDetail(item)})`;
+  const nextPesan = changes.newNama || item.pesan;
+  let nextJam = changes.newJam || item.jam;
+  let nextMode = item.mode;
+  let nextHari = item.hari;
+  let nextTanggal = item.tanggal;
+
+  if (changes.shiftMinutes !== null && !changes.newJam) {
+    const shifted = shiftClockMinutes(nextJam, changes.shiftMinutes);
+    nextJam = shifted.jam;
+    if (shifted.dayDelta !== 0) {
+      if (nextMode === 'SEKALI') {
+        nextTanggal = shiftDateStr(nextTanggal || nowParts.dateStr, shifted.dayDelta);
+        nextHari = getHariFromDateStr(nextTanggal);
+      } else if (nextMode === 'MINGGUAN' && nextHari && !nextHari.includes(',')) {
+        const idx = HARI_ID.indexOf(nextHari);
+        if (idx !== -1) {
+          nextHari = HARI_ID[((idx + shifted.dayDelta) % 7 + 7) % 7];
+        }
+      }
+    }
+  }
+
+  if (changes.newIsDaily || changes.newMode === 'HARIAN') {
+    nextMode = 'HARIAN';
+    nextHari = 'Setiap Hari';
+    nextTanggal = null;
+  } else if (changes.newTanggal) {
+    nextMode = 'SEKALI';
+    nextTanggal = changes.newTanggal;
+    nextHari = getHariFromDateStr(nextTanggal);
+  } else if (changes.newHari) {
+    const wantWeekly = changes.newIsRutin !== null ? Boolean(changes.newIsRutin) : item.mode !== 'SEKALI';
+    if (wantWeekly) {
+      nextMode = 'MINGGUAN';
+      nextHari = changes.newHari;
+      nextTanggal = null;
+    } else {
+      nextMode = 'SEKALI';
+      nextTanggal = getNextDateForHari(changes.newHari, now);
+      nextHari = changes.newHari;
+    }
+  } else if (changes.newIsRutin !== null) {
+    if (changes.newIsRutin && nextMode === 'SEKALI') {
+      nextMode = 'MINGGUAN';
+      nextHari = item.hari || getHariFromDateStr(item.tanggal || nowParts.dateStr);
+      nextTanggal = null;
+    } else if (!changes.newIsRutin && nextMode !== 'SEKALI') {
+      nextMode = 'SEKALI';
+      nextTanggal = item.tanggal || nowParts.dateStr;
+      nextHari = getHariFromDateStr(nextTanggal);
+    }
+  }
+
+  const nextRepeat =
+    changes.newRepeatUntilOk !== null
+      ? changes.newRepeatUntilOk
+        ? 1
+        : 0
+      : Number(item.repeat_until_ok) === 1
+        ? 1
+        : 0;
+  const nextInterval =
+    changes.newIntervalMin !== null
+      ? Math.max(2, Math.min(180, Number(changes.newIntervalMin)))
+      : Number(item.interval_menit) || 10;
+
+  const updated = outboundAlarmRepo.update(item.id, {
+    pesan: nextPesan,
+    mode: nextMode,
+    hari: nextHari,
+    tanggal: nextTanggal,
+    jam: nextJam,
+    repeat_until_ok: nextRepeat,
+    interval_menit: nextInterval,
+    aktif: 1,
+  });
+
+  const scheduleChanged =
+    item.jam !== updated.jam ||
+    item.mode !== updated.mode ||
+    item.hari !== updated.hari ||
+    item.tanggal !== updated.tanggal;
+  const stoppedPending = scheduleChanged
+    ? outboundPendingRepo.acknowledgeByAlarmId(item.id, nowParts.dateTimeStr, 'OWNER').length
+    : 0;
+  emitDataChange('outbound', 'whatsapp');
+
+  return {
+    updated,
+    stoppedPending,
+    line:
+      `• [Nomor Lain] \`#${updated.id}\` *${updated.target_nama}* — "${updated.pesan}"\n` +
+      `  Sebelum: ${beforeSummary}\n` +
+      `  Sesudah: ${updated.target_nama} — "${updated.pesan}" (${formatOutboundDetail(updated)})`,
+  };
+}
+
+/**
+ * Shared owner schedule/alarm edit engine used by both 0ms Slash Commands (/uj, /ua, /ur, /uk)
+ * and natural-language AI / fast-path (UBAH_JADWAL).
+ */
+export function editOwnerAlarms({
+  scope = 'ALL',
+  query = '',
+  filterJam = null,
+  filterHari = null,
+  filterTanggal = null,
+  targetKontak = '',
+  changeSpec = '',
+  newNama = null,
+  newJam = null,
+  newHari = null,
+  newTanggal = null,
+  newIsRutin = null,
+  newRepeatUntilOk = null,
+  newIntervalMin = null,
+  newRingLoud = null,
+  shiftMinutes = null,
+  allowFallbackAll = false,
+  now = new Date(),
+} = {}) {
+  const nowParts = getWibParts(now);
+  let normScope = ['ALL', 'JADWAL', 'REMINDER', 'OUTBOUND'].includes(String(scope || '').toUpperCase())
+    ? String(scope).toUpperCase()
+    : 'ALL';
+
+  let rawQuery = stripOuterQuotes(String(query || '').trim());
+  const rawTarget = String(targetKontak || '').trim();
+  if (rawTarget && normScope === 'ALL') {
+    normScope = 'OUTBOUND';
+  }
+
+  // Merge parsed changeSpec with explicit structured change fields (explicit fields take precedence)
+  const buildChangesForType = (itemType) => {
+    const fromSpec = parseEditChangeSpec(changeSpec, { now, itemType });
+    const normNewHariRaw = newHari !== undefined && newHari !== null ? String(newHari).trim() : '';
+    const isExplicitDaily = /^\s*(?:setiap\s+hari|tiap\s+hari|harian|daily)\s*$/i.test(normNewHariRaw);
+    return {
+      newNama:
+        newNama !== undefined && newNama !== null && String(newNama).trim()
+          ? stripOuterQuotes(String(newNama).trim())
+          : fromSpec.newNama,
+      newJam: newJam ? normalizeJam(String(newJam)) || fromSpec.newJam : fromSpec.newJam,
+      newHari: isExplicitDaily
+        ? 'Setiap Hari'
+        : normNewHariRaw
+          ? normalizeHari(normNewHariRaw) || fromSpec.newHari
+          : fromSpec.newHari,
+      newTanggal: newTanggal ? normalizeDateStr(String(newTanggal)) || fromSpec.newTanggal : fromSpec.newTanggal,
+      newIsDaily: isExplicitDaily || fromSpec.newIsDaily,
+      newIsRutin:
+        newIsRutin !== undefined && newIsRutin !== null ? Boolean(newIsRutin) : fromSpec.newIsRutin,
+      newMode: isExplicitDaily ? 'HARIAN' : fromSpec.newMode,
+      newRingLoud:
+        newRingLoud !== undefined && newRingLoud !== null ? Boolean(newRingLoud) : fromSpec.newRingLoud,
+      newRepeatUntilOk:
+        newRepeatUntilOk !== undefined && newRepeatUntilOk !== null
+          ? Boolean(newRepeatUntilOk)
+          : fromSpec.newRepeatUntilOk,
+      newIntervalMin:
+        newIntervalMin !== undefined && newIntervalMin !== null && Number.isFinite(Number(newIntervalMin))
+          ? Number(newIntervalMin)
+          : fromSpec.newIntervalMin,
+      shiftMinutes:
+        shiftMinutes !== undefined && shiftMinutes !== null && Number.isFinite(Number(shiftMinutes)) && Number(shiftMinutes) !== 0
+          ? Number(shiftMinutes)
+          : fromSpec.shiftMinutes,
+      relativeTriggerAt: fromSpec.relativeTriggerAt,
+    };
+  };
+
+  const previewChanges = buildChangesForType(normScope === 'ALL' ? 'JADWAL' : normScope);
+  const anyChange = hasAnyEditChange(previewChanges);
+
+  // 1. Empty query & no criteria -> show active alarms list for editing
+  if (!rawQuery && !filterJam && !filterHari && !filterTanggal && !rawTarget) {
+    return {
+      updatedCount: 0,
+      listed: true,
+      text: formatActiveAlarmsForEdit(normScope),
+    };
+  }
+
+  // 2. Direct lookup by explicit ID (#5 or bare 5 for scoped commands)
+  const idMatch =
+    normScope === 'ALL' ? rawQuery.match(/^#(\d{1,6})$/) : rawQuery.match(/^#?(\d{1,6})$/);
+  if (idMatch && !filterJam && !filterHari && !filterTanggal && !rawTarget) {
+    const targetId = Number(idMatch[1]);
+    const foundJadwal =
+      normScope === 'ALL' || normScope === 'JADWAL' ? jadwalRepo.getById(targetId) : null;
+    const foundReminder =
+      normScope === 'ALL' || normScope === 'REMINDER' ? reminderRepo.getById(targetId) : null;
+    const foundOutbound =
+      normScope === 'ALL' || normScope === 'OUTBOUND' ? outboundAlarmRepo.getById(targetId) : null;
+
+    const candidates = [];
+    if (foundJadwal) candidates.push({ type: 'JADWAL', item: foundJadwal });
+    if (foundReminder) candidates.push({ type: 'REMINDER', item: foundReminder });
+    if (foundOutbound) candidates.push({ type: 'OUTBOUND', item: foundOutbound });
+
+    if (!candidates.length) {
+      const cmdScope =
+        normScope === 'JADWAL' ? '/uj' : normScope === 'REMINDER' ? '/ur' : normScope === 'OUTBOUND' ? '/uk' : '/ua';
+      return {
+        updatedCount: 0,
+        text: `Jadwal/alarm dengan ID \`#${targetId}\` tidak ditemukan.\nKetik \`${cmdScope}\` untuk melihat daftar ID yang tersedia.`,
+      };
+    }
+
+    if (candidates.length > 1) {
+      const specHint = changeSpec ? ` | ${changeSpec}` : ' | 08:30';
+      const lines = candidates.map((c) => {
+        if (c.type === 'JADWAL') return `• Jadwal Pribadi: ${formatJadwalLabel(c.item)} → \`/uj #${c.item.id}${specHint}\``;
+        if (c.type === 'REMINDER') return `• Pengingat Cepat: ${formatReminderLabel(c.item)} → \`/ur #${c.item.id}${specHint}\``;
+        return `• Alarm Nomor Lain: ${formatOutboundLabel(c.item)} → \`/uk #${c.item.id}${specHint}\``;
+      });
+      return {
+        updatedCount: 0,
+        ambiguous: true,
+        text: `✏️ *ID \`#${targetId}\` ada di beberapa kategori:*\n\n${lines.join('\n')}`,
+      };
+    }
+
+    const chosen = candidates[0];
+    const itemChanges = buildChangesForType(chosen.type);
+    if (!hasAnyEditChange(itemChanges)) {
+      const cmd = chosen.type === 'JADWAL' ? '/uj' : chosen.type === 'REMINDER' ? '/ur' : '/uk';
+      const label =
+        chosen.type === 'JADWAL'
+          ? formatJadwalLabel(chosen.item)
+          : chosen.type === 'REMINDER'
+            ? formatReminderLabel(chosen.item)
+            : formatOutboundLabel(chosen.item);
+      return {
+        updatedCount: 0,
+        text:
+          `✏️ *Target Ditemukan:*\n• ${label}\n\n` +
+          `Belum ada perubahan yang disebutkan. Contoh:\n` +
+          `• \`${cmd} #${chosen.item.id} | 08:30\`\n` +
+          `• \`${cmd} #${chosen.item.id} | rabu 09:00\`\n` +
+          `• \`${cmd} #${chosen.item.id} | nama Judul Baru\``,
+      };
+    }
+
+    const res = applySingleAlarmEdit(chosen.type, chosen.item, itemChanges, { nowParts, now });
+    const pendingNote = res.stoppedPending
+      ? `\n\n_🛑 ${res.stoppedPending} pengingat berulang lama yang sedang berjalan ikut dihentikan agar mengikuti jadwal baru._`
+      : '';
+    return {
+      updatedCount: 1,
+      text: `✏️ *Jadwal / Alarm Berhasil Diubah:*\n${res.line}${pendingNote}`,
+    };
+  }
+
+  // 3. Extract filter time/date/weekday/daily from rawQuery
+  let workingQuery = rawQuery;
+  let effectiveJam = filterJam ? normalizeJam(filterJam) : null;
+  if (!effectiveJam && workingQuery) {
+    const clk = extractClockFromDeleteQuery(workingQuery);
+    if (clk) {
+      effectiveJam = clk.jam;
+      workingQuery = workingQuery.replace(clk.matched, ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  let effectiveTanggal = filterTanggal ? normalizeDateStr(filterTanggal) : null;
+  if (!effectiveTanggal && workingQuery) {
+    const isoMatch = workingQuery.match(/\b(\d{4}-\d{1,2}-\d{1,2})\b/);
+    if (isoMatch && normalizeDateStr(isoMatch[1])) {
+      effectiveTanggal = normalizeDateStr(isoMatch[1]);
+      workingQuery = workingQuery.replace(isoMatch[0], ' ').replace(/\s+/g, ' ').trim();
+    } else if (/\blusa\b/i.test(workingQuery)) {
+      effectiveTanggal = shiftDateStr(nowParts.dateStr, 2);
+      workingQuery = workingQuery.replace(/\blusa\b/gi, ' ').replace(/\s+/g, ' ').trim();
+    } else if (/\bbesok\b/i.test(workingQuery)) {
+      effectiveTanggal = shiftDateStr(nowParts.dateStr, 1);
+      workingQuery = workingQuery.replace(/\bbesok\b/gi, ' ').replace(/\s+/g, ' ').trim();
+    } else if (/\bhari\s+ini\b/i.test(workingQuery)) {
+      effectiveTanggal = nowParts.dateStr;
+      workingQuery = workingQuery.replace(/\bhari\s+ini\b/gi, ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  let isHarian = false;
+  if (workingQuery && /\b(?:setiap\s+hari|tiap\s+hari|harian|daily)\b/i.test(workingQuery)) {
+    isHarian = true;
+    workingQuery = workingQuery.replace(/\b(?:setiap\s+hari|tiap\s+hari|harian|daily)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  let effectiveHari = filterHari ? normalizeHari(filterHari) : null;
+  let hariExtractedFromQuery = false;
+  const queryBeforeHari = workingQuery;
+  if (!effectiveHari && workingQuery) {
+    const dayMatch = workingQuery.match(/\b(?:hari\s+)?(senin|selasa|rabu|kamis|jum'?at|sabtu|minggu|ahad)\b/i);
+    if (dayMatch) {
+      effectiveHari = normalizeHari(dayMatch[1]);
+      hariExtractedFromQuery = true;
+      workingQuery = workingQuery.replace(dayMatch[0], ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  const contactFilter = resolveDeleteContactFilter(rawTarget);
+  const keywordTokens = tokenizeDeleteKeyword(workingQuery);
+
+  // 4. Special shortcut: "terakhir" / "terbaru" / "tadi"
+  const isLatestShortcut =
+    !effectiveJam &&
+    !effectiveHari &&
+    !effectiveTanggal &&
+    !isHarian &&
+    keywordTokens.length === 1 &&
+    /^(?:terakhir|terbaru|barusan|tadi|last|latest)$/.test(keywordTokens[0]);
+
+  if (isLatestShortcut) {
+    const latestJadwal =
+      normScope === 'ALL' || normScope === 'JADWAL'
+        ? jadwalRepo.list({ aktif: 1 }).sort((a, b) => b.id - a.id)[0] || null
+        : null;
+    const latestReminder =
+      normScope === 'ALL' || normScope === 'REMINDER'
+        ? reminderRepo.list({ selesai: 0 }).sort((a, b) => b.id - a.id)[0] || null
+        : null;
+    const latestOutbound =
+      normScope === 'ALL' || normScope === 'OUTBOUND'
+        ? outboundAlarmRepo
+            .list({ aktif: 1 })
+            .filter((a) => matchesOutboundContact(a, contactFilter))
+            .sort((a, b) => b.id - a.id)[0] || null
+        : null;
+
+    const latestCandidates = [];
+    if (latestJadwal) latestCandidates.push({ type: 'JADWAL', item: latestJadwal });
+    if (latestReminder) latestCandidates.push({ type: 'REMINDER', item: latestReminder });
+    if (latestOutbound) latestCandidates.push({ type: 'OUTBOUND', item: latestOutbound });
+
+    if (!latestCandidates.length) {
+      return { updatedCount: 0, text: formatActiveAlarmsForEdit(normScope) };
+    }
+    if (latestCandidates.length === 1) {
+      const only = latestCandidates[0];
+      return editOwnerAlarms({
+        scope: only.type,
+        query: `#${only.item.id}`,
+        changeSpec,
+        newNama,
+        newJam,
+        newHari,
+        newTanggal,
+        newIsRutin,
+        newRepeatUntilOk,
+        newIntervalMin,
+        newRingLoud,
+        shiftMinutes,
+        now,
+      });
+    }
+    const specHint = changeSpec ? ` | ${changeSpec}` : ' | 08:30';
+    const lines = latestCandidates.map((c) => {
+      if (c.type === 'JADWAL') return `• Jadwal Pribadi: ${formatJadwalLabel(c.item)} → \`/uj #${c.item.id}${specHint}\``;
+      if (c.type === 'REMINDER') return `• Pengingat Cepat: ${formatReminderLabel(c.item)} → \`/ur #${c.item.id}${specHint}\``;
+      return `• Alarm Nomor Lain: ${formatOutboundLabel(c.item)} → \`/uk #${c.item.id}${specHint}\``;
+    });
+    return {
+      updatedCount: 0,
+      ambiguous: true,
+      text: `✏️ *Ada beberapa kategori alarm aktif. Pilih alarm terakhir yang ingin diubah:*\n\n${lines.join('\n')}`,
+    };
+  }
+
+  const hasFilter =
+    Boolean(effectiveJam) ||
+    Boolean(effectiveHari) ||
+    Boolean(effectiveTanggal) ||
+    isHarian ||
+    Boolean(contactFilter) ||
+    keywordTokens.length > 0;
+
+  if (!hasFilter) {
+    return {
+      updatedCount: 0,
+      listed: true,
+      text: formatActiveAlarmsForEdit(normScope),
+    };
+  }
+
+  // 5. Collect matches across active alarms in target scope
+  const collectMatches = (targetScope, { overrideHari = effectiveHari, overrideTokens = keywordTokens } = {}) => {
+    const matchedJadwal = [];
+    const matchedReminders = [];
+    const matchedOutbound = [];
+
+    if (targetScope === 'ALL' || targetScope === 'JADWAL') {
+      const allJadwal = jadwalRepo.list({ aktif: 1 });
+      for (const j of allJadwal) {
+        if (effectiveJam && j.jam !== effectiveJam) continue;
+        if (isHarian && String(j.hari || '').toLowerCase() !== 'setiap hari') continue;
+        if (overrideHari && String(j.hari || '').toLowerCase() !== overrideHari.toLowerCase()) continue;
+        if (effectiveTanggal && !overrideHari) {
+          const targetDay = getHariFromDateStr(effectiveTanggal).toLowerCase();
+          const sameDate = j.tanggal === effectiveTanggal;
+          const rutinSameDay = Number(j.is_rutin) === 1 && String(j.hari || '').toLowerCase() === targetDay;
+          if (!sameDate && !rutinSameDay) continue;
+        }
+        if (overrideTokens.length > 0) {
+          const hay = normalizeSearchStr(`${j.nama} ${j.hari || ''} ${j.tanggal || ''} ${j.jam}`);
+          if (!overrideTokens.every((t) => hay.includes(t))) continue;
+        }
+        matchedJadwal.push(j);
+      }
+    }
+
+    if (targetScope === 'ALL' || targetScope === 'REMINDER') {
+      const allRem = reminderRepo.list({ selesai: 0 });
+      for (const r of allRem) {
+        if (isHarian) continue;
+        const rDate = String(r.trigger_at || '').slice(0, 10);
+        const rJam = String(r.trigger_at || '').slice(11, 16);
+        const rHari = rDate ? getHariFromDateStr(rDate) : '';
+        if (effectiveJam && rJam !== effectiveJam) continue;
+        if (effectiveTanggal && rDate !== effectiveTanggal) continue;
+        if (overrideHari && !effectiveTanggal && rHari.toLowerCase() !== overrideHari.toLowerCase()) continue;
+        if (overrideTokens.length > 0) {
+          const hay = normalizeSearchStr(`${r.pesan} ${r.trigger_at} ${rHari}`);
+          if (!overrideTokens.every((t) => hay.includes(t))) continue;
+        }
+        matchedReminders.push(r);
+      }
+    }
+
+    if (targetScope === 'ALL' || targetScope === 'OUTBOUND') {
+      const allOut = outboundAlarmRepo.list({ aktif: 1 });
+      for (const a of allOut) {
+        if (!matchesOutboundContact(a, contactFilter)) continue;
+        if (effectiveJam && a.jam !== effectiveJam) continue;
+        if (isHarian && a.mode !== 'HARIAN') continue;
+        if (overrideHari && !String(a.hari || '').toLowerCase().includes(overrideHari.toLowerCase())) continue;
+        if (effectiveTanggal && a.tanggal !== effectiveTanggal) continue;
+        if (!matchesOutboundTokens(a, overrideTokens)) continue;
+        matchedOutbound.push(a);
+      }
+    }
+
+    return { matchedJadwal, matchedReminders, matchedOutbound };
+  };
+
+  let { matchedJadwal, matchedReminders, matchedOutbound } = collectMatches(normScope);
+  let totalMatches = matchedJadwal.length + matchedReminders.length + matchedOutbound.length;
+
+  // If a weekday word inside the title (e.g. "Rapat Senin Pagi" scheduled on Kamis) caused 0 matches, retry treating it as keyword
+  if (totalMatches === 0 && hariExtractedFromQuery) {
+    const titleTokens = tokenizeDeleteKeyword(queryBeforeHari);
+    const retry = collectMatches(normScope, { overrideHari: null, overrideTokens: titleTokens });
+    const retryTotal = retry.matchedJadwal.length + retry.matchedReminders.length + retry.matchedOutbound.length;
+    if (retryTotal > 0) {
+      matchedJadwal = retry.matchedJadwal;
+      matchedReminders = retry.matchedReminders;
+      matchedOutbound = retry.matchedOutbound;
+      totalMatches = retryTotal;
+    }
+  }
+
+  if (totalMatches === 0 && allowFallbackAll && normScope !== 'ALL' && !contactFilter) {
+    const fallback = collectMatches('ALL');
+    const fbTotal =
+      fallback.matchedJadwal.length + fallback.matchedReminders.length + fallback.matchedOutbound.length;
+    if (fbTotal > 0) {
+      matchedJadwal = fallback.matchedJadwal;
+      matchedReminders = fallback.matchedReminders;
+      matchedOutbound = fallback.matchedOutbound;
+      totalMatches = fbTotal;
+    }
+  }
+
+  if (totalMatches === 0) {
+    const descParts = [];
+    if (rawTarget) descParts.push(`ke ${rawTarget}`);
+    if (effectiveHari) descParts.push(effectiveHari);
+    if (effectiveTanggal) descParts.push(effectiveTanggal);
+    if (effectiveJam) descParts.push(`${effectiveJam} WIB`);
+    if (isHarian) descParts.push('Harian');
+    if (keywordTokens.length) descParts.push(keywordTokens.join(' '));
+    const desc = descParts.join(' ') || rawQuery || 'kriteria tersebut';
+    const listCmd =
+      normScope === 'JADWAL' ? '/uj' : normScope === 'REMINDER' ? '/ur' : normScope === 'OUTBOUND' ? '/uk' : '/ua';
+    return {
+      updatedCount: 0,
+      text: `Tidak ditemukan jadwal/alarm aktif yang cocok dengan *"${desc}"*.\nKetik \`${listCmd}\` untuk melihat daftar aktif beserta ID-nya.`,
+    };
+  }
+
+  // 6. Detect single dual-recipient pair (same jam & same message in jadwal + outbound)
+  const isDualPair =
+    matchedJadwal.length === 1 &&
+    matchedOutbound.length === 1 &&
+    matchedReminders.length === 0 &&
+    matchedJadwal[0].jam === matchedOutbound[0].jam &&
+    normalizeSearchStr(matchedJadwal[0].nama) === normalizeSearchStr(matchedOutbound[0].pesan);
+
+  // 7. Safely disambiguate when multiple distinct schedules/alarms match
+  if (totalMatches > 1 && !isDualPair) {
+    const specHint = changeSpec ? ` | ${changeSpec}` : previewChanges.newJam ? ` | ${previewChanges.newJam}` : ' | 08:30';
+    const sections = [];
+    if (matchedJadwal.length) {
+      sections.push(
+        `📅 *Jadwal / Alarm Pribadi (${matchedJadwal.length}):*\n` +
+          matchedJadwal.map((j) => `• ${formatJadwalLabel(j)} → \`/uj #${j.id}${specHint}\``).join('\n')
+      );
+    }
+    if (matchedReminders.length) {
+      sections.push(
+        `⏰ *Pengingat Cepat (${matchedReminders.length}):*\n` +
+          matchedReminders.map((r) => `• ${formatReminderLabel(r)} → \`/ur #${r.id}${specHint}\``).join('\n')
+      );
+    }
+    if (matchedOutbound.length) {
+      sections.push(
+        `📤 *Alarm Nomor Lain (${matchedOutbound.length}):*\n` +
+          matchedOutbound.map((a) => `• ${formatOutboundLabel(a)} → \`/uk #${a.id}${specHint}\``).join('\n')
+      );
+    }
+
+    return {
+      updatedCount: 0,
+      ambiguous: true,
+      text:
+        `✏️ *Ditemukan ${totalMatches} jadwal/alarm yang cocok:*\n\n${sections.join('\n\n')}\n\n` +
+        `_Sebutkan lebih spesifik (nama/hari/jam) atau ubah langsung pakai ID seperti contoh di atas._`,
+    };
+  }
+
+  // 8. Ensure at least one actual change was provided
+  if (!anyChange) {
+    const firstType = matchedJadwal.length ? 'JADWAL' : matchedReminders.length ? 'REMINDER' : 'OUTBOUND';
+    const firstItem = matchedJadwal[0] || matchedReminders[0] || matchedOutbound[0];
+    const cmd = firstType === 'JADWAL' ? '/uj' : firstType === 'REMINDER' ? '/ur' : '/uk';
+    const label =
+      firstType === 'JADWAL'
+        ? formatJadwalLabel(firstItem)
+        : firstType === 'REMINDER'
+          ? formatReminderLabel(firstItem)
+          : formatOutboundLabel(firstItem);
+    return {
+      updatedCount: 0,
+      text:
+        `✏️ *Target Ditemukan:*\n• ${label}\n\n` +
+        `Belum ada perubahan waktu/hari/nama yang disebutkan. Contoh:\n` +
+        `• \`${cmd} #${firstItem.id} | 08:30\`\n` +
+        `• \`${cmd} #${firstItem.id} | rabu 09:00\`\n` +
+        `• \`${cmd} #${firstItem.id} | nama Judul Baru\``,
+    };
+  }
+
+  // 9. Apply update to matched item (or dual-recipient pair)
+  const editedLines = [];
+  let stoppedPendingTotal = 0;
+
+  for (const j of matchedJadwal) {
+    const res = applySingleAlarmEdit('JADWAL', j, buildChangesForType('JADWAL'), { nowParts, now });
+    editedLines.push(res.line);
+    stoppedPendingTotal += res.stoppedPending;
+  }
+  for (const r of matchedReminders) {
+    const res = applySingleAlarmEdit('REMINDER', r, buildChangesForType('REMINDER'), { nowParts, now });
+    editedLines.push(res.line);
+    stoppedPendingTotal += res.stoppedPending;
+  }
+  for (const a of matchedOutbound) {
+    const res = applySingleAlarmEdit('OUTBOUND', a, buildChangesForType('OUTBOUND'), { nowParts, now });
+    editedLines.push(res.line);
+    stoppedPendingTotal += res.stoppedPending;
+  }
+
+  const pendingNote =
+    stoppedPendingTotal > 0
+      ? `\n\n_🛑 ${stoppedPendingTotal} pengingat berulang lama yang sedang berjalan ikut dihentikan agar mengikuti jadwal baru._`
+      : '';
+
+  return {
+    updatedCount: editedLines.length,
+    text: `✏️ *${editedLines.length} Jadwal / Alarm Berhasil Diubah:*\n${editedLines.join('\n')}${pendingNote}`,
+  };
+}
+
 function buildHelpText() {
   return [
     '⚡ *Daftar Perintah Cepat (0ms Instan)*',
@@ -911,6 +2158,7 @@ function buildHelpText() {
     '📅 *Jadwal, Presensi & Snooze*',
     '• `/j` — Lihat jadwal hari ini',
     '• `/j <hari/YYYY-MM-DD> <HH:MM> <nama> [ring]`',
+    '• `/uj <#id/nama> | <hari/tgl/jam/nama baru>` — Ubah jadwal/alarm pribadi (`/ej`, `/ua`)',
     '• `/hj [kata kunci / jam / #id / semua]` — Hapus jadwal/alarm pribadi',
     '• `/ha [kata kunci / jam / #id / semua]` — Hapus alarm (semua jenis)',
     '• `/ok` _(atau balas `ok`)_ — Hentikan pengingat presensi berulang (tiap 20m)',
@@ -923,6 +2171,7 @@ function buildHelpText() {
     '• `/vip` atau `/vip <kontak/no> <on|off>` — Atur izin Mode Pacar VIP Terbatas',
     '• `/kirim` — Lihat daftar alarm ke nomor lain & antrean aktif',
     '• `/kirim <kontak/no> <sekarang|harian|hari|YYYY-MM-DD> [HH:MM] | <pesan> [| interval_m]` _(bisa lampirkan foto)_',
+    '• `/uk <#id/kontak> | <harian/hari/jam> [| <pesan baru>]` — Ubah jadwal alarm ke nomor lain',
     '• `/hk [kontak / pesan / #id / semua]` — Hapus jadwal alarm ke nomor lain',
     '• `/stopkirim [kontak/no]` — Hentikan pengingat berulang ke nomor lain',
     '• `/gambar <deskripsi>` — Generate gambar AI gratis',
@@ -944,7 +2193,7 @@ function buildHelpText() {
     '• `/rk [hari|minggu|bulan]` — Rekap keuangan & saldo',
     '',
     '🔥 *Produktivitas & Pengingat Cepat*',
-    '• `/r <30m|2j> <pesan>` — Pengingat instan (`/r` lihat daftar, `/hr` hapus)',
+    '• `/r <30m|2j> <pesan>` — Pengingat instan (`/r` lihat, `/ur` ubah, `/hr` hapus)',
     '• `/h` — Lihat habit hari ini & streak',
     '• `/h + <nama>` — Tambah habit baru',
     '• `/h <kata kunci>` — Centang habit hari ini',
@@ -1308,13 +2557,20 @@ export async function handleSlashCommand({
           (j, i) => `${i + 1}. \`#${j.id}\` *${j.jam} WIB* — ${j.nama} _(${j.is_rutin ? 'Rutin' : 'Sekali'})_`
         );
         return {
-          text: `📅 *Jadwal Hari Ini (${nowParts.hari}, ${nowParts.dateStr}):*\n\n${lines.join('\n')}\n\n_Hapus cepat: \`/hj #id\` atau \`/hj <nama/jam>\`._`,
+          text: `📅 *Jadwal Hari Ini (${nowParts.hari}, ${nowParts.dateStr}):*\n\n${lines.join('\n')}\n\n_Ubah: \`/uj #id | <hari/jam baru>\` • Hapus: \`/hj #id\` atau \`/hj <nama/jam>\`._`,
         };
       }
 
       const jDelSub = args.match(/^(?:hapus|del|delete)(?:\s+([\s\S]*))?$/i);
       if (jDelSub) {
         const res = deleteOwnerAlarms({ scope: 'JADWAL', query: (jDelSub[1] || '').trim(), now });
+        return { text: res.text };
+      }
+
+      const jEditSub = args.match(/^(?:ubah|edit|ganti|update)(?:\s+([\s\S]*))?$/i);
+      if (jEditSub) {
+        const { query: editQ, changeSpec } = splitEditCommandArgs((jEditSub[1] || '').trim(), 'JADWAL');
+        const res = editOwnerAlarms({ scope: 'JADWAL', query: editQ, changeSpec, now });
         return { text: res.text };
       }
 
@@ -1427,6 +2683,42 @@ export async function handleSlashCommand({
     case 'hapuskirim':
     case 'dk': {
       const res = deleteOwnerAlarms({ scope: 'OUTBOUND', query: args, now });
+      return { text: res.text };
+    }
+
+    case 'uj':
+    case 'ej':
+    case 'ubahjadwal':
+    case 'editjadwal': {
+      const { query: editQ, changeSpec } = splitEditCommandArgs(args, 'JADWAL');
+      const res = editOwnerAlarms({ scope: 'JADWAL', query: editQ, changeSpec, now });
+      return { text: res.text };
+    }
+
+    case 'ua':
+    case 'ea':
+    case 'ubahalarm':
+    case 'editalarm': {
+      const { query: editQ, changeSpec } = splitEditCommandArgs(args, 'ALL');
+      const res = editOwnerAlarms({ scope: 'ALL', query: editQ, changeSpec, now });
+      return { text: res.text };
+    }
+
+    case 'ur':
+    case 'er':
+    case 'ubahreminder':
+    case 'editreminder': {
+      const { query: editQ, changeSpec } = splitEditCommandArgs(args, 'REMINDER');
+      const res = editOwnerAlarms({ scope: 'REMINDER', query: editQ, changeSpec, now });
+      return { text: res.text };
+    }
+
+    case 'uk':
+    case 'ek':
+    case 'ubahkirim':
+    case 'editkirim': {
+      const { query: editQ, changeSpec } = splitEditCommandArgs(args, 'OUTBOUND');
+      const res = editOwnerAlarms({ scope: 'OUTBOUND', query: editQ, changeSpec, now });
       return { text: res.text };
     }
 
@@ -1997,7 +3289,7 @@ export async function handleSlashCommand({
                   return `${i + 1}. \`#${a.id}\` *${a.target_nama}* — ${when} WIB (${rep})\n    "${a.pesan}"`;
                 })
                 .join('\n') +
-              '\n\n_Hapus jadwal: `/hk #id` atau `/hk <kontak/pesan>`._'
+              '\n\n_Ubah: `/uk #id | <harian/hari/jam>` • Hapus: `/hk #id` atau `/hk <kontak/pesan>`._'
           );
         }
         if (!blocks.length) {
@@ -2015,6 +3307,13 @@ export async function handleSlashCommand({
       const kDelSub = args.match(/^(?:hapus|del|delete)(?:\s+([\s\S]*))?$/i);
       if (kDelSub && !args.includes('|')) {
         const res = deleteOwnerAlarms({ scope: 'OUTBOUND', query: (kDelSub[1] || '').trim(), now });
+        return { text: res.text };
+      }
+
+      const kEditSub = args.match(/^(?:ubah|edit|ganti|update)(?:\s+([\s\S]*))?$/i);
+      if (kEditSub) {
+        const { query: editQ, changeSpec } = splitEditCommandArgs((kEditSub[1] || '').trim(), 'OUTBOUND');
+        const res = editOwnerAlarms({ scope: 'OUTBOUND', query: editQ, changeSpec, now });
         return { text: res.text };
       }
 

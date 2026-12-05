@@ -785,25 +785,31 @@ router.post('/jadwal', (req, res) => {
   }
 });
 
-router.put('/jadwal/:id', (req, res) => {
+function handleJadwalUpdate(req, res) {
   try {
+    const existing = jadwalRepo.getById(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Jadwal tidak ditemukan.' });
     const updated = jadwalRepo.update(req.params.id, req.body || {});
     if (!updated) return res.status(404).json({ error: 'Jadwal tidak ditemukan.' });
+    const scheduleChanged =
+      existing.jam !== updated.jam ||
+      existing.hari !== updated.hari ||
+      existing.tanggal !== updated.tanggal ||
+      Number(existing.is_rutin) !== Number(updated.is_rutin) ||
+      Number(updated.aktif) === 0;
+    if (scheduleChanged) {
+      presensiPendingRepo.acknowledgeByJadwalId(existing.id, getWibParts().dateTimeStr);
+    }
+    emitDataChange('jadwal', 'api');
     return res.json(updated);
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
-});
+}
 
-router.patch('/jadwal/:id', (req, res) => {
-  try {
-    const updated = jadwalRepo.update(req.params.id, req.body || {});
-    if (!updated) return res.status(404).json({ error: 'Jadwal tidak ditemukan.' });
-    return res.json(updated);
-  } catch (err) {
-    return res.status(400).json({ error: err.message });
-  }
-});
+router.put('/jadwal/:id', handleJadwalUpdate);
+
+router.patch('/jadwal/:id', handleJadwalUpdate);
 
 router.delete('/jadwal/:id', (req, res) => {
   const existing = jadwalRepo.getById(req.params.id);
@@ -1576,12 +1582,23 @@ router.post('/outbound', optionalOutboundImageUpload, async (req, res) => {
 
 function handleOutboundUpdate(req, res) {
   try {
+    const existing = outboundAlarmRepo.getById(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Alarm nomor lain tidak ditemukan.' });
     const patch = { ...(req.body || {}) };
     if (req.file) {
       patch.media_path = `uploads/outbound/${req.file.filename}`;
     }
     const updated = outboundAlarmRepo.update(req.params.id, patch);
     if (!updated) return res.status(404).json({ error: 'Alarm nomor lain tidak ditemukan.' });
+    const scheduleChanged =
+      existing.jam !== updated.jam ||
+      existing.mode !== updated.mode ||
+      existing.hari !== updated.hari ||
+      existing.tanggal !== updated.tanggal ||
+      Number(updated.aktif) === 0;
+    if (scheduleChanged) {
+      outboundPendingRepo.acknowledgeByAlarmId(existing.id, getWibParts().dateTimeStr, 'OWNER');
+    }
     emitDataChange('outbound', 'api');
     return res.json(updated);
   } catch (err) {

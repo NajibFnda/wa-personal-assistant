@@ -2520,4 +2520,359 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
       assert.match(vipRes.text, /khusus untuk pemilik bot/i, `VIP must be blocked from ${ownerDelCmd}`);
     }
   });
+
+  it('19. Owner Schedule & Alarm Editing via WhatsApp Chat (/uj, /ua, /ur, /uk, Natural Language UBAH_JADWAL & Pending Sync)', async () => {
+    const { handleSlashCommand } = await import('../src/services/commands.js');
+    const { tryLocalFastIntent } = await import('../src/services/gemini.js');
+    const { handleVipMessageInput } = await import('../src/services/whatsapp.js');
+    const {
+      contactRepo,
+      outboundAlarmRepo,
+      outboundPendingRepo,
+      presensiPendingRepo,
+      reminderRepo,
+    } = await import('../src/config/db.js');
+
+    const now = new Date('2026-12-05T09:00:00+07:00');
+
+    // Reset active alarms so assertions are 100% deterministic
+    for (const j of jadwalRepo.list()) jadwalRepo.remove(j.id);
+    for (const r of reminderRepo.list()) reminderRepo.remove(r.id);
+    for (const a of outboundAlarmRepo.list()) outboundAlarmRepo.remove(a.id);
+    presensiPendingRepo.acknowledgeAll('2026-12-05 09:00');
+    outboundPendingRepo.acknowledgeAll('2026-12-05 09:00', 'OWNER');
+
+    contactRepo.upsert({ nama: 'Pacar', nomor: '6281299988877', can_use_bot: 1 });
+
+    const j1 = jadwalRepo.create({
+      nama: 'Presensi Sistem Terdistribusi',
+      hari: 'Selasa',
+      jam: '07:50',
+      is_rutin: 1,
+      aktif: 1,
+      repeat_until_ok: 1,
+    });
+    const j2 = jadwalRepo.create({
+      nama: 'Presensi Kecerdasan Buatan',
+      hari: 'Kamis',
+      jam: '08:30',
+      is_rutin: 1,
+      aktif: 1,
+      repeat_until_ok: 1,
+    });
+    const j3 = jadwalRepo.create({
+      nama: 'Minum Obat Malam',
+      tanggal: '2026-12-05',
+      jam: '21:00',
+      is_rutin: 0,
+      aktif: 1,
+      repeat_until_ok: 0,
+      ring_loud: 1,
+    });
+    presensiPendingRepo.create({
+      jadwal_id: j1.id,
+      nama: j1.nama,
+      tanggal: '2026-12-05',
+      jam_awal: '07:50',
+      interval_menit: 20,
+      next_trigger_at: '2026-12-05 09:20',
+    });
+
+    const r1 = reminderRepo.create({ pesan: 'Angkat jemuran', trigger_at: '2026-12-05 10:30' });
+    const o1 = outboundAlarmRepo.create({
+      target_nama: 'Pacar',
+      target_nomor: '6281299988877',
+      pesan: 'Bangun kuliah!',
+      mode: 'HARIAN',
+      jam: '06:00',
+      repeat_until_ok: 1,
+    });
+    outboundPendingRepo.create({
+      alarm_id: o1.id,
+      target_nama: o1.target_nama,
+      target_nomor: o1.target_nomor,
+      pesan: o1.pesan,
+      tanggal: '2026-12-05',
+      jam_awal: '06:00',
+      interval_menit: 10,
+      next_trigger_at: '2026-12-05 09:10',
+    });
+
+    // 1. /help includes new edit commands
+    const helpRes = await handleSlashCommand({ text: '/help', now });
+    assert.match(helpRes.text, /\/uj/);
+    assert.match(helpRes.text, /\/ua/);
+    assert.match(helpRes.text, /\/ur/);
+    assert.match(helpRes.text, /\/uk/);
+
+    // 2. Empty /uj safely lists active schedules without changing anything
+    const listRes = await handleSlashCommand({ text: '/uj', now });
+    assert.match(listRes.text, /Daftar Alarm Aktif untuk Diubah/);
+    assert.match(listRes.text, new RegExp(`#${j1.id}`));
+    assert.equal(jadwalRepo.getById(j1.id).jam, '07:50');
+
+    // 3. Ambiguous edit ("/uj presensi | 09:00") safely disambiguates without overwriting either
+    const ambigRes = await handleSlashCommand({ text: '/uj presensi | 09:00', now });
+    assert.match(ambigRes.text, /Ditemukan 2 jadwal\/alarm yang cocok/);
+    assert.equal(jadwalRepo.getById(j1.id).jam, '07:50');
+    assert.equal(jadwalRepo.getById(j2.id).jam, '08:30');
+
+    // 4. Pipe edit by #ID ("/uj #<j1> | rabu 09:00") updates day + time AND stops stale presensi_pending!
+    const editJ1 = await handleSlashCommand({ text: `/uj #${j1.id} | rabu 09:00`, now });
+    assert.match(editJ1.text, /Berhasil Diubah/);
+    assert.match(editJ1.text, /Rabu 09:00 WIB/);
+    assert.match(editJ1.text, /ikut dihentikan/i);
+    const updatedJ1 = jadwalRepo.getById(j1.id);
+    assert.equal(updatedJ1.hari, 'Rabu');
+    assert.equal(updatedJ1.jam, '09:00');
+    assert.equal(updatedJ1.is_rutin, 1);
+    assert.equal(presensiPendingRepo.listActive().length, 0, 'Stale presensi_pending must stop when schedule time changes');
+
+    // 5. Direct ID shorthand + subcommand "/j ubah" to "setiap hari 05:30 ring"
+    const editJ1Daily = await handleSlashCommand({ text: `/j ubah #${j1.id} setiap hari 05:30 ring`, now });
+    assert.match(editJ1Daily.text, /Setiap Hari 05:30 WIB/);
+    const updatedJ1Daily = jadwalRepo.getById(j1.id);
+    assert.equal(updatedJ1Daily.hari, 'Setiap Hari');
+    assert.equal(updatedJ1Daily.jam, '05:30');
+    assert.equal(updatedJ1Daily.is_rutin, 1);
+    assert.equal(updatedJ1Daily.ring_loud, 1);
+
+    // 6. Natural language fast-path: "ubah jadwal presensi kecerdasan buatan jadi jam 10:15"
+    const natTime = tryLocalFastIntent({
+      text: 'ubah jadwal presensi kecerdasan buatan jadi jam 10:15',
+      hasMedia: false,
+      now,
+    });
+    assert.equal(natTime?.intent, 'UBAH_JADWAL');
+    assert.equal(natTime?.payload?.scope_alarm, 'JADWAL');
+    const execNatTime = await executeIntent({
+      result: natTime,
+      rawText: 'ubah jadwal presensi kecerdasan buatan jadi jam 10:15',
+      now,
+    });
+    assert.match(execNatTime.text, /10:15 WIB/);
+    assert.equal(jadwalRepo.getById(j2.id).jam, '10:15');
+    assert.equal(jadwalRepo.getById(j2.id).hari, 'Kamis');
+
+    // 7. Natural language reschedule to tomorrow + ring toggle ("pindahin jadwal minum obat ke besok jam 20:30" & "tanpa ring")
+    const natMove = tryLocalFastIntent({
+      text: 'pindahin jadwal minum obat ke besok jam 20:30',
+      hasMedia: false,
+      now,
+    });
+    assert.equal(natMove?.intent, 'UBAH_JADWAL');
+    const execNatMove = await executeIntent({
+      result: natMove,
+      rawText: 'pindahin jadwal minum obat ke besok jam 20:30',
+      now,
+    });
+    assert.match(execNatMove.text, /2026-12-06 20:30 WIB/);
+    const movedJ3 = jadwalRepo.getById(j3.id);
+    assert.equal(movedJ3.tanggal, '2026-12-06');
+    assert.equal(movedJ3.jam, '20:30');
+    assert.equal(movedJ3.is_rutin, 0);
+
+    const natNoRing = tryLocalFastIntent({ text: 'ubah jadwal minum obat tanpa ring', hasMedia: false, now });
+    assert.equal(natNoRing?.intent, 'UBAH_JADWAL');
+    await executeIntent({ result: natNoRing, rawText: 'ubah jadwal minum obat tanpa ring', now });
+    assert.equal(jadwalRepo.getById(j3.id).ring_loud, 0);
+
+    // 8. Explicit rename containing a weekday word ("ganti nama jadwal #<j2> jadi Rapat Senin Pagi") must NOT change hari!
+    const natRename = tryLocalFastIntent({
+      text: `ganti nama jadwal #${j2.id} jadi Rapat Senin Pagi`,
+      hasMedia: false,
+      now,
+    });
+    assert.equal(natRename?.intent, 'UBAH_JADWAL');
+    assert.equal(natRename?.payload?.nama_baru, 'Rapat Senin Pagi');
+    await executeIntent({
+      result: natRename,
+      rawText: `ganti nama jadwal #${j2.id} jadi Rapat Senin Pagi`,
+      now,
+    });
+    const renamedJ2 = jadwalRepo.getById(j2.id);
+    assert.equal(renamedJ2.nama, 'Rapat Senin Pagi');
+    assert.equal(renamedJ2.hari, 'Kamis', 'Explicit rename containing weekday word must keep original hari');
+
+    // 9. Relative time shift: mundur 30 menit (10:15 -> 10:45) and majukan 15 menit (10:45 -> 10:30)
+    const natShiftDown = tryLocalFastIntent({
+      text: 'geser jadwal rapat senin pagi mundur 30 menit',
+      hasMedia: false,
+      now,
+    });
+    assert.equal(natShiftDown?.intent, 'UBAH_JADWAL');
+    await executeIntent({
+      result: natShiftDown,
+      rawText: 'geser jadwal rapat senin pagi mundur 30 menit',
+      now,
+    });
+    assert.equal(jadwalRepo.getById(j2.id).jam, '10:45');
+
+    const natShiftUp = tryLocalFastIntent({
+      text: 'majukan jadwal rapat senin pagi 15 menit',
+      hasMedia: false,
+      now,
+    });
+    assert.equal(natShiftUp?.intent, 'UBAH_JADWAL');
+    await executeIntent({
+      result: natShiftUp,
+      rawText: 'majukan jadwal rapat senin pagi 15 menit',
+      now,
+    });
+    assert.equal(jadwalRepo.getById(j2.id).jam, '10:30');
+
+    // 10. Quick reminder editing via natural language & /ur relative duration
+    const natRemEdit = tryLocalFastIntent({
+      text: 'ubah pengingat angkat jemuran jadi jam 11:45',
+      hasMedia: false,
+      now,
+    });
+    assert.equal(natRemEdit?.intent, 'UBAH_JADWAL');
+    await executeIntent({
+      result: natRemEdit,
+      rawText: 'ubah pengingat angkat jemuran jadi jam 11:45',
+      now,
+    });
+    assert.equal(reminderRepo.getById(r1.id).trigger_at, '2026-12-05 11:45');
+
+    const slashRemEdit = await handleSlashCommand({ text: `/ur #${r1.id} | 45m`, now });
+    assert.match(slashRemEdit.text, /2026-12-05 09:45 WIB/);
+    assert.equal(reminderRepo.getById(r1.id).trigger_at, '2026-12-05 09:45');
+
+    // 11. Outbound alarm editing via natural language ("ubah alarm ke pacar jam 6 pagi jadi jam 06:30") stops stale outbound_pending!
+    const natOutEdit = tryLocalFastIntent({
+      text: 'ubah alarm ke pacar jam 6 pagi jadi jam 06:30',
+      hasMedia: false,
+      now,
+    });
+    assert.equal(natOutEdit?.intent, 'UBAH_JADWAL');
+    assert.equal(natOutEdit?.payload?.scope_alarm, 'OUTBOUND');
+    assert.equal(natOutEdit?.payload?.target_kontak, 'pacar');
+    const execOutEdit = await executeIntent({
+      result: natOutEdit,
+      rawText: 'ubah alarm ke pacar jam 6 pagi jadi jam 06:30',
+      now,
+    });
+    assert.match(execOutEdit.text, /06:30 WIB/);
+    assert.match(execOutEdit.text, /ikut dihentikan/i);
+    assert.equal(outboundAlarmRepo.getById(o1.id).jam, '06:30');
+    assert.equal(outboundPendingRepo.listActive().length, 0, 'Stale outbound_pending must stop when outbound schedule changes');
+
+    // Outbound message + day edit via /uk pipe
+    const ukEdit = await handleSlashCommand({ text: `/uk #${o1.id} | senin 07:00 | Semangat kuliah sayang!`, now });
+    assert.match(ukEdit.text, /Tiap Senin 07:00 WIB/);
+    const updatedO1 = outboundAlarmRepo.getById(o1.id);
+    assert.equal(updatedO1.mode, 'MINGGUAN');
+    assert.equal(updatedO1.hari, 'Senin');
+    assert.equal(updatedO1.jam, '07:00');
+    assert.equal(updatedO1.pesan, 'Semangat kuliah sayang!');
+
+    // 12. Dual-recipient pair updated together cleanly via /ua
+    const dualJ = jadwalRepo.create({
+      nama: 'Steril soflens',
+      tanggal: '2026-12-05',
+      jam: '20:00',
+      is_rutin: 0,
+      aktif: 1,
+    });
+    const dualO = outboundAlarmRepo.create({
+      target_nama: 'Pacar',
+      target_nomor: '6281299988877',
+      pesan: 'Steril soflens',
+      mode: 'SEKALI',
+      tanggal: '2026-12-05',
+      jam: '20:00',
+      repeat_until_ok: 0,
+    });
+    const dualEdit = await handleSlashCommand({ text: '/ua steril soflens | 21:15', now });
+    assert.match(dualEdit.text, /2 Jadwal \/ Alarm Berhasil Diubah/);
+    assert.equal(jadwalRepo.getById(dualJ.id).jam, '21:15');
+    assert.equal(outboundAlarmRepo.getById(dualO.id).jam, '21:15');
+
+    // 13. Structured LLM UBAH_JADWAL payload execution
+    const aiEdit = await executeIntent({
+      result: {
+        intent: 'UBAH_JADWAL',
+        reply_message: 'Siap diubah!',
+        payload: {
+          scope_alarm: 'JADWAL',
+          kata_kunci: `#${j3.id}`,
+          hari_baru: 'Jumat',
+          jam_baru: '19:45',
+          is_rutin: true,
+          ring_loud: true,
+        },
+      },
+      rawText: 'jadwal minum obat jadi rutin tiap jumat jam 19:45 pakai ring',
+      now,
+    });
+    assert.match(aiEdit.text, /Tiap Jumat 19:45 WIB/);
+    const aiJ3 = jadwalRepo.getById(j3.id);
+    assert.equal(aiJ3.is_rutin, 1);
+    assert.equal(aiJ3.hari, 'Jumat');
+    assert.equal(aiJ3.tanggal, null);
+    assert.equal(aiJ3.jam, '19:45');
+    assert.equal(aiJ3.ring_loud, 1);
+
+    // 14. Fast-path safety distinctions
+    // Vault rename remains UBAH_VAULT
+    assert.equal(
+      tryLocalFastIntent({ text: 'ubah nama vault kripto jadi tugas kripto', hasMedia: false, now })?.intent,
+      'UBAH_VAULT'
+    );
+    // "ubah tugas ..." MUST NOT be hijacked as UBAH_JADWAL
+    assert.equal(tryLocalFastIntent({ text: 'ubah tugas kriptografi jadi besok', hasMedia: false, now }), null);
+    // Passive conversational edit MUST NOT be hijacked as TAMBAH_JADWAL
+    assert.notEqual(
+      tryLocalFastIntent({ text: 'jadwal selasa jam 8 diganti jadi jam 9 dong', hasMedia: false, now })?.intent,
+      'TAMBAH_JADWAL'
+    );
+    // Bare "ubah jadwal" lists safely without modifying anything
+    const bareEdit = tryLocalFastIntent({ text: 'ubah jadwal', hasMedia: false, now });
+    assert.equal(bareEdit?.intent, 'UBAH_JADWAL');
+    const bareEditExec = await executeIntent({ result: bareEdit, rawText: 'ubah jadwal', now });
+    assert.match(bareEditExec.text, /Daftar Alarm Aktif untuk Diubah/);
+
+    // 15. Web API PATCH /api/jadwal/:id & PATCH /api/outbound/:id stop stale pending queues on time change
+    presensiPendingRepo.create({
+      jadwal_id: j1.id,
+      nama: 'Presensi Test API Edit',
+      tanggal: '2026-12-05',
+      jam_awal: '05:30',
+      interval_menit: 20,
+      next_trigger_at: '2026-12-05 09:20',
+    });
+    const apiPatchJ = await fetch(`${baseUrl}/api/jadwal/${j1.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jam: '06:15' }),
+    });
+    assert.equal(apiPatchJ.status, 200);
+    assert.equal(presensiPendingRepo.listActive().length, 0);
+
+    outboundPendingRepo.create({
+      alarm_id: o1.id,
+      target_nama: o1.target_nama,
+      target_nomor: o1.target_nomor,
+      pesan: o1.pesan,
+      tanggal: '2026-12-05',
+      jam_awal: '07:00',
+      interval_menit: 10,
+      next_trigger_at: '2026-12-05 09:10',
+    });
+    const apiPatchO = await fetch(`${baseUrl}/api/outbound/${o1.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jam: '07:30' }),
+    });
+    assert.equal(apiPatchO.status, 200);
+    assert.equal(outboundPendingRepo.listActive().length, 0);
+
+    // 16. VIP Zero-Leak guard: owner edit slash commands remain strictly blocked for VIP users
+    const vipKey = { remoteJid: '6281299988877@s.whatsapp.net', fromMe: false };
+    for (const ownerEditCmd of ['/uj', '/ej', '/ua', '/ur', '/uk', '/ubahjadwal']) {
+      const vipRes = await handleVipMessageInput({ msgKey: vipKey, text: ownerEditCmd, now });
+      assert.match(vipRes.text, /khusus untuk pemilik bot/i, `VIP must be blocked from ${ownerEditCmd}`);
+    }
+  });
 });

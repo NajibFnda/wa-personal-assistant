@@ -848,7 +848,15 @@ export const jadwalRepo = {
           ? 1
           : 0;
 
-    let hari = fields.hari !== undefined ? normalizeHari(fields.hari) : existing.hari;
+    const isDailyField =
+      fields.hari !== undefined &&
+      /^\s*(?:setiap\s+hari|tiap\s+hari|harian|daily)\s*$/i.test(String(fields.hari || ''));
+    let hari =
+      fields.hari !== undefined
+        ? isDailyField
+          ? 'Setiap Hari'
+          : normalizeHari(fields.hari)
+        : existing.hari;
     let tanggal = fields.tanggal !== undefined ? normalizeDateStr(fields.tanggal) : existing.tanggal;
 
     if (is_rutin === 1) {
@@ -1750,6 +1758,41 @@ export const reminderRepo = {
 
   markDone(id) {
     db.prepare('UPDATE quick_reminders SET selesai = 1 WHERE id = ?').run(Number(id));
+    return this.getById(id);
+  },
+
+  update(id, fields = {}) {
+    const existing = this.getById(id);
+    if (!existing) return null;
+
+    const pesan = fields.pesan !== undefined ? String(fields.pesan || '').trim() : existing.pesan;
+    if (!pesan) throw new Error('Pesan pengingat wajib diisi.');
+
+    const trigger_at =
+      fields.trigger_at !== undefined ? normalizeDeadline(fields.trigger_at) : existing.trigger_at;
+    if (!trigger_at) throw new Error('Waktu pengingat tidak valid.');
+
+    const ring_loud =
+      fields.ring_loud !== undefined
+        ? fields.ring_loud === true || Number(fields.ring_loud) === 1
+          ? 1
+          : 0
+        : Number(existing.ring_loud) === 1
+          ? 1
+          : 0;
+
+    const selesai =
+      fields.selesai !== undefined
+        ? fields.selesai === true || Number(fields.selesai) === 1
+          ? 1
+          : 0
+        : Number(existing.selesai) === 1
+          ? 1
+          : 0;
+
+    db.prepare(
+      'UPDATE quick_reminders SET pesan = ?, trigger_at = ?, ring_loud = ?, selesai = ? WHERE id = ?'
+    ).run(pesan, trigger_at, ring_loud, selesai, Number(id));
     return this.getById(id);
   },
 

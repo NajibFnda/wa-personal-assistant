@@ -58,7 +58,7 @@ import {
   generatePartnerRecommendation,
   synthesizeMemoryAnswer,
 } from './gemini.js';
-import { deleteOwnerAlarms, handleSlashCommand } from './commands.js';
+import { deleteOwnerAlarms, editOwnerAlarms, handleSlashCommand } from './commands.js';
 import { emitDataChange } from './events.js';
 import {
   getLastReminder,
@@ -775,8 +775,39 @@ export async function executeIntent({
           : `${i + 1}. \`#${j.id}\` *${j.nama}* — ${j.hari}, ${j.tanggal} pukul ${j.jam} WIB`
       );
       return {
-        text: `📅 *${headerLabel} (${filtered.length}):*\n\n${lines.join('\n')}\n\n_Hapus cepat: \`/hj #id\` atau ketik "hapus alarm <nama/jam>"._`,
+        text: `📅 *${headerLabel} (${filtered.length}):*\n\n${lines.join('\n')}\n\n_Ubah: \`/uj #id | <hari/jam baru>\` • Hapus: \`/hj #id\` atau ketik "ubah/hapus jadwal <nama/jam>"._`,
       };
+    }
+
+    case 'UBAH_JADWAL': {
+      const scopeRaw = String(payload.scope_alarm || 'ALL').toUpperCase();
+      const queryStr = String(payload.kata_kunci || payload.judul || '').trim();
+      const res = editOwnerAlarms({
+        scope: scopeRaw,
+        query: queryStr,
+        filterJam: payload.jam || null,
+        filterHari: payload.hari || null,
+        filterTanggal: payload.tanggal || null,
+        targetKontak: payload.target_kontak || '',
+        changeSpec: payload.change_spec || '',
+        newNama: payload.nama_baru || null,
+        newJam: payload.jam_baru || null,
+        newHari: payload.hari_baru || null,
+        newTanggal: payload.tanggal_baru || null,
+        newIsRutin: payload.is_rutin !== undefined ? payload.is_rutin : null,
+        newRepeatUntilOk:
+          payload.is_presensi !== undefined
+            ? payload.is_presensi
+            : payload.ulang_sampai_ok !== undefined
+              ? payload.ulang_sampai_ok
+              : null,
+        newIntervalMin: payload.interval_menit !== undefined ? payload.interval_menit : null,
+        newRingLoud: payload.ring_loud !== undefined ? payload.ring_loud : null,
+        shiftMinutes: payload.geser_menit !== undefined ? payload.geser_menit : null,
+        allowFallbackAll: scopeRaw === 'JADWAL',
+        now,
+      });
+      return { text: res.text };
     }
 
     case 'HAPUS_ALARM': {

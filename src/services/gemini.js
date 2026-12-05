@@ -479,9 +479,16 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
   if (hasMedia || !clean) return null;
 
   // 1B. Rename Vault Item ("ubah nama di vault ini menjadi deca", "ganti nama kripto jadi tugas kripto", "rename jadi deca")
-  const vaultRenameMatch = clean.match(
-    /^(?:tolong\s+)?(?:ubah|ganti|edit|rename)\s+(?:nama|judul|label|kata\s+kunci)?\s*(?:(?:item|file|foto|gambar|link)\s+)?(?:(?:di|pada|dalam)\s+(?:quick\s+)?vault\s+)?(.*?)\s*(?:menjadi|jadi|ke)\s+(.+)$/i
-  );
+  const isNonVaultDomainEdit =
+    !/\bvault\b/i.test(clean) &&
+    /^(?:tolong\s+)?(?:ubah|ganti|edit|rename)\s+(?:(?:nama|judul|pesan|jam|waktu|hari|tanggal|tgl|deadline|nominal)\s+)?(?:jadwal|alarm|pengingat|reminder|presensi|tugas|deadline|habit|memori|catatan|wishlist|momen|kontak|pengeluaran|pemasukan|budget)\b/i.test(
+      clean
+    );
+  const vaultRenameMatch = !isNonVaultDomainEdit
+    ? clean.match(
+        /^(?:tolong\s+)?(?:ubah|ganti|edit|rename)\s+(?:nama|judul|label|kata\s+kunci)?\s*(?:(?:item|file|foto|gambar|link)\s+)?(?:(?:di|pada|dalam)\s+(?:quick\s+)?vault\s+)?(.*?)\s*(?:menjadi|jadi|ke)\s+(.+)$/i
+      )
+    : null;
   if (vaultRenameMatch) {
     let targetKey = vaultRenameMatch[1]
       .replace(/^(?:di|pada|dalam)\s+(?:quick\s+)?vault\b/i, '')
@@ -701,6 +708,136 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
         target_kontak: targetKontak || undefined,
         scope_alarm: scopeAlarm,
         hapus_semua: deleteAll,
+      },
+    };
+  }
+
+  // 2B3. Edit / reschedule personal schedule, quick reminder, or outbound alarm
+  // ("ubah jadwal presensi selasa jadi jam 08:30", "pindahin jadwal bimbingan ke besok jam 14:00", "ubah alarm ke pacar jam 6 pagi jadi jam 06:30")
+  const editAlarmMatch = clean.match(
+    /^(?:tolong\s+)?(ubah(?:kan|in)?|rubah(?:kan|in)?|ganti(?:kan|in)?|edit(?:kan|in)?|update|revisi|pindah(?:kan|in)?|geser(?:kan|in)?|undur(?:kan|in)?|mundur(?:kan|in)?|maju(?:kan|in)?|reschedule|set\s+ulang)\s+(?:(nama|judul|pesan|jam|waktu|hari|tanggal|tgl)\s+)?(jadwal(?:\s+(?:kuliah|presensi|kirim))?|alarm(?:\s+(?:pribadi|biasa|keras|rutin|harian|orang\s+lain|nomor\s+lain|kirim))?|pengingat(?:\s+(?:cepat|presensi|rutin|orang\s+lain|nomor\s+lain))?|reminder(?:\s+cepat)?|presensi)(?:\s+([\s\S]+))?$/i
+  );
+  if (editAlarmMatch && !/\b(fokus|focus|pomodoro|vault)\b/i.test(clean)) {
+    const verbRaw = (editAlarmMatch[1] || '').toLowerCase();
+    const propWord = (editAlarmMatch[2] || '').toLowerCase();
+    const nounRaw = (editAlarmMatch[3] || '').toLowerCase();
+    let rest = (editAlarmMatch[4] || '')
+      .trim()
+      .replace(/^(?:yang\s+)+/i, '')
+      .replace(/\s+(?:dong|ya|yah|please|pls)$/i, '')
+      .trim();
+
+    let scopeAlarm = 'ALL';
+    if (/(?:orang\s+lain|nomor\s+lain|kirim)/i.test(nounRaw)) {
+      scopeAlarm = 'OUTBOUND';
+    } else if (/(?:pengingat\s+cepat|reminder\s+cepat)/i.test(nounRaw)) {
+      scopeAlarm = 'REMINDER';
+    } else if (/^(?:jadwal|presensi)/i.test(nounRaw)) {
+      scopeAlarm = 'JADWAL';
+    }
+
+    // Extract leading outbound recipient ("ke pacar", "ke 0812...", "untuk/buat <kontak/pacar/nomor>")
+    let targetKontak = '';
+    const editRecipMatch = rest.match(
+      /^(?:(ke|untuk|buat)\s+)([+\d][\d\-]{7,16}|[a-zA-Z][a-zA-Z0-9._-]{1,24})\b([\s\S]*)$/i
+    );
+    if (editRecipMatch) {
+      const prep = editRecipMatch[1].toLowerCase();
+      const cand = editRecipMatch[2].trim();
+      const tail = (editRecipMatch[3] || '').trim();
+      const isTimeOrDayWord =
+        /^(?:senin|selasa|rabu|kamis|jum'?at|sabtu|minggu|ahad|besok|lusa|hari|jam|pukul|pkl|setiap|tiap|harian|setengah)$/i.test(
+          cand
+        );
+      const isKnownRecipient =
+        !isTimeOrDayWord &&
+        (prep === 'ke' ||
+          /^(?:pacar\w*|doi|dia|ayang|sayang)$/i.test(cand) ||
+          Boolean(normalizeWaPhone(cand)) ||
+          (() => {
+            try {
+              return Boolean(contactRepo.findByNameOrNumber(cand));
+            } catch {
+              return false;
+            }
+          })());
+      if (isKnownRecipient) {
+        targetKontak = cand;
+        scopeAlarm = 'OUTBOUND';
+        rest = tail;
+      }
+    }
+
+    // Split rest into targetPart (which alarm) and changePart (new time/day/date/name/flag)
+    let targetPart = rest;
+    let changePart = '';
+
+    if (/^(?:menjadi|jadi|ke|->|=>)\s+/i.test(rest)) {
+      targetPart = '';
+      changePart = rest.replace(/^(?:menjadi|jadi|ke|->|=>)\s+/i, '').trim();
+    } else if (rest.includes('|')) {
+      const idx = rest.indexOf('|');
+      targetPart = rest.slice(0, idx).trim();
+      changePart = rest.slice(idx + 1).trim();
+    } else {
+      const sepMatch = rest.match(/^([\s\S]+?)\s+(?:menjadi|jadi|->|=>)\s+([\s\S]+)$/i);
+      if (sepMatch) {
+        targetPart = sepMatch[1].trim();
+        changePart = sepMatch[2].trim();
+      } else {
+        const shiftInline = rest.match(
+          /^([\s\S]+?)\s+((?:di)?(?:maju(?:kan|in)?|lebih\s+cepat|mundur(?:kan|in)?|undur(?:kan|in)?|tunda|lebih\s+lambat)\s+\d{1,3}\s*(?:menit|mnt|m|jam|j)[\s\S]*|geser\s*[+-]\s*\d{1,3}\s*(?:menit|mnt|m|jam|j)[\s\S]*)$/i
+        );
+        if (shiftInline) {
+          targetPart = shiftInline[1].trim();
+          changePart = shiftInline[2].trim();
+        } else if (/^(?:maju|mundur|undur)/.test(verbRaw)) {
+          const verbShift = rest.match(/^([\s\S]*?)\s*(\d{1,3})\s*(menit|mnt|m|jam|j)$/i);
+          if (verbShift) {
+            targetPart = verbShift[1].trim();
+            const dir = verbRaw.startsWith('maju') ? 'maju' : 'mundur';
+            changePart = `${dir} ${verbShift[2]} ${verbShift[3]}`;
+          }
+        }
+        if (!changePart) {
+          const keChange = rest.match(
+            /^([\s\S]+?)\s+ke\s+((?:hari\s+)?(?:senin|selasa|rabu|kamis|jum'?at|sabtu|minggu|ahad|besok|lusa|hari\s+ini|setiap\s+hari|tiap\s+hari|harian|jam\s+\d|pukul\s+\d|pkl\s+\d|setengah\s+\d|\d{1,2}[:.]\d{2}|\d{4}-\d{1,2}-\d{1,2})[\s\S]*)$/i
+          );
+          if (keChange) {
+            targetPart = keChange[1].trim();
+            changePart = keChange[2].trim();
+          } else {
+            const ringChange = rest.match(
+              /^([\s\S]+?)\s+((?:tanpa|no|pakai|pake|dengan|matikan)\s+(?:ring|dering(?:\s+keras)?|alarm\s+keras)|ring\s*(?:on|off))$/i
+            );
+            if (ringChange) {
+              targetPart = ringChange[1].trim();
+              changePart = ringChange[2].trim();
+            }
+          }
+        }
+      }
+    }
+
+    targetPart = targetPart
+      .replace(/^(?:yang|di|pada|untuk|buat)(?:\s+|$)/i, '')
+      .replace(/^["“'‘]+|["”'’]+$/g, '')
+      .trim();
+
+    const isRenameProp = /^(?:nama|judul|pesan)$/.test(propWord);
+    const cleanedNewName =
+      isRenameProp && changePart ? changePart.replace(/^["“'‘]+|["”'’]+$/g, '').trim() : undefined;
+
+    return {
+      intent: 'UBAH_JADWAL',
+      reply_message: 'Siap, memproses perubahan jadwal/alarm...',
+      payload: {
+        kata_kunci: targetPart,
+        judul: targetPart,
+        target_kontak: targetKontak || undefined,
+        scope_alarm: scopeAlarm,
+        nama_baru: cleanedNewName || undefined,
+        change_spec: cleanedNewName ? '' : changePart,
       },
     };
   }
@@ -1160,7 +1297,7 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
   if (
     !looksLikeOutboundOrComplex &&
     /\b(ingetin|ingatkan|jadwal|presensi|absen|alarm|telpon|telepon|bangunin)\b/i.test(clean) &&
-    !/\b(tunda|snooze|(?:menit|mnt|jam)\s+lagi|hapus\w*|delete|buang|hilang\w*|batal\w*|cancel|nonaktif\w*)\b/i.test(clean)
+    !/\b(tunda|snooze|(?:menit|mnt|jam)\s+lagi|hapus\w*|delete|buang|hilang\w*|batal\w*|cancel|nonaktif\w*|ubah\w*|diubah|rubah\w*|dirubah|ganti\w*|diganti|edit\w*|diedit|update|revisi|pindah\w*|dipindah\w*|geser\w*|digeser\w*|undur\w*|diundur\w*|mundur\w*|dimundur\w*|maju\w*|dimaju\w*|reschedule)\b/i.test(clean)
   ) {
     const clockMatch = clean.match(
       /(?:(pagi|siang|sore|malam|malem|subuh|dini\s+hari)\s+(?:ini\s+)?)?\b(?:jam|pukul|pkl)\s*(\d{1,2})(?:[:.](\d{2}))?(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari))?\b/i
@@ -1412,6 +1549,7 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
 export const INTENTS = [
   'TAMBAH_JADWAL',
   'CEK_JADWAL',
+  'UBAH_JADWAL',
   'HAPUS_ALARM',
   'SNOOZE_JADWAL',
   'TAMBAH_REMINDER',
@@ -1477,12 +1615,28 @@ const RESPONSE_SCHEMA = {
         },
         target_kontak: {
           type: Type.STRING,
-          description: 'Nama kontak alias (misal "Pacar") atau nomor WA tujuan (misal "08123456789") khusus KIRIM_ALARM_ORANG / STOP_ALARM_ORANG / HAPUS_ALARM / SIMPAN_KONTAK.',
+          description: 'Nama kontak alias (misal "Pacar") atau nomor WA tujuan (misal "08123456789") khusus KIRIM_ALARM_ORANG / STOP_ALARM_ORANG / HAPUS_ALARM / UBAH_JADWAL / SIMPAN_KONTAK.',
         },
         scope_alarm: {
           type: Type.STRING,
           enum: ['ALL', 'JADWAL', 'REMINDER', 'OUTBOUND'],
-          description: 'Cakupan penghapusan khusus HAPUS_ALARM: JADWAL (jadwal/alarm pribadi), REMINDER (pengingat cepat), OUTBOUND (alarm ke nomor lain), atau ALL (semua jenis).',
+          description: 'Cakupan khusus HAPUS_ALARM / UBAH_JADWAL: JADWAL (jadwal/alarm pribadi), REMINDER (pengingat cepat), OUTBOUND (alarm ke nomor lain), atau ALL (semua jenis).',
+        },
+        jam_baru: {
+          type: Type.STRING,
+          description: 'Jam baru format 24-jam HH:MM khusus UBAH_JADWAL.',
+        },
+        hari_baru: {
+          type: Type.STRING,
+          description: 'Hari baru (Senin-Minggu atau "Setiap Hari") khusus UBAH_JADWAL.',
+        },
+        tanggal_baru: {
+          type: Type.STRING,
+          description: 'Tanggal baru format YYYY-MM-DD khusus UBAH_JADWAL.',
+        },
+        geser_menit: {
+          type: Type.INTEGER,
+          description: 'Pergeseran waktu relatif dalam menit khusus UBAH_JADWAL (positif untuk mundur/tunda misal +30, negatif untuk maju/lebih cepat misal -15).',
         },
         hapus_semua: {
           type: Type.BOOLEAN,
@@ -1516,7 +1670,7 @@ const RESPONSE_SCHEMA = {
         menit_tunda: { type: Type.INTEGER, description: 'Jumlah menit tunda untuk SNOOZE_JADWAL.' },
         isi_catatan: { type: Type.STRING, description: 'Ringkasan memori pacar, catatan wishlist/momen, atau konten URL/teks untuk vault.' },
         kata_kunci: { type: Type.STRING, description: 'Kata kunci pencarian memori, tugas, atau label item vault.' },
-        nama_baru: { type: Type.STRING, description: 'Nama/kata kunci baru untuk intent UBAH_VAULT.' },
+        nama_baru: { type: Type.STRING, description: 'Nama/judul/pesan baru untuk intent UBAH_VAULT atau UBAH_JADWAL.' },
         tipe_item: {
           type: Type.STRING,
           enum: ['WISHLIST', 'MOMEN', 'LINK', 'FILE'],
@@ -2048,6 +2202,10 @@ ATURAN KLASIFIKASI INTENT:
 1C. HAPUS_ALARM: Pengguna ingin MENGHAPUS atau MEMBATALKAN jadwal/alarm pribadi, pengingat cepat, atau jadwal alarm ke nomor lain secara permanen ("hapus alarm bangun pagi", "hapus jadwal presensi selasa", "batalkan alarm jam 07:50", "hapus pengingat angkat jemuran", "hapus alarm ke pacar jam 06:00", "hapus semua jadwal").
    - Isi payload.kata_kunci (nama/pesan alarm atau "#id" atau "terakhir"), payload.jam (HH:MM jika disebut), payload.hari (Senin-Minggu jika disebut), payload.tanggal (YYYY-MM-DD jika disebut), payload.target_kontak (jika menghapus alarm ke orang/nomor lain), payload.scope_alarm ("JADWAL", "REMINDER", "OUTBOUND", atau "ALL"), dan payload.hapus_semua = true HANYA jika pengguna eksplisit menulis "semua".
    - Bedakan dari STOP_ALARM_ORANG: jika pengguna bilang "hapus/batalkan alarm ke pacar", gunakan HAPUS_ALARM (menghapus jadwal permanen); jika hanya bilang "stop/hentikan alarm ke pacar" untuk menghentikan dering berulang yang sedang aktif sekarang, gunakan STOP_ALARM_ORANG.
+1D. UBAH_JADWAL: Pengguna ingin MENGUBAH, MENGGESER, MEMINDAHKAN, atau MENGEDIT jadwal/alarm pribadi, pengingat cepat, atau alarm ke nomor lain yang sudah ada ("ubah jadwal presensi selasa jadi jam 08:30", "pindahin jadwal bimbingan ke besok jam 14:00", "geser jadwal rapat mundur 30 menit", "ganti nama jadwal #2 jadi Kuliah AI", "ubah alarm ke pacar jam 6 pagi jadi jam 06:30", "ubah alarm bangun pagi pakai ring").
+   - Identifikasi target lama lewat payload.kata_kunci (nama/pesan lama atau "#id" atau "terakhir"), payload.jam (jam lama jika disebut), payload.hari (hari lama jika disebut), payload.tanggal (tanggal lama jika disebut), payload.target_kontak (jika mengubah alarm ke orang/nomor lain), dan payload.scope_alarm ("JADWAL", "REMINDER", "OUTBOUND", atau "ALL").
+   - Isi HANYA field perubahan baru yang diminta: payload.jam_baru (HH:MM), payload.hari_baru (Senin-Minggu atau "Setiap Hari"), payload.tanggal_baru (YYYY-MM-DD), payload.nama_baru (nama/pesan baru jika diganti), payload.geser_menit (+N untuk mundur, -N untuk maju), payload.is_rutin (boolean jika berubah rutin/sekali), payload.ring_loud (boolean jika mengubah mode dering keras), payload.is_presensi / payload.ulang_sampai_ok / payload.interval_menit jika diubah.
+   - Bedakan dari TAMBAH_JADWAL: jika pengguna mengubah/memindahkan/menggeser jadwal yang sudah ada, SELALU gunakan UBAH_JADWAL (jangan membuat jadwal duplikat).
 2. SNOOZE_JADWAL: Pengguna membalas pengingat untuk menunda/mengingatkan lagi ("ingetin lagi 10 menit lagi", "tunda 15 menit", "snooze 5 menit").
    - Isi menit_tunda (integer, default 10 jika tidak disebut) dan judul dari pengingat terakhir bila relevan.
 3. TAMBAH_TUGAS: Pengguna mencatat tugas kuliah/deadline dari teks, copy-paste pengumuman grup, screenshot, voice note, atau PDF.
