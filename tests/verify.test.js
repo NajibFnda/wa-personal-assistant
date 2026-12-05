@@ -2875,4 +2875,299 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
       assert.match(vipRes.text, /khusus untuk pemilik bot/i, `VIP must be blocked from ${ownerEditCmd}`);
     }
   });
+
+  it('20. Shared Bot WA Mode with Admin Approval, Physical DB Isolation, Full VIP & Outbound Support, and Anti-Hijack Guards', async () => {
+    const { handleSlashCommand } = await import('../src/services/commands.js');
+    const {
+      handleTargetOkReply,
+      handleVipMessageInput,
+      resolveIncomingRouteOnSession,
+    } = await import('../src/services/whatsapp.js');
+    const { inviteRepo, userRepo } = await import('../src/config/masterDb.js');
+    const { runWithUserContext } = await import('../src/config/userContext.js');
+    const {
+      closeUserDb,
+      contactRepo,
+      outboundAlarmRepo,
+      outboundPendingRepo,
+    } = await import('../src/config/db.js');
+
+    const now = new Date('2026-12-05T10:00:00+07:00');
+    const savedEnv = {
+      WEB_PIN: process.env.WEB_PIN,
+      REQUIRE_INVITE_CODE: process.env.REQUIRE_INVITE_CODE,
+      NOMOR_PACAR: process.env.NOMOR_PACAR,
+    };
+
+    let friendId = null;
+    try {
+      process.env.WEB_PIN = '554433';
+      process.env.REQUIRE_INVITE_CODE = 'true';
+      process.env.NOMOR_PACAR = '6281299988877';
+
+      // Ensure Admin #1 has an active VIP contact for conflict testing
+      runWithUserContext(1, () => {
+        contactRepo.upsert({ nama: 'Pacar Admin', nomor: '6281299988877', can_use_bot: 1 });
+      });
+
+      const invite = inviteRepo.create({ label: 'Teman Shared WA', maxUses: 2, createdBy: 1 });
+
+      // 1. Registering with request_shared_wa=true without phone or with Admin's phone MUST fail
+      const regNoPhone = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: 'teman_nophone',
+          display_name: 'Teman NoPhone',
+          password: 'password123',
+          nomor_utama: '',
+          invite_code: invite.code,
+          request_shared_wa: true,
+        }),
+      });
+      assert.equal(regNoPhone.status, 400);
+
+      const regAdminPhone = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: 'teman_adminphone',
+          display_name: 'Teman AdminPhone',
+          password: 'password123',
+          nomor_utama: process.env.NOMOR_UTAMA,
+          invite_code: invite.code,
+          request_shared_wa: true,
+        }),
+      });
+      assert.equal(regAdminPhone.status, 400);
+
+      // 2. Valid registration with request_shared_wa=true -> starts in SHARED_PENDING
+      const friendPhone = '6285111222333';
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: 'temanwa',
+          display_name: 'Teman WA',
+          password: 'password123',
+          nomor_utama: friendPhone,
+          invite_code: invite.code,
+          request_shared_wa: true,
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const friendCookie = regRes.headers.get('set-cookie').split(';')[0];
+      const regJson = await regRes.json();
+      friendId = regJson.user.id;
+      assert.equal(regJson.user.wa_mode, 'SHARED_PENDING');
+
+      // Status API reports pending_approval and never leaks Admin's QR
+      const statusPending = await fetch(`${baseUrl}/api/status`, { headers: { Cookie: friendCookie } });
+      const statusPendingJson = await statusPending.json();
+      assert.equal(statusPendingJson.whatsapp.status, 'pending_approval');
+      assert.equal(statusPendingJson.whatsapp.waMode, 'SHARED_PENDING');
+      assert.equal(statusPendingJson.whatsapp.qrCodeDataUrl, null);
+
+      // Before Admin approval -> STRICT SILENT DROP on Admin session #1!
+      const friendKey = { remoteJid: `${friendPhone}@s.whatsapp.net`, fromMe: false };
+      assert.deepEqual(resolveIncomingRouteOnSession(1, friendKey, '/j'), {
+        role: 'DROP',
+        targetUserId: null,
+      });
+
+      // Friend cannot run Admin /acc or /tolak or logout Admin's WA
+      const friendTryAcc = await runWithUserContext(friendId, () => handleSlashCommand({ text: '/acc temanwa', now }));
+      assert.match(friendTryAcc.text, /khusus untuk Admin utama/i);
+      const friendLogoutPending = await fetch(`${baseUrl}/api/whatsapp/logout`, {
+        method: 'POST',
+        headers: { Cookie: friendCookie },
+      });
+      assert.equal(friendLogoutPending.status, 400);
+
+      // 3. Admin approves via WA /acc temanwa
+      const adminListPending = await runWithUserContext(1, () => handleSlashCommand({ text: '/acc', now }));
+      assert.match(adminListPending.text, /Menunggu Persetujuan/);
+      assert.match(adminListPending.text, /@temanwa/);
+
+      const adminApprove = await runWithUserContext(1, () => handleSlashCommand({ text: '/acc temanwa', now }));
+      assert.match(adminApprove.text, /Akses Bot WA Utama Disetujui/);
+      assert.equal(userRepo.getWaMode(friendId), 'SHARED_APPROVED');
+
+      // Approved friend still cannot logout or reconnect Admin's session
+      const friendLogoutApproved = await fetch(`${baseUrl}/api/whatsapp/logout`, {
+        method: 'POST',
+        headers: { Cookie: friendCookie },
+      });
+      assert.equal(friendLogoutApproved.status, 400);
+
+      // 4. Incoming routing on Admin session #1 isolates Friend's DB completely from Admin's DB
+      assert.deepEqual(resolveIncomingRouteOnSession(1, friendKey, '/j senin 08:00 Kuliah Teman'), {
+        role: 'OWNER',
+        targetUserId: friendId,
+      });
+      const adminKey = { remoteJid: `${process.env.NOMOR_UTAMA}@s.whatsapp.net`, fromMe: false };
+      assert.deepEqual(resolveIncomingRouteOnSession(1, adminKey, '/j'), {
+        role: 'OWNER',
+        targetUserId: 1,
+      });
+
+      // Friend creates schedule, VIP contact, and outbound alarm strictly inside user_<friendId> DB
+      const friendVipPhone = '6285999888777';
+      const friendOutPhone = '6285777666555';
+      await runWithUserContext(friendId, async () => {
+        const addJ = await handleSlashCommand({ text: '/j senin 08:00 Kuliah Khusus Teman', now });
+        assert.match(addJ.text, /Kuliah Khusus Teman/);
+
+        // /vip empty must NEVER leak Admin's .env NOMOR_PACAR
+        const emptyVip = await handleSlashCommand({ text: '/vip', now });
+        assert.doesNotMatch(emptyVip.text, /6281299988877/);
+
+        // VIP conflict guard: Friend cannot claim Admin's VIP or Admin's owner phone
+        const hijackAdminVip = await handleSlashCommand({ text: '/vip 6281299988877 on', now });
+        assert.match(hijackAdminVip.text, /sudah aktif sebagai VIP/i);
+        const hijackAdminOwner = await handleSlashCommand({ text: `/vip ${process.env.NOMOR_UTAMA} on`, now });
+        assert.match(hijackAdminOwner.text, /terdaftar sebagai akun Admin/i);
+
+        // Valid VIP & outbound alarm for Friend
+        await handleSlashCommand({ text: `/kontak pacarteman ${friendVipPhone}`, now });
+        const vipOn = await handleSlashCommand({ text: '/vip pacarteman on', now });
+        assert.match(vipOn.text, /Akses Bot VIP Diaktifkan/);
+
+        const outAdded = outboundAlarmRepo.create({
+          target_nama: 'Teman Lain',
+          target_nomor: friendOutPhone,
+          pesan: 'Kerja kelompok jam 3!',
+          mode: 'SEKALI',
+          tanggal: '2026-12-05',
+          jam: '15:00',
+          repeat_until_ok: 1,
+        });
+        outboundPendingRepo.create({
+          alarm_id: outAdded.id,
+          target_nama: outAdded.target_nama,
+          target_nomor: outAdded.target_nomor,
+          pesan: outAdded.pesan,
+          tanggal: '2026-12-05',
+          jam_awal: '15:00',
+          interval_menit: 10,
+          next_trigger_at: '2026-12-05 15:10',
+        });
+      });
+
+      // Verify ZERO leak into Admin #1's DB
+      const adminHasFriendSched = runWithUserContext(1, () =>
+        jadwalRepo.list().some((j) => j.nama === 'Kuliah Khusus Teman')
+      );
+      assert.equal(adminHasFriendSched, false, 'Friend schedule must NEVER appear in Admin DB');
+
+      // 5. Friend's VIP guest routes to Friend's DB (not Admin) and sends alerts to Friend's phone!
+      const friendVipKey = { remoteJid: `${friendVipPhone}@s.whatsapp.net`, fromMe: false };
+      assert.deepEqual(resolveIncomingRouteOnSession(1, friendVipKey, '/help'), {
+        role: 'VIP',
+        targetUserId: friendId,
+      });
+
+      // Admin's VIP still routes to Admin #1
+      const adminVipKey = { remoteJid: '6281299988877@s.whatsapp.net', fromMe: false };
+      assert.deepEqual(resolveIncomingRouteOnSession(1, adminVipKey, '/help'), {
+        role: 'VIP',
+        targetUserId: 1,
+      });
+
+      // Friend's VIP triggers "/kirim sekarang | Semangat kuliah!" -> sent to Friend's phone, NOT Admin!
+      const beforeTargetLen = sentTargetMessages.length;
+      const vipOut = await runWithUserContext(friendId, () =>
+        handleVipMessageInput({
+          msgKey: friendVipKey,
+          text: '/kirim sekarang | Semangat kuliah!',
+          now,
+        })
+      );
+      assert.match(vipOut.text, /Terkirim ke Pasanganmu/i);
+      const sentToFriend = sentTargetMessages.slice(beforeTargetLen);
+      assert.equal(sentToFriend.length, 1);
+      assert.equal(sentToFriend[0].phone, friendPhone, 'Friend VIP must message Friend phone, NEVER Admin phone');
+
+      // 6. Friend's outbound target replying "ok" routes to Friend's DB and acknowledges cleanly
+      const friendOutKey = { remoteJid: `${friendOutPhone}@s.whatsapp.net`, fromMe: false };
+      assert.deepEqual(resolveIncomingRouteOnSession(1, friendOutKey, 'ok'), {
+        role: 'TARGET_OK',
+        targetUserId: friendId,
+      });
+      const okOutcome = runWithUserContext(friendId, () => handleTargetOkReply(friendOutKey, 'ok', now));
+      assert.ok(okOutcome);
+      assert.equal(okOutcome.ackedCount, 1);
+      assert.equal(
+        runWithUserContext(friendId, () => outboundPendingRepo.listActive().length),
+        0
+      );
+
+      // 7. Anti-hijack guard: if approved friend changes nomor_utama, wa_mode resets to SHARED_PENDING!
+      const newFriendPhone = '6285444555666';
+      const changePhoneRes = await fetch(`${baseUrl}/api/account/profile`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: friendCookie },
+        body: JSON.stringify({ nomor_utama: newFriendPhone }),
+      });
+      assert.equal(changePhoneRes.status, 200);
+      const changedProfile = await changePhoneRes.json();
+      assert.equal(changedProfile.wa_mode, 'SHARED_PENDING', 'Changing phone must require Admin re-approval');
+      const newFriendKey = { remoteJid: `${newFriendPhone}@s.whatsapp.net`, fromMe: false };
+      assert.deepEqual(resolveIncomingRouteOnSession(1, newFriendKey, '/j'), {
+        role: 'DROP',
+        targetUserId: null,
+      });
+
+      // 8. Admin re-approves via Web API PATCH /api/admin/users/:id
+      const adminPinVerify = await fetch(`${baseUrl}/api/auth/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: '554433' }),
+      });
+      assert.equal(adminPinVerify.status, 200);
+      const adminCookie = adminPinVerify.headers.get('set-cookie').split(';')[0];
+
+      const apiApprove = await fetch(`${baseUrl}/api/admin/users/${friendId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ wa_mode: 'SHARED_APPROVED' }),
+      });
+      assert.equal(apiApprove.status, 200);
+      assert.equal((await apiApprove.json()).wa_mode, 'SHARED_APPROVED');
+      assert.deepEqual(resolveIncomingRouteOnSession(1, newFriendKey, '/j'), {
+        role: 'OWNER',
+        targetUserId: friendId,
+      });
+
+      // 9. Admin revokes via WA /tolak temanwa -> both Friend & Friend's VIP immediately become DROP!
+      const revokeRes = await runWithUserContext(1, () => handleSlashCommand({ text: '/tolak temanwa', now }));
+      assert.match(revokeRes.text, /Ditolak \/ Dicabut/);
+      assert.equal(userRepo.getWaMode(friendId), 'SHARED_REJECTED');
+      assert.deepEqual(resolveIncomingRouteOnSession(1, newFriendKey, '/j'), {
+        role: 'DROP',
+        targetUserId: null,
+      });
+      assert.deepEqual(resolveIncomingRouteOnSession(1, friendVipKey, '/help'), {
+        role: 'DROP',
+        targetUserId: null,
+      });
+
+      // 10. Friend switches back to OWN mode via API
+      const ownRes = await fetch(`${baseUrl}/api/account/shared-wa/own`, {
+        method: 'POST',
+        headers: { Cookie: friendCookie },
+      });
+      assert.equal(ownRes.status, 200);
+      assert.equal((await ownRes.json()).wa_mode, 'OWN');
+    } finally {
+      if (friendId) {
+        closeUserDb(friendId);
+        userRepo.removeUser(friendId);
+      }
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });

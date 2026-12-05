@@ -96,6 +96,94 @@ function getSession(userId = getCurrentUserId()) {
   return s;
 }
 
+function getEffectiveSocketSession(userId = getCurrentUserId()) {
+  const uid = Math.max(1, Math.round(Number(userId) || 1));
+  if (uid > 1 && userRepo.isSharedWaApproved(uid)) {
+    return { session: getSession(1), transportUserId: 1, shared: true };
+  }
+  return { session: getSession(uid), transportUserId: uid, shared: false };
+}
+
+/**
+ * Prevent VIP phone collisions across tenants sharing Admin's WhatsApp bot (#1).
+ * Throws a user-friendly Error if the phone number is already claimed by another shared tenant or Admin.
+ */
+export function checkSharedVipPhoneConflict(requestingUserId, rawPhone) {
+  const uid = Math.max(1, Math.round(Number(requestingUserId) || 1));
+  const cleanPhone = normalizeWaPhone(rawPhone);
+  if (!cleanPhone) return;
+
+  const reqMode = userRepo.getWaMode(uid);
+  if (uid > 1 && reqMode !== 'SHARED_APPROVED' && reqMode !== 'SHARED_PENDING') {
+    return;
+  }
+
+  if (uid > 1) {
+    const adminPhone = userRepo.getOwnerPhoneForUser(1);
+    if (adminPhone && cleanPhone === adminPhone) {
+      throw new Error('Nomor tersebut tidak dapat dijadikan VIP karena terdaftar sebagai akun Admin pada Bot WA bersama.');
+    }
+
+    const otherSharedOwner = userRepo.findSharedWaOwnerByPhone(cleanPhone);
+    if (otherSharedOwner && otherSharedOwner.id !== uid) {
+      throw new Error('Nomor tersebut sudah terdaftar sebagai akun utama lain pada Bot WA bersama.');
+    }
+
+    const isAdminVip = runWithUserContext(1, () => {
+      if (contactRepo.findVipByPhone(cleanPhone)) return true;
+      return getVipNumbersFromEnv().includes(cleanPhone);
+    });
+    if (isAdminVip) {
+      throw new Error('Nomor tersebut sudah aktif sebagai VIP pada akun lain di Bot WA bersama.');
+    }
+
+    for (const su of userRepo.listSharedWaApproved()) {
+      if (su.id === uid) continue;
+      const isOtherVip = runWithUserContext(su.id, () => Boolean(contactRepo.findVipByPhone(cleanPhone)));
+      if (isOtherVip) {
+        throw new Error('Nomor tersebut sudah aktif sebagai VIP pada akun lain di Bot WA bersama.');
+      }
+    }
+  }
+}
+
+export async function notifyAdminSharedWaRequest(user) {
+  if (!user || user.id === 1) return false;
+  try {
+    await runWithUserContext(1, async () => {
+      const msg =
+        `🔔 *Permintaan Akses Bot WA Utama*\n` +
+        `• Akun: *${user.display_name || user.username}* (\`@${user.username}\`, \`#${user.id}\`)\n` +
+        `• Nomor WA: \`${user.nomor_utama || '-'}\`\n` +
+        `• Database: Terpisah (\`user_${user.id}\`)\n\n` +
+        `Setujui: \`/acc ${user.username}\`\n` +
+        `Tolak: \`/tolak ${user.username}\`\n` +
+        `_(Atau kelola di Web Dashboard → Panel Admin)_`;
+      await sendTextToOwner(msg);
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function notifyUserSharedWaApproved(user) {
+  if (!user || user.id === 1 || !user.nomor_utama) return false;
+  try {
+    await runWithUserContext(1, async () => {
+      const msg =
+        `✅ *Akses Bot WA Utama Disetujui Admin!*\n` +
+        `Halo *${user.display_name || user.username}* (\`@${user.username}\`), permintaanmu untuk memakai Bot WA ini telah disetujui.\n\n` +
+        `• Database, jadwal, tugas, keuangan, vault, VIP, dan alarm keluar milikmu 100% terpisah dari akun lain.\n` +
+        `• Ketik \`/help\` untuk melihat daftar perintah cepat atau langsung chat seperti biasa.`;
+      await sendTextToNumber(user.nomor_utama, msg);
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function getOwnerNumber(userId = getCurrentUserId()) {
   return userRepo.getOwnerPhoneForUser(userId);
 }
@@ -134,18 +222,62 @@ export function isAllowedSender(msgKey, nomorUtama = getOwnerNumber()) {
 }
 
 export function getWhatsAppStatus(userId = getCurrentUserId()) {
-  const s = getSession(userId);
-  const ownerNum = getOwnerNumber(userId);
+  const uid = Math.max(1, Math.round(Number(userId) || 1));
+  const ownerNum = getOwnerNumber(uid);
+  const waMode = userRepo.getWaMode(uid);
+  const ownerConfigured = Boolean(ownerNum);
+  const ownerMasked = ownerNum ? `${ownerNum.slice(0, 4)}****${ownerNum.slice(-3)}` : null;
+
+  if (uid > 1 && waMode === 'SHARED_APPROVED') {
+    const adminSess = getSession(1);
+    const adminStatus = adminSess.waState.status;
+    return {
+      status: adminStatus === 'qr' ? 'disconnected' : adminStatus,
+      qrCodeDataUrl: null, // Never expose Admin's QR code to shared tenants
+      connectedPhone: adminSess.waState.connectedPhone,
+      lastConnectedAt: adminSess.waState.lastConnectedAt,
+      lastError:
+        adminStatus === 'connected'
+          ? null
+          : 'Bot WA Utama Admin sedang offline. Tunggu Admin menghubungkan ulang.',
+      waMode,
+      sharedViaAdmin: true,
+      ownerConfigured,
+      ownerMasked,
+    };
+  }
+
+  if (uid > 1 && waMode === 'SHARED_PENDING') {
+    return {
+      status: 'pending_approval',
+      qrCodeDataUrl: null,
+      connectedPhone: null,
+      lastConnectedAt: null,
+      lastError: null,
+      waMode,
+      sharedViaAdmin: true,
+      ownerConfigured,
+      ownerMasked,
+    };
+  }
+
+  const s = getSession(uid);
   return {
     ...s.waState,
-    ownerConfigured: Boolean(ownerNum),
-    ownerMasked: ownerNum ? `${ownerNum.slice(0, 4)}****${ownerNum.slice(-3)}` : null,
+    lastError:
+      uid > 1 && waMode === 'SHARED_REJECTED' && s.waState.status === 'disconnected'
+        ? 'Permintaan Bot WA Utama ditolak/dicabut Admin. Ajukan ulang di Pengaturan Akun atau hubungkan WA sendiri.'
+        : s.waState.lastError,
+    waMode,
+    sharedViaAdmin: false,
+    ownerConfigured,
+    ownerMasked,
   };
 }
 
 export async function sendTextToOwner(text) {
   const uid = getCurrentUserId();
-  const s = getSession(uid);
+  const { session: s } = getEffectiveSocketSession(uid);
   const jid = getOwnerJid(uid);
   if (!jid) throw new Error('NOMOR_UTAMA belum dikonfigurasi pada akun ini.');
   if (!s.sock || s.waState.status !== 'connected') {
@@ -162,7 +294,7 @@ export async function sendTextToOwner(text) {
 
 export async function sendTextToNumber(phoneNumber, text) {
   const uid = getCurrentUserId();
-  const s = getSession(uid);
+  const { session: s } = getEffectiveSocketSession(uid);
   const clean = normalizeWaPhone(phoneNumber);
   if (!clean) throw new Error('Nomor WhatsApp tujuan tidak valid.');
   if (!s.sock || s.waState.status !== 'connected') {
@@ -181,7 +313,7 @@ export async function sendTextToNumber(phoneNumber, text) {
 
 export async function sendImageToNumber(phoneNumber, imagePathOrBuffer, caption = '') {
   const uid = getCurrentUserId();
-  const s = getSession(uid);
+  const { session: s } = getEffectiveSocketSession(uid);
   const clean = normalizeWaPhone(phoneNumber);
   if (!clean) throw new Error('Nomor WhatsApp tujuan tidak valid.');
   if (!s.sock || s.waState.status !== 'connected') {
@@ -224,7 +356,7 @@ export function resolveOutboundTarget(query) {
 
 export async function sendDocumentToOwner(filePath, fileName, caption = '', mimetype = 'application/octet-stream') {
   const uid = getCurrentUserId();
-  const s = getSession(uid);
+  const { session: s } = getEffectiveSocketSession(uid);
   const jid = getOwnerJid(uid);
   if (!jid) throw new Error('NOMOR_UTAMA belum dikonfigurasi pada akun ini.');
   if (!s.sock || s.waState.status !== 'connected') {
@@ -1651,7 +1783,7 @@ async function processTargetOkMessage(rawMsg) {
   if (!outcome) return; // Strict Silent Drop
 
   try {
-    const activeSock = getSession().sock;
+    const activeSock = getEffectiveSocketSession().session.sock;
     if (activeSock) {
       await activeSock.sendMessage(rawMsg.key.remoteJid, { text: outcome.targetReply }, { quoted: rawMsg });
     }
@@ -2308,7 +2440,7 @@ async function processVipMessage(rawMsg) {
   const extracted = extractMessagePayload(rawMsg);
   if (!extracted) return;
 
-  const activeSock = getSession().sock;
+  const activeSock = getEffectiveSocketSession().session.sock;
   if (!activeSock) return;
   const replyJid = rawMsg.key.remoteJid;
   let mediaBuffer = null;
@@ -2478,7 +2610,7 @@ async function processAllowedMessage(rawMsg) {
   const extracted = extractMessagePayload(rawMsg);
   if (!extracted) return;
 
-  const activeSock = getSession().sock;
+  const activeSock = getEffectiveSocketSession().session.sock;
   if (!activeSock) return;
   const replyJid = rawMsg.key.remoteJid;
   let mediaBuffer = null;
@@ -2651,10 +2783,109 @@ async function resolveLatestWaVersion() {
   return undefined;
 }
 
+/**
+ * Deterministic multi-tenant incoming message router.
+ * On Admin session (#1), hosts Admin #1 plus all Admin-approved SHARED_APPROVED accounts
+ * (including each shared user's own VIP guests and outbound "ok" targets) with strict physical DB isolation.
+ */
+export function resolveIncomingRouteOnSession(sessionUserId, msgKey, text = '') {
+  const uid = Math.max(1, Math.round(Number(sessionUserId) || 1));
+  if (!msgKey || msgKey.fromMe !== false) {
+    return { role: 'DROP', targetUserId: null };
+  }
+
+  // Standalone non-admin session: strict single-tenant routing
+  if (uid > 1) {
+    if (runWithUserContext(uid, () => isAllowedSender(msgKey))) {
+      return { role: 'OWNER', targetUserId: uid };
+    }
+    if (runWithUserContext(uid, () => isVipSender(msgKey))) {
+      return { role: 'VIP', targetUserId: uid };
+    }
+    const senderPhone = extractSenderPhone(msgKey);
+    if (
+      senderPhone &&
+      runWithUserContext(uid, () => outboundPendingRepo.listActiveByPhone(senderPhone).length > 0)
+    ) {
+      return { role: 'TARGET_OK', targetUserId: uid };
+    }
+    return { role: 'DROP', targetUserId: null };
+  }
+
+  // Admin primary session (#1)
+  // Priority 1: Admin #1 Owner
+  if (runWithUserContext(1, () => isAllowedSender(msgKey))) {
+    return { role: 'OWNER', targetUserId: 1 };
+  }
+
+  const senderPhone = extractSenderPhone(msgKey);
+  if (!senderPhone) {
+    return { role: 'DROP', targetUserId: null };
+  }
+
+  // Priority 2: Approved Shared-WA Account Owner (isolated DB per user)
+  const sharedOwner = userRepo.findSharedWaOwnerByPhone(senderPhone);
+  if (sharedOwner) {
+    const cleanText = String(text || '').trim();
+    if (cleanText && TARGET_OK_RE.test(cleanText)) {
+      const hasOwnPending = runWithUserContext(
+        sharedOwner.id,
+        () =>
+          presensiPendingRepo.listActive().length > 0 ||
+          outboundPendingRepo.listActiveByPhone(senderPhone).length > 0
+      );
+      if (!hasOwnPending) {
+        if (runWithUserContext(1, () => outboundPendingRepo.listActiveByPhone(senderPhone).length > 0)) {
+          return { role: 'TARGET_OK', targetUserId: 1 };
+        }
+        for (const other of userRepo.listSharedWaApproved()) {
+          if (other.id === sharedOwner.id) continue;
+          if (runWithUserContext(other.id, () => outboundPendingRepo.listActiveByPhone(senderPhone).length > 0)) {
+            return { role: 'TARGET_OK', targetUserId: other.id };
+          }
+        }
+      }
+    }
+    return { role: 'OWNER', targetUserId: sharedOwner.id };
+  }
+
+  // Priority 3: Admin #1's own VIP Guest
+  if (runWithUserContext(1, () => isVipSender(msgKey))) {
+    return { role: 'VIP', targetUserId: 1 };
+  }
+
+  const approvedSharedUsers = userRepo.listSharedWaApproved();
+
+  // Priority 4: Approved Shared-WA Account's VIP Guest (isolated DB per shared owner)
+  for (const su of approvedSharedUsers) {
+    if (runWithUserContext(su.id, () => isVipSender(msgKey))) {
+      return { role: 'VIP', targetUserId: su.id };
+    }
+  }
+
+  // Priority 5: Active Outbound Alarm "ok" Target (Admin #1 first, then approved shared accounts)
+  if (runWithUserContext(1, () => outboundPendingRepo.listActiveByPhone(senderPhone).length > 0)) {
+    return { role: 'TARGET_OK', targetUserId: 1 };
+  }
+  for (const su of approvedSharedUsers) {
+    if (runWithUserContext(su.id, () => outboundPendingRepo.listActiveByPhone(senderPhone).length > 0)) {
+      return { role: 'TARGET_OK', targetUserId: su.id };
+    }
+  }
+
+  return { role: 'DROP', targetUserId: null };
+}
+
 export async function initWhatsApp({ userId = getCurrentUserId(), resetBackoff = false } = {}) {
   const uid = Math.max(1, Math.round(Number(userId) || 1));
   const user = userRepo.getById(uid);
   if (!user || !user.is_active) return;
+
+  // Shared-WA users never spawn a separate Baileys socket (they share Admin #1's socket once approved)
+  const waMode = userRepo.getWaMode(uid);
+  if (uid > 1 && (waMode === 'SHARED_APPROVED' || waMode === 'SHARED_PENDING')) {
+    return;
+  }
 
   const s = getSession(uid);
   if (s.isInitializing) return;
@@ -2737,6 +2968,11 @@ export async function initWhatsApp({ userId = getCurrentUserId(), resetBackoff =
         s.waState.connectedPhone = currentSock.user?.id ? currentSock.user.id.split(':')[0] : null;
         console.log(`[WhatsApp #${uid}] Terhubung sebagai ${s.waState.connectedPhone || 'bot'}`);
         emitDataChange('status', 'system', { userId: uid });
+        if (uid === 1) {
+          for (const su of userRepo.listSharedWaApproved()) {
+            emitDataChange('status', 'system', { userId: su.id });
+          }
+        }
       }
 
       if (connection === 'close') {
@@ -2752,6 +2988,11 @@ export async function initWhatsApp({ userId = getCurrentUserId(), resetBackoff =
           ? 'Sesi WhatsApp logout. Silakan scan ulang QR Code.'
           : lastDisconnect?.error?.message || `Koneksi terputus (kode ${statusCode || 'unknown'})`;
         emitDataChange('status', 'system', { userId: uid });
+        if (uid === 1) {
+          for (const su of userRepo.listSharedWaApproved()) {
+            emitDataChange('status', 'system', { userId: su.id });
+          }
+        }
 
         const latestUser = userRepo.getById(uid);
         if (!latestUser || !latestUser.is_active) {
@@ -2791,27 +3032,31 @@ export async function initWhatsApp({ userId = getCurrentUserId(), resetBackoff =
       for (const msg of upsert.messages || []) {
         if (!msg.message) continue;
 
-        runWithUserContext(uid, () => {
-          // STRICT SINGLE-USER WHITELIST + SILENT DROP (scoped to user #uid)
-          if (isAllowedSender(msg.key)) {
+        const preview = extractMessagePayload(msg);
+        const route = resolveIncomingRouteOnSession(uid, msg.key, preview?.text || '');
+        if (!route || route.role === 'DROP' || !route.targetUserId) {
+          continue; // Strict Silent Drop
+        }
+
+        const targetUid = route.targetUserId;
+        runWithUserContext(targetUid, () => {
+          if (route.role === 'OWNER') {
             processAllowedMessage(msg).catch((err) => {
-              console.error(`[WhatsApp #${uid}] Uncaught message handler error:`, err);
+              console.error(`[WhatsApp #${targetUid}] Uncaught message handler error:`, err);
             });
             return;
           }
-
-          // SANDBOXED VIP GUEST MODE (scoped strictly to user #uid's own VIP contacts)
-          if (isVipSender(msg.key)) {
+          if (route.role === 'VIP') {
             processVipMessage(msg).catch((err) => {
-              console.error(`[WhatsApp-VIP #${uid}] Uncaught VIP handler error:`, err);
+              console.error(`[WhatsApp-VIP #${targetUid}] Uncaught VIP handler error:`, err);
             });
             return;
           }
-
-          // NARROW ZERO-LEAK EXCEPTION: active outbound targets replying "ok"
-          processTargetOkMessage(msg).catch((err) => {
-            console.error(`[WhatsApp #${uid}] Uncaught target ok handler error:`, err);
-          });
+          if (route.role === 'TARGET_OK') {
+            processTargetOkMessage(msg).catch((err) => {
+              console.error(`[WhatsApp #${targetUid}] Uncaught target ok handler error:`, err);
+            });
+          }
         });
       }
     });
@@ -2875,6 +3120,10 @@ export async function initAllWhatsAppSessions() {
   const activeUsers = userRepo.listActive();
   let delayMs = 0;
   for (const user of activeUsers) {
+    const waMode = userRepo.getWaMode(user.id);
+    if (user.id > 1 && (waMode === 'SHARED_APPROVED' || waMode === 'SHARED_PENDING')) {
+      continue; // Uses Admin #1's WhatsApp session (0 MB extra RAM)
+    }
     const authDir = getUserAuthDir(user.id);
     const hasSavedCreds = fs.existsSync(path.join(authDir, 'creds.json'));
     if (user.id === 1 || hasSavedCreds) {

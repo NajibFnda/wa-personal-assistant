@@ -418,13 +418,18 @@ function updateQrModalContent(whatsapp) {
     return;
   }
 
-  if (whatsapp.status === 'qr' && whatsapp.qrCodeDataUrl) {
+  if (whatsapp.status === 'pending_approval') {
+    frame.classList.add('hidden');
+    stateEl.textContent = 'Permintaan penggunaan Bot WA Utama sedang menunggu persetujuan Admin. Tidak perlu scan QR.';
+  } else if (whatsapp.status === 'qr' && whatsapp.qrCodeDataUrl) {
     frame.classList.remove('hidden');
     img.src = whatsapp.qrCodeDataUrl;
     stateEl.textContent = 'Buka WhatsApp di ponsel bot, pilih Perangkat Tertaut lalu Tautkan Perangkat dan pindai QR Code di atas.';
   } else if (whatsapp.status === 'connected') {
     frame.classList.add('hidden');
-    stateEl.textContent = `WhatsApp sudah terhubung (${whatsapp.connectedPhone || 'bot aktif'}).`;
+    stateEl.textContent = whatsapp.sharedViaAdmin
+      ? `Terhubung via Bot WA Utama Admin (${whatsapp.connectedPhone || 'bot aktif'}) dengan database terpisah.`
+      : `WhatsApp sudah terhubung (${whatsapp.connectedPhone || 'bot aktif'}).`;
   } else if (whatsapp.status === 'connecting') {
     frame.classList.add('hidden');
     stateEl.textContent = 'Sedang menghubungkan ke server WhatsApp...';
@@ -816,6 +821,11 @@ function bindPinForm() {
   });
 
   // 3. Multi-user Account Registration (BYOK)
+  $('#reg-shared-wa')?.addEventListener('change', (e) => {
+    const phoneInput = $('#reg-phone');
+    if (phoneInput) phoneInput.required = Boolean(e.target.checked);
+  });
+
   $('#register-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const username = $('#reg-username')?.value.trim() || '';
@@ -823,6 +833,7 @@ function bindPinForm() {
     const password = $('#reg-password')?.value || '';
     const nomor_utama = $('#reg-phone')?.value.trim() || '';
     const invite_code = $('#reg-invite')?.value.trim() || '';
+    const request_shared_wa = Boolean($('#reg-shared-wa')?.checked);
     const errEl = $('#register-error');
     if (errEl) errEl.classList.add('hidden');
 
@@ -831,7 +842,7 @@ function bindPinForm() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
-        body: JSON.stringify({ username, display_name, password, nomor_utama, invite_code }),
+        body: JSON.stringify({ username, display_name, password, nomor_utama, invite_code, request_shared_wa }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -842,13 +853,19 @@ function bindPinForm() {
         return;
       }
       $('#register-form')?.reset();
+      if ($('#reg-phone')) $('#reg-phone').required = false;
       state.authenticated = true;
       state.pinRequired = true;
       state.currentUser = data.user || null;
       exitGuestModeUi();
       hidePinOverlay();
       await bootDashboard();
-      toast('Akun berhasil dibuat! Lengkapi API Key AI pribadimu & scan QR WhatsApp bot.', 'success');
+      toast(
+        request_shared_wa
+          ? 'Akun dibuat! Permintaan Bot WA Utama sudah dikirim ke Admin untuk disetujui.'
+          : 'Akun berhasil dibuat! Lengkapi API Key AI pribadimu & scan QR WhatsApp bot.',
+        'success'
+      );
       openAccountModal();
     } catch (err) {
       if (errEl) {
@@ -917,6 +934,69 @@ function renderAccountProfile(profile) {
     const usedText = formatFileSize(profile.used_storage_bytes || 0) || '0 B';
     storageEl.textContent = `Penyimpanan terpakai: ${usedText} / ${profile.max_storage_mb || 50} MB`;
   }
+
+  // Shared Bot WA Mode controls (non-Admin accounts only)
+  const sharedBox = $('#acc-shared-wa-box');
+  const qrBtn = $('#btn-acc-open-qr');
+  const isAdmin = profile.id === 1 || profile.role === 'ADMIN';
+  const waMode = profile.wa_mode || 'OWN';
+  if (sharedBox) {
+    sharedBox.classList.toggle('hidden', isAdmin);
+    if (!isAdmin) {
+      const pillEl = $('#acc-wa-mode-pill');
+      const descEl = $('#acc-wa-mode-desc');
+      const reqBtn = $('#btn-acc-req-shared-wa');
+      const ownBtn = $('#btn-acc-switch-own-wa');
+      if (waMode === 'SHARED_APPROVED') {
+        if (pillEl) {
+          pillEl.className = 'pill pill-green';
+          pillEl.textContent = 'Bot WA Utama (Disetujui)';
+        }
+        if (descEl) {
+          descEl.textContent =
+            'Akun ini aktif menggunakan Bot WA Utama Admin tanpa perlu scan QR kedua. Database, upload, VIP, dan alarm keluar tetap 100% terpisah. Jika mengubah nomor WA utama, izin akan diminta ulang ke Admin.';
+        }
+        reqBtn?.classList.add('hidden');
+        ownBtn?.classList.remove('hidden');
+      } else if (waMode === 'SHARED_PENDING') {
+        if (pillEl) {
+          pillEl.className = 'pill pill-amber';
+          pillEl.textContent = 'Menunggu Persetujuan Admin';
+        }
+        if (descEl) {
+          descEl.textContent =
+            'Permintaan penggunaan Bot WA Utama sudah dikirim ke Admin. Setelah disetujui, kamu bisa langsung chat bot utama tanpa scan QR.';
+        }
+        reqBtn?.classList.add('hidden');
+        ownBtn?.classList.remove('hidden');
+      } else if (waMode === 'SHARED_REJECTED') {
+        if (pillEl) {
+          pillEl.className = 'pill pill-red';
+          pillEl.textContent = 'Izin Ditolak / Dicabut';
+        }
+        if (descEl) {
+          descEl.textContent =
+            'Permintaan Bot WA Utama ditolak atau dicabut Admin. Kamu bisa ajukan ulang atau hubungkan nomor WA sendiri via Scan QR.';
+        }
+        reqBtn?.classList.remove('hidden');
+        ownBtn?.classList.add('hidden');
+      } else {
+        if (pillEl) {
+          pillEl.className = 'pill pill-muted';
+          pillEl.textContent = 'WA Sendiri (Scan QR)';
+        }
+        if (descEl) {
+          descEl.textContent =
+            'Saat ini mode WA Sendiri. Kamu bisa mengajukan penggunaan Bot WA Utama Admin agar tidak perlu scan WA kedua (database tetap terpisah).';
+        }
+        reqBtn?.classList.remove('hidden');
+        ownBtn?.classList.add('hidden');
+      }
+    }
+  }
+  if (qrBtn) {
+    qrBtn.classList.toggle('hidden', !isAdmin && (waMode === 'SHARED_APPROVED' || waMode === 'SHARED_PENDING'));
+  }
 }
 
 async function openAccountModal() {
@@ -983,8 +1063,15 @@ function renderAdminOverview(data) {
       usersEl.innerHTML = users
         .map((u) => {
           const isAdmin = u.id === 1 || u.role === 'ADMIN';
+          const waMode = u.wa_mode || 'OWN';
           const waPill =
-            u.whatsappStatus === 'connected'
+            !isAdmin && waMode === 'SHARED_APPROVED'
+              ? '<span class="pill pill-green">Bot WA Utama</span>'
+              : !isAdmin && waMode === 'SHARED_PENDING'
+              ? '<span class="pill pill-amber">Minta Izin WA Utama</span>'
+              : !isAdmin && waMode === 'SHARED_REJECTED'
+              ? '<span class="pill pill-red">WA Utama Ditolak</span>'
+              : u.whatsappStatus === 'connected'
               ? '<span class="pill pill-green">WA Online</span>'
               : u.whatsappStatus === 'qr'
               ? '<span class="pill pill-amber">Menunggu QR</span>'
@@ -994,6 +1081,16 @@ function renderAdminOverview(data) {
             ? '<span class="pill pill-blue">AI Siap</span>'
             : '<span class="pill pill-amber">AI Belum Diisi</span>';
           const usedTxt = formatFileSize(u.used_storage_bytes || 0) || '0 B';
+          const sharedActionBtns = isAdmin
+            ? ''
+            : waMode === 'SHARED_PENDING'
+            ? `<button type="button" class="btn btn-primary btn-sm" data-set-wa-mode="${u.id}" data-next-wa-mode="SHARED_APPROVED">Setujui Bot WA</button>
+               <button type="button" class="btn btn-secondary btn-sm" data-set-wa-mode="${u.id}" data-next-wa-mode="SHARED_REJECTED">Tolak</button>`
+            : waMode === 'SHARED_APPROVED'
+            ? `<button type="button" class="btn btn-secondary btn-sm" data-set-wa-mode="${u.id}" data-next-wa-mode="SHARED_REJECTED">Cabut Bot WA</button>`
+            : u.nomor_utama
+            ? `<button type="button" class="btn btn-secondary btn-sm" data-set-wa-mode="${u.id}" data-next-wa-mode="SHARED_APPROVED">Izinkan Bot WA</button>`
+            : '';
           return `
           <div class="list-item-row" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px;border:1px solid var(--border);border-radius:10px;flex-wrap:wrap;">
             <div style="min-width:0;">
@@ -1009,7 +1106,8 @@ function renderAdminOverview(data) {
             ${
               isAdmin
                 ? '<span class="text-xs muted">Akun Pemilik</span>'
-                : `<div style="display:flex;gap:6px;flex-shrink:0;">
+                : `<div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;">
+                    ${sharedActionBtns}
                     <button type="button" class="btn btn-secondary btn-sm" data-toggle-user="${u.id}" data-next-active="${u.is_active ? '0' : '1'}">
                       ${u.is_active ? 'Nonaktifkan' : 'Aktifkan'}
                     </button>
@@ -1261,13 +1359,27 @@ function renderOverview(data) {
   discBox.classList.add('hidden');
   islandQrCue.classList.add('hidden');
 
-  if (whatsapp.status === 'connected') {
+  const ownActions = $('#wa-own-actions');
+  if (ownActions) {
+    ownActions.classList.toggle('hidden', Boolean(whatsapp.sharedViaAdmin));
+  }
+
+  if (whatsapp.status === 'pending_approval') {
+    islandDot.className = 'status-dot dot-amber';
+    islandLabel.textContent = 'Menunggu Izin';
+    pill.className = 'pill pill-amber';
+    pill.textContent = 'Menunggu Persetujuan Admin';
+    discBox.classList.remove('hidden');
+    $('#wa-error-text').textContent = 'Permintaan penggunaan Bot WA Utama sedang menunggu persetujuan Admin (database tetap terpisah).';
+  } else if (whatsapp.status === 'connected') {
     islandDot.className = 'status-dot dot-green';
-    islandLabel.textContent = 'Bot Online';
+    islandLabel.textContent = whatsapp.sharedViaAdmin ? 'Bot Utama Online' : 'Bot Online';
     pill.className = 'pill pill-green';
-    pill.textContent = 'Bot Online';
+    pill.textContent = whatsapp.sharedViaAdmin ? 'Bot WA Utama' : 'Bot Online';
     connBox.classList.remove('hidden');
-    $('#wa-connected-meta').textContent = `Bot: ${whatsapp.connectedPhone || '-'} • Aktif sejak ${whatsapp.lastConnectedAt || '-'}`;
+    $('#wa-connected-meta').textContent = whatsapp.sharedViaAdmin
+      ? `Bot Utama Admin: ${whatsapp.connectedPhone || '-'} • Database & data terpisah`
+      : `Bot: ${whatsapp.connectedPhone || '-'} • Aktif sejak ${whatsapp.lastConnectedAt || '-'}`;
   } else if (whatsapp.status === 'qr' && whatsapp.qrCodeDataUrl) {
     islandDot.className = 'status-dot dot-amber';
     islandLabel.textContent = 'Scan QR';
@@ -1286,7 +1398,7 @@ function renderOverview(data) {
   } else {
     islandDot.className = 'status-dot dot-red';
     islandLabel.textContent = 'Bot Offline';
-    islandQrCue.classList.remove('hidden');
+    if (!whatsapp.sharedViaAdmin) islandQrCue.classList.remove('hidden');
     pill.className = 'pill pill-red';
     pill.textContent = 'Offline';
     discBox.classList.remove('hidden');
@@ -4825,6 +4937,37 @@ function bindFormsAndActions() {
     }
   });
 
+  $('#btn-acc-req-shared-wa')?.addEventListener('click', async () => {
+    const nomor_utama = $('#acc-nomor-utama')?.value.trim() || '';
+    if (!nomor_utama) {
+      toast('Isi Nomor WhatsApp Utama terlebih dahulu sebelum mengajukan Bot WA Utama.', 'error');
+      return;
+    }
+    try {
+      const updated = await api('/api/account/shared-wa/request', {
+        method: 'POST',
+        body: JSON.stringify({ nomor_utama }),
+      });
+      renderAccountProfile(updated);
+      loadStatus();
+      toast('Permintaan Bot WA Utama dikirim ke Admin untuk disetujui.', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  $('#btn-acc-switch-own-wa')?.addEventListener('click', async () => {
+    if (!confirm('Pindah ke mode WA Sendiri? Kamu perlu scan QR nomor WA bot milikmu sendiri.')) return;
+    try {
+      const updated = await api('/api/account/shared-wa/own', { method: 'POST' });
+      renderAccountProfile(updated);
+      loadStatus();
+      toast('Berhasil pindah ke mode WA Sendiri. Kamu bisa scan QR sekarang.', 'info');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
   $('#btn-acc-open-qr')?.addEventListener('click', async () => {
     closeModal('modal-account');
     const waStatus = state.statusData?.whatsapp?.status;
@@ -4885,6 +5028,30 @@ function bindFormsAndActions() {
   });
 
   $('#admin-users-list')?.addEventListener('click', async (e) => {
+    const waModeBtn = e.target.closest('[data-set-wa-mode]');
+    if (waModeBtn) {
+      const id = waModeBtn.dataset.setWaMode;
+      const nextMode = waModeBtn.dataset.nextWaMode;
+      const label = nextMode === 'SHARED_APPROVED' ? 'Setujui akses Bot WA Utama' : 'Tolak/cabut akses Bot WA Utama';
+      if (!confirm(`${label} untuk akun ini?`)) return;
+      try {
+        await api(`/api/admin/users/${id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ wa_mode: nextMode }),
+        });
+        toast(
+          nextMode === 'SHARED_APPROVED'
+            ? 'Akses Bot WA Utama disetujui (database tetap terpisah).'
+            : 'Akses Bot WA Utama ditolak/dicabut.',
+          'success'
+        );
+        await loadAdminOverview();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+      return;
+    }
+
     const toggleBtn = e.target.closest('[data-toggle-user]');
     if (toggleBtn) {
       const id = toggleBtn.dataset.toggleUser;

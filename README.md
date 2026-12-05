@@ -131,6 +131,7 @@ Kode Regis: INV-E451-871A
 | | `/h` / `/h + <nama>` / `/h <kata kunci>` | Habit tracker & check-in harian |
 | | `/fokus [menit] [topik]` / `/fokus stop` | Mulai atau hentikan sesi Pomodoro |
 | **Utilitas** | `/log`, `/briefing`, `/backup` | Log keamanan web, kirim Morning Briefing, kirim backup DB |
+| **Admin Shared WA** | `/acc [username]` / `/tolak <username>` | Setujui atau tolak izin akun teman memakai Bot WA Utama (DB tetap terpisah) |
 
 ---
 

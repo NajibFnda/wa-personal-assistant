@@ -60,6 +60,7 @@ masterDb.exec(`
     cf_token_enc TEXT DEFAULT '',
     hf_token_enc TEXT DEFAULT '',
     pollinations_key_enc TEXT DEFAULT '',
+    wa_mode TEXT NOT NULL DEFAULT 'OWN',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
 
@@ -86,6 +87,21 @@ masterDb.exec(`
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
 `);
+
+function ensureMasterColumn(table, column, definition) {
+  const cols = masterDb.prepare(`PRAGMA table_info(${table})`).all();
+  if (!cols.some((c) => c.name === column)) {
+    masterDb.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+ensureMasterColumn('users', 'wa_mode', "TEXT NOT NULL DEFAULT 'OWN'");
+
+export const VALID_WA_MODES = ['OWN', 'SHARED_PENDING', 'SHARED_APPROVED', 'SHARED_REJECTED'];
+
+function normalizeWaMode(raw) {
+  const up = String(raw || 'OWN').trim().toUpperCase();
+  return VALID_WA_MODES.includes(up) ? up : 'OWN';
+}
 
 function normalizePhoneDigits(raw) {
   let digits = String(raw || '').replace(/\D/g, '');
@@ -323,6 +339,101 @@ export const userRepo = {
     return '';
   },
 
+  getWaMode(userId = 1) {
+    const uid = Math.max(1, Math.round(Number(userId) || 1));
+    if (uid === 1) return 'OWN';
+    const u = this.getById(uid);
+    if (!u) return 'OWN';
+    return normalizeWaMode(u.wa_mode);
+  },
+
+  isSharedWaApproved(userId = 1) {
+    const uid = Math.max(1, Math.round(Number(userId) || 1));
+    if (uid === 1) return false;
+    const u = this.getById(uid);
+    if (!u || !u.is_active) return false;
+    if (normalizeWaMode(u.wa_mode) !== 'SHARED_APPROVED') return false;
+    return Boolean(normalizePhoneDigits(u.nomor_utama || ''));
+  },
+
+  listSharedWaApproved() {
+    return masterDb
+      .prepare("SELECT * FROM users WHERE id > 1 AND is_active = 1 AND wa_mode = 'SHARED_APPROVED' ORDER BY id ASC")
+      .all()
+      .filter((u) => Boolean(normalizePhoneDigits(u.nomor_utama || '')));
+  },
+
+  listSharedWaPending() {
+    return masterDb
+      .prepare("SELECT * FROM users WHERE id > 1 AND is_active = 1 AND wa_mode = 'SHARED_PENDING' ORDER BY id ASC")
+      .all();
+  },
+
+  findSharedWaOwnerByPhone(phone) {
+    const clean = normalizePhoneDigits(phone);
+    if (!clean) return null;
+    const approved = this.listSharedWaApproved();
+    return approved.find((u) => normalizePhoneDigits(u.nomor_utama || '') === clean) || null;
+  },
+
+  assertSharedPhoneAvailable(phone, excludeUserId = 0) {
+    const clean = normalizePhoneDigits(phone);
+    if (!clean) {
+      throw new Error('Nomor WhatsApp Utama wajib diisi untuk menggunakan Bot WA Utama Admin.');
+    }
+    const adminPhone = this.getOwnerPhoneForUser(1);
+    if (adminPhone && clean === adminPhone) {
+      throw new Error('Nomor WhatsApp ini sudah digunakan oleh akun Admin utama.');
+    }
+    const others = masterDb
+      .prepare(
+        "SELECT id, username, nomor_utama, wa_mode FROM users WHERE id > 1 AND id != ? AND is_active = 1 AND wa_mode IN ('SHARED_PENDING', 'SHARED_APPROVED')"
+      )
+      .all(Number(excludeUserId) || 0);
+    const conflict = others.find((u) => normalizePhoneDigits(u.nomor_utama || '') === clean);
+    if (conflict) {
+      throw new Error('Nomor WhatsApp ini sudah terdaftar di akun lain pada Bot WA Utama.');
+    }
+    return clean;
+  },
+
+  requestSharedWa(userId) {
+    const uid = Math.max(1, Math.round(Number(userId) || 1));
+    if (uid === 1) throw new Error('Akun Admin utama sudah menggunakan sesi Bot WA Utama.');
+    const u = this.getById(uid);
+    if (!u || !u.is_active) throw new Error('Akun tidak ditemukan atau tidak aktif.');
+    const cleanPhone = this.assertSharedPhoneAvailable(u.nomor_utama, uid);
+    const currentMode = normalizeWaMode(u.wa_mode);
+    if (currentMode === 'SHARED_APPROVED') {
+      return this.getMaskedProfile(uid);
+    }
+    masterDb.prepare("UPDATE users SET nomor_utama = ?, wa_mode = 'SHARED_PENDING' WHERE id = ?").run(cleanPhone, uid);
+    return this.getMaskedProfile(uid);
+  },
+
+  switchToOwnWa(userId) {
+    const uid = Math.max(1, Math.round(Number(userId) || 1));
+    if (uid === 1) return this.getMaskedProfile(1);
+    const u = this.getById(uid);
+    if (!u) throw new Error('Akun tidak ditemukan.');
+    masterDb.prepare("UPDATE users SET wa_mode = 'OWN' WHERE id = ?").run(uid);
+    return this.getMaskedProfile(uid);
+  },
+
+  setWaModeByAdmin(userId, nextMode) {
+    const uid = Number(userId);
+    if (uid === 1) throw new Error('Mode WhatsApp akun Admin utama tidak dapat diubah.');
+    const u = this.getById(uid);
+    if (!u) throw new Error('Akun tidak ditemukan.');
+    const normalized = normalizeWaMode(nextMode);
+    if (normalized === 'SHARED_APPROVED') {
+      if (!u.is_active) throw new Error('Aktifkan akun terlebih dahulu sebelum menyetujui akses Bot WA Utama.');
+      this.assertSharedPhoneAvailable(u.nomor_utama, uid);
+    }
+    masterDb.prepare('UPDATE users SET wa_mode = ? WHERE id = ?').run(normalized, uid);
+    return this.getMaskedProfile(uid);
+  },
+
   getMaskedProfile(userId = 1) {
     const uid = Math.max(1, Math.round(Number(userId) || 1));
     const u = this.getById(uid);
@@ -335,6 +446,7 @@ export const userRepo = {
       display_name: u.display_name,
       role: u.role,
       nomor_utama: this.getOwnerPhoneForUser(uid),
+      wa_mode: this.getWaMode(uid),
       is_active: Boolean(u.is_active),
       has_password: Boolean(u.password_hash),
       max_storage_mb: storage.limitMb,
@@ -356,7 +468,7 @@ export const userRepo = {
     };
   },
 
-  register({ username, displayName = '', password, nomorUtama = '', inviteCode = '' }) {
+  register({ username, displayName = '', password, nomorUtama = '', inviteCode = '', requestSharedWa = false }) {
     const cleanUser = normalizeUsername(username);
     if (!cleanUser || cleanUser.length < 3 || cleanUser.length > 32) {
       throw new Error('Username harus 3-32 karakter (huruf, angka, titik, underscore, atau strip).');
@@ -382,15 +494,21 @@ export const userRepo = {
       throw new Error('Format Nomor WhatsApp Utama tidak valid (contoh: 0812xxxxxxxx atau 62812xxxxxxxx).');
     }
 
+    let initialWaMode = 'OWN';
+    if (requestSharedWa) {
+      this.assertSharedPhoneAvailable(cleanPhone, 0);
+      initialWaMode = 'SHARED_PENDING';
+    }
+
     const pwHash = hashPassword(password);
     const cleanDisplay = String(displayName || cleanUser).trim().slice(0, 60) || cleanUser;
 
     const res = masterDb
       .prepare(
-        `INSERT INTO users (username, display_name, password_hash, role, nomor_utama, is_active, max_storage_mb)
-         VALUES (?, ?, ?, 'USER', ?, 1, 50)`
+        `INSERT INTO users (username, display_name, password_hash, role, nomor_utama, wa_mode, is_active, max_storage_mb)
+         VALUES (?, ?, ?, 'USER', ?, ?, 1, 50)`
       )
-      .run(cleanUser, cleanDisplay, pwHash, cleanPhone);
+      .run(cleanUser, cleanDisplay, pwHash, cleanPhone, initialWaMode);
 
     if (isInviteCodeRequired()) {
       inviteRepo.consume(inviteCode);
@@ -431,6 +549,17 @@ export const userRepo = {
       const cleanPhone = rawPhone ? normalizePhoneDigits(rawPhone) : '';
       if (rawPhone && !cleanPhone) {
         throw new Error('Format Nomor WhatsApp Utama tidak valid (contoh: 0812xxxxxxxx atau 62812xxxxxxxx).');
+      }
+      const prevPhone = normalizePhoneDigits(existing.nomor_utama || '');
+      const prevMode = normalizeWaMode(existing.wa_mode);
+      if (uid > 1 && cleanPhone !== prevPhone && (prevMode === 'SHARED_APPROVED' || prevMode === 'SHARED_PENDING')) {
+        if (!cleanPhone) {
+          updates.push("wa_mode = 'OWN'");
+        } else {
+          this.assertSharedPhoneAvailable(cleanPhone, uid);
+          // Security: changing phone number on an approved shared-WA account requires Admin re-approval
+          updates.push("wa_mode = 'SHARED_PENDING'");
+        }
       }
       updates.push('nomor_utama = ?');
       params.push(cleanPhone);

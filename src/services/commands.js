@@ -40,6 +40,8 @@ import {
   normalizeJam,
   shiftDateStr,
 } from '../utils/time.js';
+import { userRepo } from '../config/masterDb.js';
+import { getCurrentUserId } from '../config/userContext.js';
 import { checkBudgetThresholds } from './budget.js';
 import { emitDataChange } from './events.js';
 import { generateAiImage, generateMonthlyPartnerRecap, generatePartnerRecommendation } from './gemini.js';
@@ -2204,6 +2206,9 @@ function buildHelpText() {
     '• `/rekappacar` — Rangkuman memori pacar 30 hari terakhir',
     '',
     '🛠️ *Utilitas*',
+    ...(getCurrentUserId() === 1
+      ? ['• `/acc [username]` / `/tolak <username>` — Setujui/tolak izin pakai Bot WA Utama (Admin)']
+      : []),
     '• `/log` — Lihat riwayat login & keamanan web',
     '• `/briefing` — Kirim Morning Briefing sekarang',
     '• `/backup` — Kirim backup assistant.db ke WA',
@@ -3210,12 +3215,15 @@ export async function handleSlashCommand({
     case 'vip': {
       if (!args) {
         const vips = contactRepo.listVip();
-        const envVips = [process.env.NOMOR_PACAR, process.env.VIP_NUMBERS]
-          .filter(Boolean)
-          .join(',')
-          .split(',')
-          .map((s) => normalizeWaPhone(s))
-          .filter(Boolean);
+        const envVips =
+          getCurrentUserId() === 1
+            ? [process.env.NOMOR_PACAR, process.env.VIP_NUMBERS]
+                .filter(Boolean)
+                .join(',')
+                .split(',')
+                .map((s) => normalizeWaPhone(s))
+                .filter(Boolean)
+            : [];
         const lines = vips.map((c, i) => `${i + 1}. *${c.nama}* (\`${c.nomor}\`) — _Aktif via Kontak_`);
         for (const num of envVips) {
           if (!vips.some((v) => v.nomor === num)) {
@@ -3244,16 +3252,24 @@ export async function handleSlashCommand({
       }
       const targetQuery = vMatch[1].trim();
       const enable = /^(?:on|aktif|ya|1)$/i.test(vMatch[2].trim());
-      let updated = contactRepo.setVipAccess(targetQuery, enable);
-      if (!updated) {
-        const cleanNum = normalizeWaPhone(targetQuery);
-        if (cleanNum) {
-          updated = contactRepo.upsert({ nama: cleanNum, nomor: cleanNum, can_use_bot: enable ? 1 : 0 });
-        } else {
-          return {
-            text: `Kontak *"${targetQuery}"* belum ditemukan. Simpan dulu dengan \`/kontak ${targetQuery} 0812xxxxxxxx\`.`,
-          };
+      const existingContact = contactRepo.findByNameOrNumber(targetQuery);
+      const resolvedNum = existingContact ? existingContact.nomor : normalizeWaPhone(targetQuery);
+      if (!existingContact && !resolvedNum) {
+        return {
+          text: `Kontak *"${targetQuery}"* belum ditemukan. Simpan dulu dengan \`/kontak ${targetQuery} 0812xxxxxxxx\`.`,
+        };
+      }
+      if (enable) {
+        try {
+          const waMod = await import('./whatsapp.js');
+          waMod.checkSharedVipPhoneConflict(getCurrentUserId(), resolvedNum);
+        } catch (err) {
+          return { text: `⚠️ ${err.message}` };
         }
+      }
+      let updated = contactRepo.setVipAccess(targetQuery, enable);
+      if (!updated && resolvedNum) {
+        updated = contactRepo.upsert({ nama: resolvedNum, nomor: resolvedNum, can_use_bot: enable ? 1 : 0 });
       }
       emitDataChange('outbound', 'whatsapp');
       return {
@@ -3261,6 +3277,102 @@ export async function handleSlashCommand({
           ? `✅ *Akses Bot VIP Diaktifkan!*\n• Pengguna: *${updated.nama}* (\`${updated.nomor}\`)\n• Izin: Chat AI, Generate Gambar AI, Alarm Diri Sendiri & Kirim Alarm ke Kamu.\n• Privasi: Seluruh data pribadimu (Keuangan, Memori, Wishlist, Vault, Jadwal, Tugas) tetap 100% terkunci.`
           : `🔒 *Akses Bot VIP Dimatikan!*\n• Pengguna: *${updated.nama}* (\`${updated.nomor}\`) kini kembali dibatasi hanya untuk membalas "ok" saat ada alarm aktif.`,
       };
+    }
+
+    case 'acc':
+    case 'approve':
+    case 'sharedwa': {
+      if (getCurrentUserId() !== 1) {
+        return { text: '🔒 Perintah ini khusus untuk Admin utama.' };
+      }
+      if (!args) {
+        const pending = userRepo.listSharedWaPending();
+        const approved = userRepo.listSharedWaApproved();
+        const sections = [];
+        if (pending.length) {
+          sections.push(
+            `⏳ *Menunggu Persetujuan (${pending.length}):*\n` +
+              pending
+                .map(
+                  (u) =>
+                    `• \`#${u.id}\` *${u.display_name || u.username}* (\`@${u.username}\`) — \`${u.nomor_utama || '-'}\`\n  Setujui: \`/acc ${u.username}\` • Tolak: \`/tolak ${u.username}\``
+                )
+                .join('\n')
+          );
+        }
+        if (approved.length) {
+          sections.push(
+            `✅ *Aktif Memakai Bot WA Utama (${approved.length}):*\n` +
+              approved
+                .map(
+                  (u) =>
+                    `• \`#${u.id}\` *${u.display_name || u.username}* (\`@${u.username}\`) — \`${u.nomor_utama}\`\n  Cabut izin: \`/tolak ${u.username}\``
+                )
+                .join('\n')
+          );
+        }
+        if (!sections.length) {
+          return {
+            text: '📱 Belum ada permintaan atau akun yang memakai Bot WA Utama.\n_Teman yang mendaftar lewat kode redeem dapat mengajukan izin Bot WA Utama dari halaman daftar atau Pengaturan Akun._',
+          };
+        }
+        return { text: `🔐 *Kelola Akses Bot WA Utama (Database Terpisah)*\n\n${sections.join('\n\n')}` };
+      }
+
+      const rawTarget = args.trim().replace(/^@/, '');
+      const idMatch = rawTarget.match(/^#?(\d+)$/);
+      const targetUser = idMatch ? userRepo.getById(Number(idMatch[1])) : userRepo.getByUsername(rawTarget);
+      if (!targetUser || targetUser.id === 1) {
+        return { text: `Akun *"${args.trim()}"* tidak ditemukan. Ketik \`/acc\` untuk melihat daftar akun.` };
+      }
+
+      try {
+        const updated = userRepo.setWaModeByAdmin(targetUser.id, 'SHARED_APPROVED');
+        const waMod = await import('./whatsapp.js');
+        await waMod.stopWhatsAppSession(targetUser.id, { clearAuth: false });
+        emitDataChange('status', 'whatsapp', { userId: targetUser.id });
+        waMod.notifyUserSharedWaApproved(updated).catch(() => {});
+        return {
+          text:
+            `✅ *Akses Bot WA Utama Disetujui!*\n` +
+            `• Akun: *${updated.display_name}* (\`@${updated.username}\`, \`#${updated.id}\`)\n` +
+            `• Nomor WA: \`${updated.nomor_utama}\`\n` +
+            `• Isolasi: Database & upload terpisah (\`user_${updated.id}\`), VIP & \`/kirim\` aktif terpisah.\n\n` +
+            `_Cabut izin kapan saja: \`/tolak ${updated.username}\`._`,
+        };
+      } catch (err) {
+        return { text: `⚠️ Gagal menyetujui akses: ${err.message}` };
+      }
+    }
+
+    case 'tolak':
+    case 'cabut':
+    case 'revoke': {
+      if (getCurrentUserId() !== 1) {
+        return { text: '🔒 Perintah ini khusus untuk Admin utama.' };
+      }
+      if (!args) {
+        return { text: 'Format: `/tolak <username atau #id>`\nKetik `/acc` untuk melihat daftar akun.' };
+      }
+      const rawTarget = args.trim().replace(/^@/, '');
+      const idMatch = rawTarget.match(/^#?(\d+)$/);
+      const targetUser = idMatch ? userRepo.getById(Number(idMatch[1])) : userRepo.getByUsername(rawTarget);
+      if (!targetUser || targetUser.id === 1) {
+        return { text: `Akun *"${args.trim()}"* tidak ditemukan. Ketik \`/acc\` untuk melihat daftar akun.` };
+      }
+      try {
+        const updated = userRepo.setWaModeByAdmin(targetUser.id, 'SHARED_REJECTED');
+        emitDataChange('status', 'whatsapp', { userId: targetUser.id });
+        return {
+          text:
+            `🛑 *Akses Bot WA Utama Ditolak / Dicabut*\n` +
+            `• Akun: *${updated.display_name}* (\`@${updated.username}\`, \`#${updated.id}\`)\n` +
+            `• Chat dari nomor \`${updated.nomor_utama || '-'}\` ke bot utama kini kembali diabaikan (silent drop).\n` +
+            `_Akun tersebut tetap bisa menghubungkan WA sendiri dengan scan QR di Web Dashboard._`,
+        };
+      } catch (err) {
+        return { text: `⚠️ Gagal mencabut akses: ${err.message}` };
+      }
     }
 
     case 'kirim': {

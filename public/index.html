@@ -91,6 +91,10 @@
           <span>Kode Undangan dari Admin</span>
           <input id="reg-invite" type="text" class="mono" placeholder="Contoh: INV-AB12-CD34" />
         </label>
+        <label class="check-row text-left" style="display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.4;cursor:pointer;">
+          <input id="reg-shared-wa" type="checkbox" style="margin-top:2px;width:auto;" />
+          <span>Ajukan pakai <strong>Bot WA Utama Admin</strong> (tanpa scan WA kedua; butuh persetujuan Admin, database tetap terpisah)</span>
+        </label>
         <p id="register-error" class="form-error hidden"></p>
         <button type="submit" class="btn btn-primary btn-full">
           <i data-lucide="user-plus" class="icon-16"></i>
@@ -406,7 +410,7 @@
               <span id="chip-push" class="chip">Web Push: Memeriksa</span>
             </div>
 
-            <div class="card-actions">
+            <div class="card-actions" id="wa-own-actions">
               <button id="btn-wa-reconnect" class="btn btn-secondary btn-sm" type="button">
                 <i data-lucide="refresh-cw" class="icon-14"></i>
                 <span>Reconnect</span>
@@ -2253,6 +2257,27 @@
             <span>Nomor WhatsApp Utama (Whitelist Bot)</span>
             <input id="acc-nomor-utama" type="tel" placeholder="0812xxxxxxxx" />
           </label>
+        </div>
+
+        <div id="acc-shared-wa-box" class="settings-box hidden">
+          <div class="settings-box-title" style="justify-content:space-between;flex-wrap:wrap;gap:6px;">
+            <span style="display:inline-flex;align-items:center;gap:6px;">
+              <i data-lucide="smartphone" class="icon-15"></i>
+              <span>Mode Koneksi WhatsApp Bot</span>
+            </span>
+            <span id="acc-wa-mode-pill" class="pill pill-muted">WA Sendiri</span>
+          </div>
+          <p id="acc-wa-mode-desc" class="text-xs muted">Kamu bisa scan WA sendiri atau mengajukan penggunaan Bot WA Utama Admin dengan database tetap terpisah.</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+            <button id="btn-acc-req-shared-wa" type="button" class="btn btn-secondary btn-sm">
+              <i data-lucide="send" class="icon-14"></i>
+              <span>Ajukan Pakai Bot WA Utama</span>
+            </button>
+            <button id="btn-acc-switch-own-wa" type="button" class="btn btn-ghost btn-sm hidden">
+              <i data-lucide="qr-code" class="icon-14"></i>
+              <span>Pindah ke WA Sendiri</span>
+            </button>
+          </div>
         </div>
 
         <div class="settings-box">

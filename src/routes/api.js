@@ -82,9 +82,12 @@ import {
   triggerOutboundAlarmNow,
 } from '../services/scheduler.js';
 import {
+  checkSharedVipPhoneConflict,
   getWhatsAppStatus,
   initWhatsApp,
   logoutWhatsApp,
+  notifyAdminSharedWaRequest,
+  notifyUserSharedWaApproved,
   stopWhatsAppSession,
 } from '../services/whatsapp.js';
 import { addMinutesWib, formatCountdown, getWibParts, shiftDateStr } from '../utils/time.js';
@@ -325,18 +328,30 @@ router.post('/auth/register', (req, res) => {
   }
   recordRateLimitHit('register', clientIp);
   try {
+    const requestSharedWa = Boolean(req.body?.request_shared_wa ?? req.body?.requestSharedWa);
     const created = userRepo.register({
       username: req.body?.username,
       displayName: req.body?.display_name || req.body?.displayName,
       password: req.body?.password,
       nomorUtama: req.body?.nomor_utama || req.body?.nomorUtama || '',
       inviteCode: req.body?.invite_code || req.body?.inviteCode || '',
+      requestSharedWa,
     });
     const sess = sessionRepo.create(created.id, { ip: req.ip, userAgent: req.headers['user-agent'] });
     appendSessionCookie(res, sess.token);
+    if (created.wa_mode === 'SHARED_PENDING') {
+      emitDataChange('status', 'api', { userId: 1 });
+      notifyAdminSharedWaRequest(created).catch(() => {});
+    }
     return res.status(201).json({
       authenticated: true,
-      user: { id: created.id, username: created.username, display_name: created.display_name, role: created.role },
+      user: {
+        id: created.id,
+        username: created.username,
+        display_name: created.display_name,
+        role: created.role,
+        wa_mode: created.wa_mode || 'OWN',
+      },
     });
   } catch (err) {
     return res.status(400).json({ error: err.message });
@@ -565,13 +580,30 @@ router.put('/settings/notifications', (req, res) => {
 
 /* ==================== WHATSAPP CONTROLS (PER-USER MULTI-SESSION) ==================== */
 router.post('/whatsapp/logout', async (req, res) => {
-  await logoutWhatsApp(req.user?.id || getCurrentUserId());
-  res.json({ ok: true, message: 'Sesi WhatsApp dihapus, memuat ulang QR Code...' });
+  const uid = req.user?.id || getCurrentUserId();
+  const mode = userRepo.getWaMode(uid);
+  if (uid > 1 && (mode === 'SHARED_APPROVED' || mode === 'SHARED_PENDING')) {
+    return res.status(400).json({
+      error: 'Akun ini menggunakan Bot WA Utama Admin. Untuk memakai WA sendiri, klik "Pindah ke WA Sendiri" di Pengaturan Akun.',
+    });
+  }
+  await logoutWhatsApp(uid);
+  return res.json({ ok: true, message: 'Sesi WhatsApp dihapus, memuat ulang QR Code...' });
 });
 
 router.post('/whatsapp/reconnect', async (req, res) => {
-  initWhatsApp({ userId: req.user?.id || getCurrentUserId(), resetBackoff: true }).catch(() => {});
-  res.json({ ok: true, message: 'Mencoba menghubungkan ulang WhatsApp...' });
+  const uid = req.user?.id || getCurrentUserId();
+  const mode = userRepo.getWaMode(uid);
+  if (uid > 1 && (mode === 'SHARED_APPROVED' || mode === 'SHARED_PENDING')) {
+    return res.status(400).json({
+      error:
+        mode === 'SHARED_PENDING'
+          ? 'Permintaan Bot WA Utama masih menunggu persetujuan Admin.'
+          : 'Akun ini sudah terhubung via Bot WA Utama Admin (tidak perlu scan QR sendiri).',
+    });
+  }
+  initWhatsApp({ userId: uid, resetBackoff: true }).catch(() => {});
+  return res.json({ ok: true, message: 'Mencoba menghubungkan ulang WhatsApp...' });
 });
 
 /* ==================== ACCOUNT PROFILE & BYOK API KEYS ==================== */
@@ -585,6 +617,7 @@ router.put('/account/profile', (req, res) => {
   try {
     const uid = req.user?.id || getCurrentUserId();
     const body = req.body || {};
+    const prevMode = userRepo.getWaMode(uid);
     if (body.new_password) {
       const existing = userRepo.getById(uid);
       if (existing?.password_hash) {
@@ -594,6 +627,43 @@ router.put('/account/profile', (req, res) => {
       }
     }
     const updated = userRepo.updateProfile(uid, body);
+    emitDataChange('status', 'api', { userId: uid });
+    if (uid > 1 && prevMode === 'SHARED_APPROVED' && updated.wa_mode === 'SHARED_PENDING') {
+      emitDataChange('status', 'api', { userId: 1 });
+      notifyAdminSharedWaRequest(updated).catch(() => {});
+    }
+    return res.json(updated);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/account/shared-wa/request', async (req, res) => {
+  try {
+    const uid = req.user?.id || getCurrentUserId();
+    if (uid === 1) {
+      return res.status(400).json({ error: 'Akun Admin utama sudah menggunakan Bot WA Utama.' });
+    }
+    if (req.body?.nomor_utama !== undefined && String(req.body.nomor_utama).trim()) {
+      userRepo.updateProfile(uid, { nomor_utama: req.body.nomor_utama });
+    }
+    const updated = userRepo.requestSharedWa(uid);
+    await stopWhatsAppSession(uid, { clearAuth: false });
+    emitDataChange('status', 'api', { userId: uid });
+    emitDataChange('status', 'api', { userId: 1 });
+    if (updated.wa_mode === 'SHARED_PENDING') {
+      notifyAdminSharedWaRequest(updated).catch(() => {});
+    }
+    return res.json(updated);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/account/shared-wa/own', (req, res) => {
+  try {
+    const uid = req.user?.id || getCurrentUserId();
+    const updated = userRepo.switchToOwnWa(uid);
     emitDataChange('status', 'api', { userId: uid });
     return res.json(updated);
   } catch (err) {
@@ -651,6 +721,17 @@ router.patch('/admin/users/:id', requireAdminMiddleware, async (req, res) => {
     }
     if (req.body?.max_storage_mb !== undefined) {
       userRepo.updateProfile(targetId, { max_storage_mb: req.body.max_storage_mb });
+    }
+    if (req.body?.wa_mode !== undefined) {
+      const prevMode = userRepo.getWaMode(targetId);
+      const updatedProfile = userRepo.setWaModeByAdmin(targetId, req.body.wa_mode);
+      if (updatedProfile.wa_mode === 'SHARED_APPROVED') {
+        await stopWhatsAppSession(targetId, { clearAuth: false });
+        if (prevMode !== 'SHARED_APPROVED') {
+          notifyUserSharedWaApproved(updatedProfile).catch(() => {});
+        }
+      }
+      emitDataChange('status', 'api', { userId: targetId });
     }
     return res.json(userRepo.getMaskedProfile(targetId));
   } catch (err) {
@@ -1513,7 +1594,11 @@ router.get('/contacts', (_req, res) => {
 
 router.post('/contacts', (req, res) => {
   try {
-    const saved = contactRepo.upsert(req.body || {});
+    const body = req.body || {};
+    if (body.can_use_bot === true || Number(body.can_use_bot) === 1) {
+      checkSharedVipPhoneConflict(req.user?.id || getCurrentUserId(), body.nomor);
+    }
+    const saved = contactRepo.upsert(body);
     emitDataChange('outbound', 'api');
     res.status(201).json(saved);
   } catch (err) {
@@ -1526,6 +1611,13 @@ router.patch('/contacts/:id', (req, res) => {
     const body = req.body || {};
     if (body.can_use_bot === undefined) {
       return res.status(400).json({ error: 'Field can_use_bot wajib diisi.' });
+    }
+    const enable = body.can_use_bot === true || Number(body.can_use_bot) === 1;
+    if (enable) {
+      const existingContact = contactRepo.getById(req.params.id);
+      if (existingContact) {
+        checkSharedVipPhoneConflict(req.user?.id || getCurrentUserId(), existingContact.nomor);
+      }
     }
     const updated = contactRepo.setVipAccess(req.params.id, body.can_use_bot);
     if (!updated) return res.status(404).json({ error: 'Kontak tidak ditemukan.' });
