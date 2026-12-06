@@ -49,7 +49,7 @@ fi
 
 # 6. Install dependensi project & jalankan via PM2
 echo "[5/6] Menginstall package Node.js di $APP_DIR..."
-mkdir -p "$APP_DIR/logs" "$APP_DIR/uploads/memori" "$APP_DIR/uploads/vault"
+mkdir -p "$APP_DIR/logs" "$APP_DIR/uploads/memori" "$APP_DIR/uploads/vault" "$APP_DIR/uploads/contacts" "$APP_DIR/uploads/outbound"
 cd "$APP_DIR"
 npm install --omit=dev
 

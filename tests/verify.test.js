@@ -3170,4 +3170,161 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
       }
     }
   });
+
+  it('21. Contact Profiles (Photo, NIK, Full Name, Age/DOB, Address) + Auto-Sync Birthday to Special Moments (API & WhatsApp)', async () => {
+    const { contactRepo, wishlistRepo, resolveUploadPath } = await import('../src/config/db.js');
+    const { handleSlashCommand } = await import('../src/services/commands.js');
+    const { tryLocalFastIntent, tryLocalVipFastIntent } = await import('../src/services/gemini.js');
+
+    const now = new Date('2026-12-07T10:00:00+07:00');
+
+    // 1. Create full contact with profile photo via multipart POST /api/contacts
+    const form = new FormData();
+    form.append('nama_lengkap', 'Rina Putri Wijaya');
+    form.append('nama', 'Rina');
+    form.append('nik', '3201012345670001');
+    form.append('tanggal_lahir', '2003-05-14');
+    form.append('alamat', 'Jl. Merdeka No. 10, Bandung');
+    form.append('relasi', 'Sahabat');
+    form.append('nomor', '081234500099');
+    form.append(
+      'foto',
+      new Blob([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], { type: 'image/png' }),
+      'rina.png'
+    );
+
+    const createRes = await fetch(`${baseUrl}/api/contacts`, { method: 'POST', body: form });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    assert.equal(created.nama_lengkap, 'Rina Putri Wijaya');
+    assert.equal(created.nik, '3201012345670001');
+    assert.equal(created.tanggal_lahir, '2003-05-14');
+    assert.equal(created.umur, 23);
+    assert.equal(created.alamat, 'Jl. Merdeka No. 10, Bandung');
+    assert.equal(created.nomor, '6281234500099');
+    assert.match(created.foto_path, /^uploads\/contacts\//);
+
+    // 2. Verify SVG upload to /api/contacts is rejected
+    const badForm = new FormData();
+    badForm.append('nama_lengkap', 'Bad Photo');
+    badForm.append('foto', new Blob(['<svg onload="alert(1)"></svg>'], { type: 'image/svg+xml' }), 'bad.svg');
+    const badRes = await fetch(`${baseUrl}/api/contacts`, { method: 'POST', body: badForm });
+    assert.equal(badRes.status, 400);
+
+    // 3. Verify birthday auto-synced into momen_wishlist as "Ulang Tahun Rina Putri Wijaya"
+    const moments1 = wishlistRepo.list({ tipe: 'MOMEN' });
+    const synced1 = moments1.find((m) => Number(m.contact_id) === Number(created.id));
+    assert.ok(synced1, 'Birthday moment should be auto-created for contact');
+    assert.equal(synced1.judul, 'Ulang Tahun Rina Putri Wijaya');
+    assert.equal(synced1.tanggal, '2003-05-14');
+    assert.equal(synced1.ulang, 'TAHUNAN');
+
+    // 4. Spotlight search finds contact by NIK
+    const searchNik = await (await fetch(`${baseUrl}/api/search?q=3201012345670001`)).json();
+    assert.ok(searchNik.contacts.some((c) => c.id === created.id));
+
+    // 5. Update contact name & birth date -> linked moment updates in-place (no duplicate!)
+    const updRes = await fetch(`${baseUrl}/api/contacts/${created.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        nama_lengkap: 'Rina Wijaya',
+        tanggal_lahir: '2003-06-20',
+      }),
+    });
+    assert.equal(updRes.status, 200);
+    const momentsAfterUpd = wishlistRepo.list({ tipe: 'MOMEN' }).filter((m) => Number(m.contact_id) === Number(created.id));
+    assert.equal(momentsAfterUpd.length, 1);
+    assert.equal(momentsAfterUpd[0].judul, 'Ulang Tahun Rina Wijaya');
+    assert.equal(momentsAfterUpd[0].tanggal, '2003-06-20');
+
+    // 6. Create contact WITHOUT phone number (nullable nomor) + verify VIP blocked without phone
+    const noPhoneRes = await fetch(`${baseUrl}/api/contacts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        nama_lengkap: 'Budi Santoso',
+        nik: '3273011708010002',
+        tanggal_lahir: '2001-08-17',
+        alamat: 'Jl. Asia Afrika No. 5, Bandung',
+      }),
+    });
+    assert.equal(noPhoneRes.status, 201);
+    const budi = await noPhoneRes.json();
+    assert.equal(budi.nomor, '');
+    assert.equal(budi.can_use_bot, 0);
+    const vipNoPhoneRes = await fetch(`${baseUrl}/api/contacts/${budi.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ can_use_bot: 1 }),
+    });
+    assert.equal(vipNoPhoneRes.status, 400);
+
+    // 7. Delete contact via API -> removes synced birthday moment AND profile photo file on disk
+    const absPhoto = resolveUploadPath(created.foto_path);
+    assert.ok(absPhoto && fs.existsSync(absPhoto));
+    const delRes = await fetch(`${baseUrl}/api/contacts/${created.id}`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+    assert.equal(fs.existsSync(absPhoto), false);
+    const orphanMoments = wishlistRepo.list({ tipe: 'MOMEN' }).filter((m) => Number(m.contact_id) === Number(created.id));
+    assert.equal(orphanMoments.length, 0);
+
+    // 8. WhatsApp Natural Language: Save full contact profile -> auto-sync birthday moment
+    const natText = 'simpan data diri Dinda Sari, NIK 3301015405020003, lahir 14 Mei 2002, alamat Jl. Kaliurang KM 5 Yogyakarta, WA 081399900011';
+    const natIntent = tryLocalFastIntent({ text: natText, hasMedia: false, now });
+    assert.equal(natIntent?.intent, 'SIMPAN_KONTAK');
+    assert.equal(natIntent?.payload?.nama_lengkap, 'Dinda Sari');
+    assert.equal(natIntent?.payload?.nik, '3301015405020003');
+    assert.equal(natIntent?.payload?.tanggal_lahir, '2002-05-14');
+    assert.equal(natIntent?.payload?.nomor_wa, '6281399900011');
+
+    const saveExec = await executeIntent({ result: natIntent, rawText: natText, now });
+    assert.match(saveExec.text, /Dinda Sari/);
+    assert.match(saveExec.text, /3301015405020003/);
+    assert.match(saveExec.text, /Ulang Tahun Dinda Sari/);
+
+    const dinda = contactRepo.findByNameOrNumber('Dinda Sari', now);
+    assert.ok(dinda);
+    assert.ok(wishlistRepo.list({ tipe: 'MOMEN' }).some((m) => Number(m.contact_id) === Number(dinda.id)));
+
+    // 9. WhatsApp Natural Language: Upload profile photo & search contact by NIK/name
+    const photoIntent = tryLocalFastIntent({ text: 'simpan foto profil kontak Dinda Sari', hasMedia: true, now });
+    assert.equal(photoIntent?.intent, 'SIMPAN_KONTAK');
+    await executeIntent({
+      result: photoIntent,
+      rawText: 'simpan foto profil kontak Dinda Sari',
+      mediaBuffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      mediaType: 'image',
+      mimeType: 'image/png',
+      fileName: 'dinda.png',
+      now,
+    });
+
+    const askNikIntent = tryLocalFastIntent({ text: 'NIK nya Dinda berapa?', hasMedia: false, now });
+    assert.equal(askNikIntent?.intent, 'CARI_KONTAK');
+    const askNikExec = await executeIntent({ result: askNikIntent, rawText: 'NIK nya Dinda berapa?', now });
+    assert.match(askNikExec.text, /3301015405020003/);
+    assert.match(askNikExec.text, /Jl\. Kaliurang/);
+    assert.ok(askNikExec.imagePath && fs.existsSync(askNikExec.imagePath));
+
+    // 10. Slash commands: /kontak <nama> and /hapuskontak <nama>
+    const slashLookup = await handleSlashCommand({ text: '/kontak Dinda', now });
+    assert.match(slashLookup.text, /Dinda Sari/);
+    assert.ok(slashLookup.imagePath);
+
+    const slashDel = await handleSlashCommand({ text: '/hapuskontak Dinda Sari', now });
+    assert.match(slashDel.text, /Kontak Dihapus/i);
+    assert.equal(contactRepo.findByNameOrNumber('Dinda Sari'), null);
+    assert.equal(
+      wishlistRepo.list({ tipe: 'MOMEN' }).some((m) => Number(m.contact_id) === Number(dinda.id)),
+      false
+    );
+
+    // 11. VIP Zero-Leak Guard blocks NIK / biodata / data diri queries
+    const vipProbe = tryLocalVipFastIntent({ text: 'cek nik Budi', hasMedia: false, now });
+    assert.equal(vipProbe?.intent, 'VIP_BLOCKED_PRIVATE');
+
+    // Clean up Budi
+    contactRepo.remove(budi.id);
+  });
 });

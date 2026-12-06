@@ -484,11 +484,38 @@ const uploadOutbound = multer({
   },
 });
 
+const uploadContactPhoto = multer({
+  storage: makeStorage('contacts'),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (isSafeRasterImage(file)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Hanya file gambar raster (JPG, PNG, WEBP, GIF) yang diperbolehkan untuk foto profil kontak.'));
+    }
+  },
+});
+
 function optionalOutboundImageUpload(req, res, next) {
   if (req.is('multipart/form-data')) {
     return uploadOutbound.single('media')(req, res, next);
   }
   return next();
+}
+
+function optionalContactPhotoUpload(req, res, next) {
+  if (req.is('multipart/form-data')) {
+    return uploadContactPhoto.fields([
+      { name: 'foto', maxCount: 1 },
+      { name: 'media', maxCount: 1 },
+    ])(req, res, next);
+  }
+  return next();
+}
+
+function getUploadedContactPhotoPath(req) {
+  const file = req.file || req.files?.foto?.[0] || req.files?.media?.[0];
+  return file ? `uploads/contacts/${file.filename}` : null;
 }
 
 /* ==================== STATUS & OVERVIEW ==================== */
@@ -1587,51 +1614,81 @@ router.post('/pacar/rekomendasi', async (req, res) => {
   }
 });
 
-/* ==================== OUTBOUND ALARMS & CONTACTS (KIRIM KE NOMOR LAIN) ==================== */
-router.get('/contacts', (_req, res) => {
-  res.json(contactRepo.list());
+/* ==================== OUTBOUND ALARMS & CONTACTS (PROFIL KONTAK & KIRIM KE NOMOR LAIN) ==================== */
+router.get('/contacts', (req, res) => {
+  res.json(
+    contactRepo.list({
+      q: req.query.q,
+      relasi: req.query.relasi,
+    })
+  );
 });
 
-router.post('/contacts', (req, res) => {
+router.get('/contacts/:id', (req, res) => {
+  const item = contactRepo.getById(req.params.id);
+  if (!item) return res.status(404).json({ error: 'Kontak tidak ditemukan.' });
+  return res.json(item);
+});
+
+router.post('/contacts', optionalContactPhotoUpload, (req, res) => {
   try {
-    const body = req.body || {};
-    if (body.can_use_bot === true || Number(body.can_use_bot) === 1) {
+    const body = { ...(req.body || {}) };
+    const uploadedFoto = getUploadedContactPhotoPath(req);
+    if (uploadedFoto) body.foto_path = uploadedFoto;
+    const wantsVip = body.can_use_bot === true || String(body.can_use_bot) === 'true' || Number(body.can_use_bot) === 1;
+    if (wantsVip && body.nomor) {
       checkSharedVipPhoneConflict(req.user?.id || getCurrentUserId(), body.nomor);
     }
     const saved = contactRepo.upsert(body);
+    emitDataChange('contacts', 'api');
     emitDataChange('outbound', 'api');
+    emitDataChange('wishlist', 'api');
     res.status(201).json(saved);
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
 });
 
-router.patch('/contacts/:id', (req, res) => {
+function handleContactUpdate(req, res) {
   try {
-    const body = req.body || {};
-    if (body.can_use_bot === undefined) {
-      return res.status(400).json({ error: 'Field can_use_bot wajib diisi.' });
+    const body = { ...(req.body || {}) };
+    const uploadedFoto = getUploadedContactPhotoPath(req);
+    if (uploadedFoto) body.foto_path = uploadedFoto;
+    const keys = Object.keys(body);
+    if (!keys.length) {
+      return res.status(400).json({ error: 'Tidak ada data yang diperbarui.' });
     }
-    const enable = body.can_use_bot === true || Number(body.can_use_bot) === 1;
-    if (enable) {
+    const wantsVip = body.can_use_bot === true || String(body.can_use_bot) === 'true' || Number(body.can_use_bot) === 1;
+    if (wantsVip) {
       const existingContact = contactRepo.getById(req.params.id);
-      if (existingContact) {
-        checkSharedVipPhoneConflict(req.user?.id || getCurrentUserId(), existingContact.nomor);
+      const effectivePhone = body.nomor !== undefined ? body.nomor : existingContact?.nomor;
+      if (effectivePhone) {
+        checkSharedVipPhoneConflict(req.user?.id || getCurrentUserId(), effectivePhone);
       }
     }
-    const updated = contactRepo.setVipAccess(req.params.id, body.can_use_bot);
+    const updated =
+      keys.length === 1 && keys[0] === 'can_use_bot'
+        ? contactRepo.setVipAccess(req.params.id, body.can_use_bot)
+        : contactRepo.update(req.params.id, body);
     if (!updated) return res.status(404).json({ error: 'Kontak tidak ditemukan.' });
+    emitDataChange('contacts', 'api');
     emitDataChange('outbound', 'api');
+    emitDataChange('wishlist', 'api');
     return res.json(updated);
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
-});
+}
+
+router.put('/contacts/:id', optionalContactPhotoUpload, handleContactUpdate);
+router.patch('/contacts/:id', optionalContactPhotoUpload, handleContactUpdate);
 
 router.delete('/contacts/:id', (req, res) => {
   const deleted = contactRepo.remove(req.params.id);
   if (!deleted) return res.status(404).json({ error: 'Kontak tidak ditemukan.' });
+  emitDataChange('contacts', 'api');
   emitDataChange('outbound', 'api');
+  emitDataChange('wishlist', 'api');
   return res.json({ ok: true });
 });
 

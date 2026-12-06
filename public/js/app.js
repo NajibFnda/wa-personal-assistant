@@ -20,6 +20,10 @@ const state = {
   outboundAlarms: [],
   outboundPending: [],
   outboundContacts: [],
+  contactsFilter: 'all',
+  contactsSearch: '',
+  contactsLoading: false,
+  contactsError: '',
   tugasList: [],
   catatanList: [],
   catatanCategories: [],
@@ -262,7 +266,7 @@ function startClock() {
 }
 
 /* ==================== NAVIGATION & SLIDING PILL INDICATOR ==================== */
-const TAB_ORDER = ['overview', 'jadwal', 'tugas', 'memori', 'catatan', 'vault', 'keuangan'];
+const TAB_ORDER = ['overview', 'jadwal', 'tugas', 'memori', 'kontak', 'catatan', 'vault', 'keuangan'];
 
 function moveSlider(sliderEl, activeBtn, animate = true) {
   if (!sliderEl || !activeBtn) return;
@@ -293,6 +297,9 @@ function updateNavSliders(animate = true) {
 
   if (animate && activePill && typeof activePill.scrollIntoView === 'function') {
     activePill.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+  }
+  if (animate && activeDock && typeof activeDock.scrollIntoView === 'function') {
+    activeDock.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
   }
 }
 
@@ -347,6 +354,7 @@ function switchTab(tabName) {
     loadMemori();
     loadWishlist();
   }
+  if (target === 'kontak') loadContacts();
   if (target === 'vault') loadVault();
   if (target === 'keuangan') loadPengeluaran();
 }
@@ -507,6 +515,7 @@ function renderGuestEmptyState() {
   }
   if ($('#badge-jadwal')) $('#badge-jadwal').textContent = '0';
   if ($('#badge-tugas')) $('#badge-tugas').textContent = '0';
+  if ($('#badge-kontak')) $('#badge-kontak').textContent = '0';
   if ($('#badge-catatan')) $('#badge-catatan').textContent = '0';
 
   if ($('#kpi-jadwal')) $('#kpi-jadwal').textContent = '0';
@@ -601,6 +610,7 @@ function renderGuestEmptyState() {
   renderOutboundPending();
   renderOutboundAlarms();
   renderContactsList();
+  renderContactsPage();
   if ($('#ics-feed-url-input')) $('#ics-feed-url-input').value = 'Masuk dengan PIN untuk melihat link kalender pribadi';
   if ($('#btn-download-ics')) $('#btn-download-ics').href = '#';
   if ($('#ics-sync-counts')) $('#ics-sync-counts').textContent = '0 jadwal - 0 tugas';
@@ -1314,8 +1324,9 @@ function renderOverview(data) {
   $('#overview-date-label').textContent = `${serverTime.display} • Sinkronisasi Real-Time`;
   $('#badge-jadwal').textContent = stats.jadwal_aktif;
   $('#badge-tugas').textContent = stats.tugas_aktif;
+  if ($('#badge-kontak')) $('#badge-kontak').textContent = stats.contacts || 0;
   if ($('#badge-catatan')) $('#badge-catatan').textContent = stats.catatan_kuliah || 0;
-  if (hasSnapshotChanged('nav-badges', [stats.jadwal_aktif, stats.tugas_aktif, stats.catatan_kuliah || 0])) {
+  if (hasSnapshotChanged('nav-badges', [stats.jadwal_aktif, stats.tugas_aktif, stats.contacts || 0, stats.catatan_kuliah || 0])) {
     requestAnimationFrame(() => updateNavSliders(false));
   }
 
@@ -1703,9 +1714,11 @@ async function loadOutbound() {
     state.outboundAlarms = data.alarms || [];
     state.outboundPending = data.pending || [];
     state.outboundContacts = data.contacts || [];
+    if ($('#badge-kontak')) $('#badge-kontak').textContent = state.outboundContacts.length;
     renderOutboundPending();
     renderOutboundAlarms();
     renderContactsList();
+    renderContactsPage();
     populateOutboundContactSelect();
   } catch (err) {
     console.error(err);
@@ -1714,7 +1727,8 @@ async function loadOutbound() {
 
 function populateOutboundContactSelect() {
   const optionsHtml = state.outboundContacts
-    .map((c) => `<option value="${escapeHtml(c.nomor)}" data-name="${escapeHtml(c.nama)}">${escapeHtml(c.nama)} (${escapeHtml(c.nomor)})</option>`)
+    .filter((c) => Boolean(c.nomor))
+    .map((c) => `<option value="${escapeHtml(c.nomor)}" data-name="${escapeHtml(c.nama)}">${escapeHtml(c.display_name || c.nama)} (${escapeHtml(c.nomor)})</option>`)
     .join('');
 
   const sel = $('#outbound-contact-select');
@@ -1967,26 +1981,44 @@ function renderContactsList() {
     .map(
       (c) => {
         const isVip = Number(c.can_use_bot) === 1;
+        const hasPhone = Boolean(c.nomor);
+        const subParts = [];
+        if (c.nomor) subParts.push(c.nomor);
+        else subParts.push('Tanpa nomor WA');
+        if (c.umur !== null && c.umur !== undefined) subParts.push(`${c.umur} th`);
+        if (c.catatan) subParts.push(c.catatan);
         return `
       <div class="mini-item">
-        <div>
+        <div style="min-width:0;flex:1;">
           <div class="fw-600 text-sm" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <span>${escapeHtml(c.nama)}</span>
+            <span>${escapeHtml(c.display_name || c.nama)}</span>
+            ${
+              c.nama_lengkap && c.nama && c.nama_lengkap.toLowerCase() !== c.nama.toLowerCase()
+                ? `<span class="text-xs muted">(${escapeHtml(c.nama)})</span>`
+                : ''
+            }
             ${
               isVip
-                ? '<span class="badge badge-success" style="font-size:10px;display:inline-flex;align-items:center;gap:4px;"><i data-lucide="shield-check" class="icon-12"></i>VIP Bot</span>'
+                ? '<span class="badge badge-success" style="font-size:10px;display:inline-flex;align-items:center;gap:4px;"><i data-lucide="shield-check" class="icon-12" aria-hidden="true"></i>VIP Bot</span>'
                 : ''
             }
           </div>
-          <div class="text-xs muted mono">${escapeHtml(c.nomor)}${c.catatan ? ` - ${escapeHtml(c.catatan)}` : ''}</div>
+          <div class="text-xs muted mono">${escapeHtml(subParts.join(' · '))}</div>
         </div>
-        <div style="display:flex;align-items:center;gap:10px;">
-          <label class="switch" title="Izinkan kontak ini memakai Bot WA (Mode VIP Terbatas)">
-            <input type="checkbox" ${isVip ? 'checked' : ''} data-toggle-vip="${c.id}" />
-            <span class="slider"></span>
-          </label>
-          <button class="icon-btn danger" type="button" data-del-contact="${c.id}" title="Hapus Kontak" aria-label="Hapus Kontak">
-            <i data-lucide="trash-2" class="icon-14"></i>
+        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+          ${
+            hasPhone
+              ? `<label class="switch" title="Izinkan kontak ini memakai Bot WA (Mode VIP Terbatas)">
+                  <input type="checkbox" ${isVip ? 'checked' : ''} data-toggle-vip="${c.id}" aria-label="Toggle akses VIP untuk ${escapeHtml(c.display_name || c.nama)}" />
+                  <span class="slider"></span>
+                </label>`
+              : ''
+          }
+          <button class="icon-btn" type="button" data-edit-contact-quick="${c.id}" title="Edit Profil" aria-label="Edit profil ${escapeHtml(c.display_name || c.nama)}">
+            <i data-lucide="pencil" class="icon-14" aria-hidden="true"></i>
+          </button>
+          <button class="icon-btn danger" type="button" data-del-contact="${c.id}" title="Hapus Kontak" aria-label="Hapus kontak ${escapeHtml(c.display_name || c.nama)}">
+            <i data-lucide="trash-2" class="icon-14" aria-hidden="true"></i>
           </button>
         </div>
       </div>`;
@@ -2015,12 +2047,23 @@ function renderContactsList() {
     });
   });
 
+  wrap.querySelectorAll('[data-edit-contact-quick]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = state.outboundContacts.find((x) => String(x.id) === String(btn.dataset.editContactQuick));
+      if (!target) return;
+      closeModal('modal-contacts');
+      openContactProfileModal(target);
+    });
+  });
+
   wrap.querySelectorAll('[data-del-contact]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {
         await api(`/api/contacts/${btn.dataset.delContact}`, { method: 'DELETE' });
         toast('Kontak dihapus.', 'success');
+        loadContacts();
         loadOutbound();
+        loadWishlist();
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -2028,6 +2071,423 @@ function renderContactsList() {
   });
 
   renderIcons();
+}
+
+/* ==================== TAB KONTAK & PROFIL LENGKAP ==================== */
+const BULAN_INDO = [
+  'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+  'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember',
+];
+
+function formatIndoBirthDate(dateStr) {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr || '';
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return `${d} ${BULAN_INDO[m - 1] || m} ${y}`;
+}
+
+function calcClientAgeFromDate(dateStr) {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const [by, bm, bd] = dateStr.split('-').map(Number);
+  const todayStr = getTodayWibStr();
+  const [ty, tm, td] = todayStr.split('-').map(Number);
+  let age = ty - by;
+  if (tm < bm || (tm === bm && td < bd)) age -= 1;
+  return age >= 0 && age <= 150 ? age : null;
+}
+
+function getContactInitials(name = '') {
+  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return '?';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+async function copyContactField(value, label) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(value);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = value;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    toast(`${label} disalin ke clipboard.`, 'success');
+  } catch {
+    toast(`Gagal menyalin ${label}.`, 'error');
+  }
+}
+
+async function loadContacts() {
+  if (isGuestMode()) {
+    renderContactsPage();
+    return;
+  }
+  state.contactsLoading = true;
+  state.contactsError = '';
+  renderContactsPage();
+
+  try {
+    const list = await api('/api/contacts');
+    state.outboundContacts = Array.isArray(list) ? list : [];
+    state.contactsLoading = false;
+    state.contactsError = '';
+    if ($('#badge-kontak')) $('#badge-kontak').textContent = state.outboundContacts.length;
+    renderContactsPage();
+    renderContactsList();
+    populateOutboundContactSelect();
+  } catch (err) {
+    state.contactsLoading = false;
+    state.contactsError = err?.message || 'Gagal memuat daftar kontak.';
+    renderContactsPage();
+  }
+}
+
+function renderContactsPage() {
+  const grid = $('#contacts-grid');
+  const empty = $('#contacts-empty');
+  const loadingEl = $('#contacts-loading');
+  const errorEl = $('#contacts-error');
+  const errorTextEl = $('#contacts-error-text');
+  if (!grid) return;
+
+  if (state.contactsLoading && !state.outboundContacts.length) {
+    loadingEl?.classList.remove('hidden');
+    errorEl?.classList.add('hidden');
+    empty?.classList.add('hidden');
+    grid.innerHTML = '';
+    return;
+  }
+  loadingEl?.classList.add('hidden');
+
+  if (state.contactsError) {
+    if (errorTextEl) errorTextEl.textContent = state.contactsError;
+    errorEl?.classList.remove('hidden');
+    empty?.classList.add('hidden');
+    grid.innerHTML = '';
+    renderIcons();
+    return;
+  }
+  errorEl?.classList.add('hidden');
+
+  const q = String(state.contactsSearch || '').trim().toLowerCase();
+  const filter = state.contactsFilter || 'all';
+  const filtered = (state.outboundContacts || []).filter((c) => {
+    if (filter === 'birthday' && !c.tanggal_lahir) return false;
+    if (filter === 'vip' && Number(c.can_use_bot) !== 1) return false;
+    if (!['all', 'birthday', 'vip'].includes(filter)) {
+      if (String(c.relasi || '').trim().toLowerCase() !== filter.toLowerCase()) return false;
+    }
+    if (q) {
+      const hay = `${c.nama || ''} ${c.nama_lengkap || ''} ${c.nik || ''} ${c.nomor || ''} ${c.alamat || ''} ${c.relasi || ''} ${c.catatan || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (!filtered.length) {
+    grid.innerHTML = '';
+    empty?.classList.remove('hidden');
+    const isFiltered = Boolean(q) || filter !== 'all';
+    const emptyTextEl = $('#contacts-empty-text');
+    const emptyLabelEl = $('#contacts-empty-action-label');
+    if (emptyTextEl) {
+      emptyTextEl.textContent = isFiltered
+        ? 'Tidak ada kontak yang cocok dengan pencarian atau filter aktif.'
+        : 'Belum ada kontak tersimpan. Tambahkan profil beserta tanggal lahir agar otomatis masuk ke Momen Spesial.';
+    }
+    if (emptyLabelEl) {
+      emptyLabelEl.textContent = isFiltered ? 'Reset Filter' : 'Tambah Kontak Pertama';
+    }
+    renderIcons();
+    return;
+  }
+
+  empty?.classList.add('hidden');
+  grid.innerHTML = filtered
+    .map((c) => {
+      const displayName = c.display_name || c.nama || 'Tanpa Nama';
+      const showAlias =
+        c.nama_lengkap && c.nama && c.nama_lengkap.trim().toLowerCase() !== c.nama.trim().toLowerCase();
+      const isVip = Number(c.can_use_bot) === 1;
+      const photoUrl = c.foto_path ? `/${encodeURI(c.foto_path)}` : '';
+
+      const avatarHtml = photoUrl
+        ? `<button type="button" class="contact-avatar-btn" data-zoom-contact="${photoUrl}" aria-label="Perbesar foto profil ${escapeHtml(displayName)}">
+             <img src="${photoUrl}" alt="Foto profil ${escapeHtml(displayName)}" width="56" height="56" loading="lazy" />
+           </button>`
+        : `<div class="contact-avatar-fallback" aria-hidden="true">${escapeHtml(getContactInitials(displayName))}</div>`;
+
+      const rows = [];
+      if (c.tanggal_lahir || (c.umur !== null && c.umur !== undefined)) {
+        const ageText = c.umur !== null && c.umur !== undefined ? `${c.umur} tahun` : '';
+        const birthText = c.tanggal_lahir ? formatIndoBirthDate(c.tanggal_lahir) : '';
+        const mainText = [ageText, birthText ? `(${birthText})` : ''].filter(Boolean).join(' ');
+        const cdPill =
+          c.birthday_days_until === 0
+            ? '<span class="pill pill-red mono">Hari Ini</span>'
+            : c.birthday_days_until !== null && c.birthday_days_until !== undefined
+              ? `<span class="pill ${c.birthday_days_until <= 7 ? 'pill-red' : 'pill-cyan'} mono">H-${c.birthday_days_until}</span>`
+              : '';
+        rows.push(`
+          <div class="contact-meta-row">
+            <i data-lucide="cake" class="icon-15 contact-meta-icon" aria-hidden="true"></i>
+            <div class="contact-meta-body">
+              <span class="contact-meta-label">Umur &amp; Tanggal Lahir</span>
+              <div class="contact-inline-value">
+                <span>${escapeHtml(mainText)}</span>
+                ${cdPill}
+              </div>
+              ${
+                c.tanggal_lahir
+                  ? '<div class="text-xs muted" style="margin-top:2px;">Tersinkron ke Momen Spesial (Tahunan)</div>'
+                  : ''
+              }
+            </div>
+          </div>`);
+      }
+
+      if (c.nik) {
+        rows.push(`
+          <div class="contact-meta-row">
+            <i data-lucide="id-card" class="icon-15 contact-meta-icon" aria-hidden="true"></i>
+            <div class="contact-meta-body">
+              <span class="contact-meta-label">NIK</span>
+              <div class="contact-inline-value">
+                <span class="mono">${escapeHtml(c.nik)}</span>
+                <button type="button" class="contact-copy-btn" data-copy-val="${escapeHtml(c.nik)}" data-copy-label="NIK" aria-label="Salin NIK ${escapeHtml(displayName)}">
+                  <i data-lucide="copy" class="icon-12" aria-hidden="true"></i>
+                  <span>Salin</span>
+                </button>
+              </div>
+            </div>
+          </div>`);
+      }
+
+      if (c.nomor) {
+        rows.push(`
+          <div class="contact-meta-row">
+            <i data-lucide="phone" class="icon-15 contact-meta-icon" aria-hidden="true"></i>
+            <div class="contact-meta-body">
+              <span class="contact-meta-label">Nomor WhatsApp</span>
+              <div class="contact-inline-value">
+                <span class="mono">${escapeHtml(c.nomor)}</span>
+                <button type="button" class="contact-copy-btn" data-copy-val="${escapeHtml(c.nomor)}" data-copy-label="Nomor WA" aria-label="Salin nomor WhatsApp ${escapeHtml(displayName)}">
+                  <i data-lucide="copy" class="icon-12" aria-hidden="true"></i>
+                  <span>Salin</span>
+                </button>
+              </div>
+            </div>
+          </div>`);
+      }
+
+      if (c.alamat) {
+        rows.push(`
+          <div class="contact-meta-row">
+            <i data-lucide="map-pin" class="icon-15 contact-meta-icon" aria-hidden="true"></i>
+            <div class="contact-meta-body">
+              <span class="contact-meta-label">Alamat</span>
+              <div>${escapeHtml(c.alamat)}</div>
+            </div>
+          </div>`);
+      }
+
+      if (c.catatan) {
+        rows.push(`
+          <div class="contact-meta-row">
+            <i data-lucide="sticky-note" class="icon-15 contact-meta-icon" aria-hidden="true"></i>
+            <div class="contact-meta-body">
+              <span class="contact-meta-label">Catatan</span>
+              <div class="muted">${escapeHtml(c.catatan)}</div>
+            </div>
+          </div>`);
+      }
+
+      return `
+        <article class="contact-card">
+          <div class="contact-card-head">
+            <div class="contact-identity">
+              ${avatarHtml}
+              <div class="contact-name-block">
+                <div class="contact-display-name">${escapeHtml(displayName)}</div>
+                <div class="contact-subline">
+                  ${showAlias ? `<span>Alias: ${escapeHtml(c.nama)}</span>` : ''}
+                  ${c.relasi ? `<span class="contact-rel-tag">${escapeHtml(c.relasi)}</span>` : ''}
+                  ${
+                    isVip
+                      ? '<span class="badge badge-success" style="font-size:10px;display:inline-flex;align-items:center;gap:4px;"><i data-lucide="shield-check" class="icon-12" aria-hidden="true"></i>VIP Bot</span>'
+                      : ''
+                  }
+                </div>
+              </div>
+            </div>
+            <div class="contact-card-actions">
+              <button class="icon-btn" type="button" data-edit-contact-card="${c.id}" title="Edit profil" aria-label="Edit profil ${escapeHtml(displayName)}">
+                <i data-lucide="pencil" class="icon-14" aria-hidden="true"></i>
+              </button>
+              <button class="icon-btn danger" type="button" data-del-contact-card="${c.id}" title="Hapus kontak" aria-label="Hapus kontak ${escapeHtml(displayName)}">
+                <i data-lucide="trash-2" class="icon-14" aria-hidden="true"></i>
+              </button>
+            </div>
+          </div>
+          ${rows.length ? `<div class="contact-meta-list">${rows.join('')}</div>` : '<div class="text-xs muted">Belum ada detail profil tambahan. Klik Edit untuk melengkapi.</div>'}
+          <div class="contact-card-footer">
+            ${
+              c.nomor
+                ? `<label class="contact-vip-toggle">
+                     <span class="switch">
+                       <input type="checkbox" ${isVip ? 'checked' : ''} data-toggle-vip-card="${c.id}" aria-label="Izinkan Bot VIP untuk ${escapeHtml(displayName)}" />
+                       <span class="slider"></span>
+                     </span>
+                     <span>Akses Bot VIP</span>
+                   </label>`
+                : '<span>Tanpa nomor WhatsApp</span>'
+            }
+          </div>
+        </article>`;
+    })
+    .join('');
+
+  grid.querySelectorAll('[data-zoom-contact]').forEach((btn) => {
+    btn.addEventListener('click', () => openLightbox(btn.dataset.zoomContact));
+  });
+
+  grid.querySelectorAll('[data-copy-val]').forEach((btn) => {
+    btn.addEventListener('click', () => copyContactField(btn.dataset.copyVal, btn.dataset.copyLabel || 'Data'));
+  });
+
+  grid.querySelectorAll('[data-edit-contact-card]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const item = state.outboundContacts.find((x) => String(x.id) === String(btn.dataset.editContactCard));
+      if (item) openContactProfileModal(item);
+    });
+  });
+
+  grid.querySelectorAll('[data-del-contact-card]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const item = state.outboundContacts.find((x) => String(x.id) === String(btn.dataset.delContactCard));
+      const label = item?.display_name || item?.nama || 'kontak ini';
+      if (!confirm(`Hapus profil "${label}"?${item?.tanggal_lahir ? ' Momen ulang tahun otomatis yang terhubung juga akan dihapus.' : ''}`)) {
+        return;
+      }
+      try {
+        await api(`/api/contacts/${btn.dataset.delContactCard}`, { method: 'DELETE' });
+        toast('Profil kontak dihapus.', 'success');
+        loadContacts();
+        loadOutbound();
+        loadWishlist();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  grid.querySelectorAll('[data-toggle-vip-card]').forEach((cb) => {
+    cb.addEventListener('change', async () => {
+      try {
+        await api(`/api/contacts/${cb.dataset.toggleVipCard}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ can_use_bot: cb.checked ? 1 : 0 }),
+        });
+        toast(cb.checked ? 'Akses Bot VIP diaktifkan.' : 'Akses Bot VIP dimatikan.', 'success');
+        loadContacts();
+        loadOutbound();
+      } catch (err) {
+        cb.checked = !cb.checked;
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  renderIcons();
+}
+
+function updateContactProfileFormHints() {
+  const birthVal = $('#cp-tanggal-lahir')?.value || '';
+  const umurInput = $('#cp-umur');
+  const syncNote = $('#cp-birthday-sync-note');
+  const syncText = $('#cp-birthday-sync-text');
+  const namaVal = ($('#cp-nama-lengkap')?.value || '').trim() || ($('#cp-nama')?.value || '').trim() || 'Kontak';
+
+  if (birthVal) {
+    const computedAge = calcClientAgeFromDate(birthVal);
+    if (umurInput) {
+      umurInput.value = computedAge !== null ? String(computedAge) : '';
+      umurInput.readOnly = true;
+    }
+    if (syncNote && syncText) {
+      syncText.textContent = `Otomatis masuk ke Momen Spesial: "Ulang Tahun ${namaVal}" (${formatIndoBirthDate(birthVal)}, Tahunan).`;
+      syncNote.classList.remove('hidden');
+    }
+  } else {
+    if (umurInput) {
+      umurInput.readOnly = false;
+    }
+    syncNote?.classList.add('hidden');
+  }
+
+  const hasPhone = Boolean(($('#cp-nomor')?.value || '').trim());
+  const vipCheckbox = $('#cp-vip');
+  const vipLabel = $('#cp-vip-label');
+  if (vipCheckbox) {
+    vipCheckbox.disabled = !hasPhone;
+    if (!hasPhone) vipCheckbox.checked = false;
+  }
+  if (vipLabel) {
+    vipLabel.textContent = hasPhone
+      ? 'Izinkan akses Bot VIP Terbatas (chat AI, gambar AI, dan alarm; data pribadimu tetap terkunci)'
+      : 'Izinkan akses Bot VIP Terbatas (isi Nomor WhatsApp terlebih dahulu)';
+  }
+}
+
+function setContactPhotoPreview(srcUrl = '') {
+  const box = $('#cp-photo-preview');
+  const removeBtn = $('#btn-cp-remove-foto');
+  if (!box) return;
+  if (srcUrl) {
+    box.innerHTML = `<img src="${srcUrl}" alt="Pratinjau foto profil" width="64" height="64" />`;
+    removeBtn?.classList.remove('hidden');
+  } else {
+    box.innerHTML = '<i data-lucide="user" class="icon-24"></i>';
+    removeBtn?.classList.add('hidden');
+    renderIcons();
+  }
+}
+
+function openContactProfileModal(contact = null) {
+  if (!requireOwnerAuth(contact ? 'mengubah profil kontak' : 'menambah profil kontak')) return;
+  const form = $('#form-contact-profile');
+  if (!form) return;
+  form.reset();
+
+  const isEdit = Boolean(contact && contact.id);
+  $('#modal-contact-profile-title').textContent = isEdit ? 'Edit Profil Kontak' : 'Tambah Profil Kontak';
+  $('#btn-cp-submit').textContent = isEdit ? 'Simpan Perubahan' : 'Simpan Profil';
+  $('#cp-id').value = isEdit ? String(contact.id) : '';
+  $('#cp-remove-foto').value = '0';
+
+  if (isEdit) {
+    $('#cp-nama-lengkap').value = contact.nama_lengkap || '';
+    $('#cp-nama').value = contact.nama || '';
+    $('#cp-nik').value = contact.nik || '';
+    $('#cp-relasi').value = contact.relasi || '';
+    $('#cp-tanggal-lahir').value = contact.tanggal_lahir || '';
+    $('#cp-umur').value = contact.umur !== null && contact.umur !== undefined ? String(contact.umur) : '';
+    $('#cp-nomor').value = contact.nomor || '';
+    $('#cp-alamat').value = contact.alamat || '';
+    $('#cp-catatan').value = contact.catatan || '';
+    if ($('#cp-vip')) $('#cp-vip').checked = Number(contact.can_use_bot) === 1;
+    setContactPhotoPreview(contact.foto_path ? `/${encodeURI(contact.foto_path)}` : '');
+  } else {
+    setContactPhotoPreview('');
+  }
+
+  updateContactProfileFormHints();
+  openModal('modal-contact-profile');
 }
 
 function syncOutboundModalFields() {
@@ -2273,7 +2733,7 @@ function renderWishlist() {
       <div class="wishlist-row">
         <div class="wishlist-left">
           <div style="min-width:0;flex:1;">
-            <div class="fw-600">${escapeHtml(m.judul)}</div>
+            <div class="fw-600">${escapeHtml(m.judul)}${m.contact_id ? '<span class="momen-source-tag">Dari Kontak</span>' : ''}</div>
             <div class="wishlist-meta-line">
               <i data-lucide="calendar" class="icon-13"></i>
               <span>${escapeHtml(m.tanggal || '-')}</span>
@@ -3420,6 +3880,15 @@ async function runSpotlightSearch(q) {
         items: (res.wishlist || []).map((w) => ({ label: w.judul, meta: `${w.tipe}${w.tanggal ? ` • ${w.tanggal}` : ''}` })),
       },
       {
+        title: 'Kontak & Profil',
+        tab: 'kontak',
+        icon: 'users',
+        items: (res.contacts || []).map((c) => ({
+          label: c.display_name || c.nama,
+          meta: [c.nomor, c.nik ? `NIK ${c.nik}` : '', c.tanggal_lahir ? `Lahir ${c.tanggal_lahir}` : ''].filter(Boolean).join(' • ') || 'Profil Kontak',
+        })),
+      },
+      {
         title: 'Quick Vault',
         tab: 'vault',
         icon: 'folder-lock',
@@ -4089,6 +4558,128 @@ function bindFormsAndActions() {
     openModal('modal-contacts');
   });
 
+  $('#btn-goto-contacts-tab')?.addEventListener('click', () => {
+    closeModal('modal-contacts');
+    switchTab('kontak');
+  });
+
+  $('#btn-open-contact-profile-modal')?.addEventListener('click', () => {
+    openContactProfileModal(null);
+  });
+
+  $('#btn-retry-contacts')?.addEventListener('click', () => loadContacts());
+
+  $('#btn-contacts-empty-action')?.addEventListener('click', () => {
+    const isFiltered = Boolean(String(state.contactsSearch || '').trim()) || state.contactsFilter !== 'all';
+    if (isFiltered) {
+      state.contactsSearch = '';
+      state.contactsFilter = 'all';
+      if ($('#contacts-search-input')) $('#contacts-search-input').value = '';
+      $$('[data-contact-filter]').forEach((b) => b.classList.toggle('active', b.dataset.contactFilter === 'all'));
+      renderContactsPage();
+    } else {
+      openContactProfileModal(null);
+    }
+  });
+
+  $('#contacts-search-input')?.addEventListener('input', (e) => {
+    state.contactsSearch = e.target.value || '';
+    renderContactsPage();
+  });
+
+  $$('[data-contact-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.contactsFilter = btn.dataset.contactFilter || 'all';
+      $$('[data-contact-filter]').forEach((b) => b.classList.toggle('active', b === btn));
+      renderContactsPage();
+    });
+  });
+
+  $('#cp-tanggal-lahir')?.addEventListener('input', updateContactProfileFormHints);
+  $('#cp-nama-lengkap')?.addEventListener('input', updateContactProfileFormHints);
+  $('#cp-nama')?.addEventListener('input', updateContactProfileFormHints);
+  $('#cp-nomor')?.addEventListener('input', updateContactProfileFormHints);
+
+  $('#cp-foto')?.addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      $('#cp-remove-foto').value = '0';
+      const reader = new FileReader();
+      reader.onload = () => setContactPhotoPreview(String(reader.result || ''));
+      reader.readAsDataURL(file);
+    }
+  });
+
+  $('#btn-cp-remove-foto')?.addEventListener('click', () => {
+    if ($('#cp-foto')) $('#cp-foto').value = '';
+    $('#cp-remove-foto').value = '1';
+    setContactPhotoPreview('');
+  });
+
+  $('#form-contact-profile')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const namaLengkap = ($('#cp-nama-lengkap')?.value || '').trim();
+    const namaAlias = ($('#cp-nama')?.value || '').trim();
+    if (!namaLengkap && !namaAlias) {
+      toast('Isi minimal Nama Lengkap atau Nama Panggilan.', 'error');
+      return;
+    }
+
+    const submitBtn = $('#btn-cp-submit');
+    const prevLabel = submitBtn?.textContent || 'Simpan Profil';
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Menyimpan...';
+    }
+
+    try {
+      const id = ($('#cp-id')?.value || '').trim();
+      const fd = new FormData();
+      fd.append('nama_lengkap', namaLengkap);
+      fd.append('nama', namaAlias || namaLengkap);
+      fd.append('nik', ($('#cp-nik')?.value || '').trim());
+      fd.append('relasi', ($('#cp-relasi')?.value || '').trim());
+      fd.append('tanggal_lahir', ($('#cp-tanggal-lahir')?.value || '').trim());
+      const umurVal = ($('#cp-umur')?.value || '').trim();
+      if (umurVal && !($('#cp-tanggal-lahir')?.value || '').trim()) {
+        fd.append('umur', umurVal);
+      }
+      fd.append('nomor', ($('#cp-nomor')?.value || '').trim());
+      fd.append('alamat', ($('#cp-alamat')?.value || '').trim());
+      fd.append('catatan', ($('#cp-catatan')?.value || '').trim());
+      fd.append('can_use_bot', $('#cp-vip')?.checked && ($('#cp-nomor')?.value || '').trim() ? '1' : '0');
+      if ($('#cp-remove-foto')?.value === '1') {
+        fd.append('remove_foto', 'true');
+      }
+      const fotoFile = $('#cp-foto')?.files?.[0];
+      if (fotoFile) {
+        fd.append('foto', fotoFile);
+      }
+
+      const saved = await api(id ? `/api/contacts/${id}` : '/api/contacts', {
+        method: id ? 'PUT' : 'POST',
+        body: fd,
+      });
+
+      closeModal('modal-contact-profile');
+      const syncMsg = saved?.tanggal_lahir
+        ? ` Momen "Ulang Tahun ${saved.display_name || saved.nama}" otomatis tersinkron.`
+        : '';
+      toast(`${id ? 'Profil kontak diperbarui.' : 'Profil kontak tersimpan.'}${syncMsg}`, 'success');
+      loadContacts();
+      loadOutbound();
+      loadWishlist();
+      loadStatus();
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = prevLabel;
+      }
+    }
+  });
+
   $('#form-contact')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
@@ -4103,6 +4694,7 @@ function bindFormsAndActions() {
       });
       $('#form-contact').reset();
       toast('Kontak tersimpan.', 'success');
+      loadContacts();
       loadOutbound();
     } catch (err) {
       toast(err.message, 'error');
@@ -5211,6 +5803,10 @@ function connectLiveEvents() {
         loadCalendarInfo();
       } else if (mod === 'outbound') {
         loadOutbound();
+      } else if (mod === 'contacts') {
+        loadContacts();
+        loadOutbound();
+        loadWishlist();
       } else if (mod === 'tugas') {
         loadTugas();
         loadCalendarInfo();
@@ -5235,6 +5831,7 @@ function connectLiveEvents() {
         const labels = {
           jadwal: 'Jadwal diperbarui dari WhatsApp.',
           outbound: 'Alarm ke nomor lain diperbarui dari WhatsApp.',
+          contacts: 'Profil kontak diperbarui dari WhatsApp.',
           tugas: 'Tugas diperbarui dari WhatsApp.',
           catatan: 'Catatan kuliah/ide baru masuk dari WhatsApp.',
           memori: 'Memori baru masuk dari WhatsApp.',
@@ -5265,6 +5862,8 @@ async function refreshActiveTab() {
     jobs.push(loadCatatan());
   } else if (state.activeTab === 'memori') {
     jobs.push(loadMemori(), loadWishlist());
+  } else if (state.activeTab === 'kontak') {
+    jobs.push(loadContacts());
   } else if (state.activeTab === 'vault') {
     jobs.push(loadVault());
   } else if (state.activeTab === 'keuangan') {
@@ -5284,6 +5883,7 @@ async function refreshAll() {
     loadFocus(),
     loadJadwal(),
     loadOutbound(),
+    loadContacts(),
     loadCalendarInfo(),
     loadTugas(),
     loadCatatan(),

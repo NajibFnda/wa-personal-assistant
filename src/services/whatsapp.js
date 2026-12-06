@@ -58,7 +58,7 @@ import {
   generatePartnerRecommendation,
   synthesizeMemoryAnswer,
 } from './gemini.js';
-import { deleteOwnerAlarms, editOwnerAlarms, handleSlashCommand } from './commands.js';
+import { deleteOwnerAlarms, editOwnerAlarms, formatContactCard, handleSlashCommand } from './commands.js';
 import { emitDataChange } from './events.js';
 import {
   getLastReminder,
@@ -344,7 +344,7 @@ export function resolveOutboundTarget(query) {
   const raw = String(query || '').trim();
   if (!raw) return null;
   const saved = contactRepo.findByNameOrNumber(raw);
-  if (saved) {
+  if (saved && saved.nomor) {
     return { target_nama: saved.nama, target_nomor: saved.nomor };
   }
   const phone = normalizeWaPhone(raw);
@@ -1355,18 +1355,154 @@ export async function executeIntent({
     }
 
     case 'SIMPAN_KONTAK': {
-      const nama = String(payload.target_kontak || payload.judul || '').trim();
-      const nomorRaw = String(payload.kata_kunci || payload.isi_catatan || rawText || '').trim();
-      const cleanNomor = normalizeWaPhone(nomorRaw);
-      if (!nama || !cleanNomor) {
+      const namaAlias = String(payload.target_kontak || payload.judul || '').trim();
+      const namaLengkap = String(payload.nama_lengkap || '').trim();
+      const nomorCand = String(payload.nomor_wa || '').trim() ||
+        normalizeWaPhone(String(payload.kata_kunci || '')) ||
+        normalizeWaPhone(String(payload.isi_catatan || '')) ||
+        '';
+      const cleanNomor = nomorCand ? normalizeWaPhone(nomorCand) : '';
+
+      const fields = {};
+      if (namaAlias) fields.nama = namaAlias;
+      if (namaLengkap) fields.nama_lengkap = namaLengkap;
+      if (!fields.nama && fields.nama_lengkap) fields.nama = fields.nama_lengkap;
+      if (cleanNomor) fields.nomor = cleanNomor;
+      if (payload.nik) fields.nik = String(payload.nik).trim();
+      if (payload.tanggal_lahir) fields.tanggal_lahir = String(payload.tanggal_lahir).trim();
+      if (payload.umur !== undefined && payload.umur !== null && payload.umur !== '') {
+        fields.umur = payload.umur;
+      }
+      if (payload.alamat) fields.alamat = String(payload.alamat).trim();
+      if (payload.relasi) fields.relasi = String(payload.relasi).trim();
+      const noteText = String(payload.isi_catatan || '').trim();
+      if (noteText && normalizeWaPhone(noteText) !== cleanNomor) {
+        fields.catatan = noteText;
+      }
+
+      if (!fields.nama) {
         return {
-          text: 'Format simpan kontak belum lengkap. Contoh: *"simpan kontak pacar 08123456789"* atau `/kontak pacar 08123456789`.',
+          text:
+            'Format simpan kontak belum lengkap.\n' +
+            '• Simpan cepat WA: *"simpan kontak pacar 08123456789"*\n' +
+            '• Simpan data diri lengkap: *"simpan data diri Rina Putri, NIK 3201..., lahir 14 Mei 2003, alamat Bandung, WA 0812..."*',
         };
       }
-      const saved = contactRepo.upsert({ nama, nomor: cleanNomor });
+
+      if (mediaBuffer && mediaType === 'image') {
+        fields.foto_path = saveMediaBuffer(
+          getActiveUploadsDir('contacts'),
+          'uploads/contacts',
+          mediaBuffer,
+          mimeType,
+          fileName || fields.nama
+        );
+      }
+
+      let saved;
+      try {
+        const existingByPhone = cleanNomor ? contactRepo.findByNameOrNumber(cleanNomor, now) : null;
+        const existingByName = !existingByPhone
+          ? contactRepo
+              .list({}, now)
+              .find(
+                (c) =>
+                  c.nama.toLowerCase() === fields.nama.toLowerCase() ||
+                  (fields.nama_lengkap && c.nama_lengkap.toLowerCase() === fields.nama_lengkap.toLowerCase()) ||
+                  (c.nama_lengkap && c.nama_lengkap.toLowerCase() === fields.nama.toLowerCase())
+              )
+          : null;
+        const existing = existingByPhone || existingByName;
+        saved = existing ? contactRepo.update(existing.id, fields, now) : contactRepo.create(fields, now);
+      } catch (err) {
+        return { text: `⚠️ ${err.message}` };
+      }
+
+      emitDataChange('contacts', 'whatsapp');
       emitDataChange('outbound', 'whatsapp');
+      emitDataChange('wishlist', 'whatsapp');
+
+      const syncNote = saved.tanggal_lahir
+        ? `\n\n🎉 _Otomatis tersinkron ke Momen Spesial: *Ulang Tahun ${saved.display_name || saved.nama}* (Tahunan)._`
+        : '';
       return {
-        text: `✅ *Kontak Tersimpan:*\n• Nama: *${saved.nama}*\n• Nomor WA: \`${saved.nomor}\`\n\nSekarang kamu bisa kirim alarm cukup dengan menyebut namanya, misal:\n_"Setiap hari jam 06:00 kirim alarm ke ${saved.nama} Bangun pagi tiap 10 menit sampai balas ok"_`,
+        text: `${formatContactCard(saved, { heading: '✅ *Profil Kontak Tersimpan*' })}${syncNote}`,
+      };
+    }
+
+    case 'CARI_KONTAK': {
+      const rawKey = String(payload.kata_kunci || payload.target_kontak || '').trim();
+      if (!rawKey || /^(?:semua|all|daftar|list)$/i.test(rawKey)) {
+        const list = contactRepo.list({}, now);
+        if (!list.length) {
+          return {
+            text: '📇 Belum ada kontak tersimpan. Tambah lewat Dashboard atau kirim *"simpan data diri <nama>, NIK ..., lahir ..., alamat ..."*.',
+          };
+        }
+        const lines = list.map((c, i) => {
+          const title =
+            c.nama_lengkap && c.nama && c.nama_lengkap.toLowerCase() !== c.nama.toLowerCase()
+              ? `*${c.nama_lengkap}* (${c.nama})`
+              : `*${c.display_name || c.nama}*`;
+          const meta = [];
+          if (c.nomor) meta.push(`\`${c.nomor}\``);
+          if (c.umur !== null && c.umur !== undefined) meta.push(`${c.umur} th`);
+          if (c.tanggal_lahir) meta.push(`Lahir ${c.tanggal_lahir}`);
+          if (c.nik) meta.push(`NIK ${c.nik}`);
+          return `${i + 1}. ${title}${meta.length ? ` — ${meta.join(' · ')}` : ''}`;
+        });
+        return {
+          text: `📇 *Daftar Kontak & Profil (${list.length}):*\n\n${lines.join('\n')}\n\n_Ketik "cek kontak <nama>" untuk melihat data diri lengkap._`,
+        };
+      }
+
+      const matches = contactRepo.search(rawKey, now);
+      if (!matches.length) {
+        return {
+          text: `Tidak menemukan kontak dengan kata kunci *"${rawKey}"*. Ketik *"daftar kontak"* untuk melihat seluruh kontak tersimpan.`,
+        };
+      }
+
+      if (matches.length === 1) {
+        const c = matches[0];
+        const absFoto = c.foto_path ? resolveUploadPath(c.foto_path) : null;
+        return {
+          text: formatContactCard(c),
+          imagePath: absFoto && fs.existsSync(absFoto) ? absFoto : null,
+        };
+      }
+
+      const cards = matches
+        .slice(0, 5)
+        .map((c, i) => formatContactCard(c, { heading: `${i + 1}. *${c.display_name || c.nama}*` }));
+      const firstPhoto = matches.find((c) => {
+        const p = c.foto_path ? resolveUploadPath(c.foto_path) : null;
+        return p && fs.existsSync(p);
+      });
+      return {
+        text: `📇 *Hasil Pencarian Kontak "${rawKey}" (${matches.length}):*\n\n${cards.join('\n\n')}`,
+        imagePath: firstPhoto ? resolveUploadPath(firstPhoto.foto_path) : null,
+      };
+    }
+
+    case 'HAPUS_KONTAK': {
+      const rawKey = String(payload.target_kontak || payload.kata_kunci || '').trim();
+      if (!rawKey) {
+        return { text: 'Sebutkan nama atau nomor kontak yang ingin dihapus, contoh: *"hapus kontak Budi"*.' };
+      }
+      const target = contactRepo.findByNameOrNumber(rawKey, now);
+      if (!target) {
+        return { text: `Kontak *"${rawKey}"* tidak ditemukan.` };
+      }
+      const hadBirthday = Boolean(target.tanggal_lahir);
+      contactRepo.remove(target.id);
+      emitDataChange('contacts', 'whatsapp');
+      emitDataChange('outbound', 'whatsapp');
+      emitDataChange('wishlist', 'whatsapp');
+      return {
+        text:
+          `🗑️ *Kontak Dihapus:* *${target.display_name || target.nama}*` +
+          (hadBirthday ? '\n_Momen ulang tahun otomatis yang terhubung juga ikut dihapus._' : ''),
       };
     }
 

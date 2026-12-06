@@ -20,6 +20,7 @@ import {
   normalizeDateStr,
   normalizeHari,
   normalizeJam,
+  parseFlexibleBirthDate,
   shiftDateStr,
 } from '../utils/time.js';
 
@@ -334,9 +335,33 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
   // 1. Explicit Vault Save with user-supplied title (fast-path 0ms)
   // Note: If user writes only "simpan ini" (without a title) or 'simpan ini "..."' (without a title),
   // we intentionally return null so Gemini AI proactively invents a smart descriptive title!
-  const isOtherModuleHint = /\b(jadwal|presensi|krs|tugas|deadline|struk|pengeluaran|memori|pacar|wishlist|ultah|anniversary|momen|catatan\s+kuliah|catatan\s+ide|kuliah|rangkum|ringkas|kado|hadiah|kencan|weekend)\b/i.test(
+  const isOtherModuleHint = /\b(jadwal|presensi|krs|tugas|deadline|struk|pengeluaran|memori|pacar|wishlist|ultah|anniversary|momen|catatan\s+kuliah|catatan\s+ide|kuliah|rangkum|ringkas|kado|hadiah|kencan|weekend|kontak|biodata|data\s+diri|nik)\b/i.test(
     clean
   );
+
+  // 1-Media-Kontak: Save/update profile photo for a contact ("simpan foto profil kontak Rina", "ganti foto kontak pacar")
+  if (hasMedia && clean) {
+    const contactPhotoMatch = clean.match(
+      /^(?:tolong\s+)?(?:simpan(?:in|kan)?|save|ganti|ubah|update|pasang|set)?\s*(?:foto(?:\s+profil)?|profil|avatar|pp)\s+(?:kontak\s+)?(?:untuk\s+|buat\s+)?(.+?)(?:\s+(?:ke|di)\s+kontak)?$/i
+    );
+    const hasContactOrProfilHint = /\b(?:kontak|profil|avatar|pp)\b/i.test(clean);
+    if (contactPhotoMatch && hasContactOrProfilHint && !/\b(?:vault|memori|kirim\s+ke|alarm|pengingat)\b/i.test(clean)) {
+      const targetName = contactPhotoMatch[1]
+        .replace(/^(?:kontak|profil|foto|ini|itu)\s+/i, '')
+        .trim();
+      if (targetName && !/^(?:ini|itu|kontak|profil|foto)$/i.test(targetName)) {
+        return {
+          intent: 'SIMPAN_KONTAK',
+          reply_message: 'Siap, foto profil kontak langsung disimpan!',
+          payload: {
+            target_kontak: targetName,
+            kata_kunci: targetName,
+            isi_catatan: '',
+          },
+        };
+      }
+    }
+  }
 
   // 1A. Quoted text save with explicit title outside quotes: e.g. `simpan judul anime ini "great of the fireflies"`
   if (!hasMedia && !isOtherModuleHint) {
@@ -534,11 +559,145 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
         reply_message: 'Siap, kontak tujuan langsung disimpan!',
         payload: {
           target_kontak: nama.charAt(0).toUpperCase() + nama.slice(1),
+          nomor_wa: nomor,
           kata_kunci: nomor,
           isi_catatan: nomor,
         },
       };
     }
+  }
+
+  // 2A-2. Save/update structured contact profile ("simpan data diri Rina Putri, NIK 3201..., lahir 14 Mei 2003, alamat Bandung, WA 0812...")
+  const profileSaveLead = clean.match(
+    /^(?:tolong\s+)?(?:simpan(?:in|kan)?|catat|tambah(?:kan)?|save|update|ubah|edit|masukin|masukkan)\s+(?:data\s+diri|biodata|profil(?:\s+kontak)?|kontak)\s+([\s\S]+)$/i
+  );
+  if (profileSaveLead) {
+    const rawBody = profileSaveLead[1].trim();
+    const labelRegex =
+      /(?:^|[,;\n|]|\s+)\b(nama\s+lengkap|panggilan|alias|nik|tanggal\s+lahir|tgl\s+lahir|lahir|ultah|ulang\s+tahun|umur|usia|alamat|domisili|nomor\s*wa|no\s*wa|nomor\s*hp|no\s*hp|wa|hp|relasi|hubungan|catatan)\b\s*(?:[:=]|adalah|nya)?\s*/gi;
+    const foundLabels = [...rawBody.matchAll(labelRegex)];
+    if (foundLabels.length >= 1) {
+      const payload = { kata_kunci: '', isi_catatan: '' };
+      const leadName = rawBody
+        .slice(0, foundLabels[0].index)
+        .replace(/^[,;:\-|\s]+|[,;:\-|\s]+$/g, '')
+        .replace(/^(?:nama|atas\s+nama|untuk|buat)\s+/i, '')
+        .trim();
+      if (leadName) {
+        payload.nama_lengkap = leadName;
+        payload.target_kontak = leadName;
+      }
+
+      for (let i = 0; i < foundLabels.length; i += 1) {
+        const key = foundLabels[i][1].toLowerCase().replace(/\s+/g, ' ');
+        const valStart = foundLabels[i].index + foundLabels[i][0].length;
+        const valEnd = i + 1 < foundLabels.length ? foundLabels[i + 1].index : rawBody.length;
+        const val = rawBody
+          .slice(valStart, valEnd)
+          .replace(/^[,;:\-|\s]+|[,;:\-|\s]+$/g, '')
+          .trim();
+        if (!val) continue;
+
+        if (key === 'nama lengkap') {
+          payload.nama_lengkap = val;
+          if (!payload.target_kontak) payload.target_kontak = val;
+        } else if (key === 'panggilan' || key === 'alias') {
+          payload.target_kontak = val;
+        } else if (key === 'nik') {
+          payload.nik = val.replace(/[\s.-]+/g, '');
+        } else if (key === 'tanggal lahir' || key === 'tgl lahir' || key === 'lahir' || key === 'ultah' || key === 'ulang tahun') {
+          const parsedDate = parseFlexibleBirthDate(val);
+          if (parsedDate) payload.tanggal_lahir = parsedDate;
+        } else if (key === 'umur' || key === 'usia') {
+          const num = Number(val.replace(/[^\d]/g, ''));
+          if (Number.isFinite(num) && num >= 0 && num <= 150) payload.umur = num;
+        } else if (key === 'alamat' || key === 'domisili') {
+          payload.alamat = val;
+        } else if (key === 'nomor wa' || key === 'no wa' || key === 'nomor hp' || key === 'no hp' || key === 'wa' || key === 'hp') {
+          const ph = normalizeWaPhone(val);
+          if (ph) payload.nomor_wa = ph;
+        } else if (key === 'relasi' || key === 'hubungan') {
+          payload.relasi = val;
+        } else if (key === 'catatan') {
+          payload.isi_catatan = val;
+        }
+      }
+
+      const hasAnyDetail = Boolean(
+        payload.nik || payload.tanggal_lahir || payload.umur !== undefined || payload.alamat || payload.nomor_wa || payload.relasi
+      );
+      if ((payload.target_kontak || payload.nama_lengkap) && hasAnyDetail) {
+        payload.kata_kunci = payload.nomor_wa || payload.target_kontak || payload.nama_lengkap || '';
+        return {
+          intent: 'SIMPAN_KONTAK',
+          reply_message: 'Siap, profil kontak langsung disimpan!',
+          payload,
+        };
+      }
+    }
+  }
+
+  // 2A-3. List / Search Contact Profile ("lihat kontak", "cek kontak Rina", "data diri Budi", "NIK nya Rina berapa", "alamat Budi")
+  if (
+    /^(?:cek|lih?at|daftar|list|tampil(?:in|kan)?|buka)\s+(?:semua\s+)?(?:daftar\s+)?kontak(?:\s+(?:profil|tujuan|tersimpan))?\??$/i.test(
+      clean
+    )
+  ) {
+    return {
+      intent: 'CARI_KONTAK',
+      reply_message: 'Membuka daftar kontak tersimpan...',
+      payload: { kata_kunci: 'SEMUA', isi_catatan: '' },
+    };
+  }
+
+  const contactLookupDirect = clean.match(
+    /^(?:tolong\s+)?(?:cek|lih?at|cari(?:in|kan)?|buka|info|tampil(?:in|kan)?|minta|ambil(?:in|kan)?)\s+(?:kontak|data\s+diri|biodata|profil(?:\s+kontak)?)\s+(.+?)\??$/i
+  );
+  if (contactLookupDirect && contactLookupDirect[1].trim()) {
+    const q = contactLookupDirect[1].replace(/^(?:dari|milik|nya|si)\s+/i, '').trim();
+    if (q) {
+      return {
+        intent: 'CARI_KONTAK',
+        reply_message: 'Mencari profil kontak...',
+        payload: { kata_kunci: q, isi_catatan: '' },
+      };
+    }
+  }
+
+  const contactFieldAsk =
+    clean.match(
+      /^(?:berapa|apa|dimana|di\s*mana|kapan|cek|lih?at|cari|minta)\s+(?:nik|alamat|nomor(?:\s*wa|\s*hp)?|no(?:\s*wa|\s*hp)?|tanggal\s+lahir|tgl\s+lahir|umur|usia|data\s+diri|biodata)(?:\s+(?:nya|si|dari|kontak))?\s+([a-zA-Z0-9\s._-]{2,40}?)\??$/i
+    ) ||
+    clean.match(
+      /^(?:nik|alamat|nomor(?:\s*wa|\s*hp)?|no(?:\s*wa|\s*hp)?|tanggal\s+lahir|tgl\s+lahir|umur|usia|data\s+diri|biodata)(?:\s+(?:nya|si|dari|kontak))?\s+([a-zA-Z0-9\s._-]{2,40}?)(?:\s+(?:berapa|apa|dimana|di\s*mana|kapan))?\??$/i
+    );
+  if (contactFieldAsk && contactFieldAsk[1].trim()) {
+    const targetName = contactFieldAsk[1]
+      .replace(/\b(?:berapa|apa|dimana|di\s*mana|kapan|itu|ya|dong)\b/gi, '')
+      .trim();
+    if (targetName && !/^(?:aku|saya|gw|gue|kamu|bot|hari\s+ini|sekarang)$/i.test(targetName)) {
+      return {
+        intent: 'CARI_KONTAK',
+        reply_message: 'Mencari data kontak...',
+        payload: { kata_kunci: targetName, isi_catatan: '' },
+      };
+    }
+  }
+
+  // 2A-4. Delete Contact ("hapus kontak Budi", "delete kontak Rina")
+  const delContactMatch = clean.match(
+    /^(?:tolong\s+)?(?:hapus(?:kan|in)?|delete|del|buang|remove)\s+(?:kontak|data\s+diri|biodata|profil(?:\s+kontak)?)\s+(.+)$/i
+  );
+  if (delContactMatch && delContactMatch[1].trim()) {
+    return {
+      intent: 'HAPUS_KONTAK',
+      reply_message: 'Menghapus kontak...',
+      payload: {
+        kata_kunci: delContactMatch[1].trim(),
+        target_kontak: delContactMatch[1].trim(),
+        isi_catatan: '',
+      },
+    };
   }
 
   // 2B. Stop active repeating outbound alarm ("stop alarm ke pacar", "matikan pengingat ke 08123456789", "hentikan alarm orang lain")
@@ -1034,7 +1193,7 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
   );
   if (
     vaultGetMatch &&
-    !/\b(alarm|pengingat|kontak|interval|menit|jam|pukul|ulang\w*|ring|dering|telpon|telepon|bangun\w*|tugas|deadline|jadwal|presensi|memori|cerita|pacar\w*|aktivitas|kegiatan|dia|doi|riwayat|history|pengeluaran|jajan|biaya|rekap|wishlist|momen|kemarin|lalu|catatan|kuliah|materi|rangkum|ringkas|kado|hadiah|kencan|date|weekend|budget|rekomendasi)\b/i.test(
+    !/\b(alarm|pengingat|kontak|nik|biodata|data\s+diri|alamat|tanggal\s+lahir|umur|profil|interval|menit|jam|pukul|ulang\w*|ring|dering|telpon|telepon|bangun\w*|tugas|deadline|jadwal|presensi|memori|cerita|pacar\w*|aktivitas|kegiatan|dia|doi|riwayat|history|pengeluaran|jajan|biaya|rekap|wishlist|momen|kemarin|lalu|catatan|kuliah|materi|rangkum|ringkas|kado|hadiah|kencan|date|weekend|budget|rekomendasi)\b/i.test(
       clean
     )
   ) {
@@ -1556,6 +1715,8 @@ export const INTENTS = [
   'KIRIM_ALARM_ORANG',
   'STOP_ALARM_ORANG',
   'SIMPAN_KONTAK',
+  'CARI_KONTAK',
+  'HAPUS_KONTAK',
   'GENERATE_GAMBAR',
   'TAMBAH_TUGAS',
   'SELESAI_TUGAS',
@@ -1615,7 +1776,35 @@ const RESPONSE_SCHEMA = {
         },
         target_kontak: {
           type: Type.STRING,
-          description: 'Nama kontak alias (misal "Pacar") atau nomor WA tujuan (misal "08123456789") khusus KIRIM_ALARM_ORANG / STOP_ALARM_ORANG / HAPUS_ALARM / UBAH_JADWAL / SIMPAN_KONTAK.',
+          description: 'Nama kontak alias (misal "Pacar") atau nomor WA tujuan (misal "08123456789") khusus KIRIM_ALARM_ORANG / STOP_ALARM_ORANG / HAPUS_ALARM / UBAH_JADWAL / SIMPAN_KONTAK / CARI_KONTAK / HAPUS_KONTAK.',
+        },
+        nama_lengkap: {
+          type: Type.STRING,
+          description: 'Nama lengkap kontak khusus SIMPAN_KONTAK.',
+        },
+        nik: {
+          type: Type.STRING,
+          description: 'Nomor Induk Kependudukan (NIK) kontak khusus SIMPAN_KONTAK.',
+        },
+        tanggal_lahir: {
+          type: Type.STRING,
+          description: 'Tanggal lahir kontak format YYYY-MM-DD khusus SIMPAN_KONTAK (otomatis sinkron ke Momen Spesial).',
+        },
+        umur: {
+          type: Type.INTEGER,
+          description: 'Umur kontak dalam tahun (integer) khusus SIMPAN_KONTAK jika tanggal lahir tidak disebut.',
+        },
+        alamat: {
+          type: Type.STRING,
+          description: 'Alamat lengkap/domisili kontak khusus SIMPAN_KONTAK.',
+        },
+        relasi: {
+          type: Type.STRING,
+          description: 'Hubungan/relasi kontak (misal Pacar, Keluarga, Sahabat, Teman, Kerja) khusus SIMPAN_KONTAK.',
+        },
+        nomor_wa: {
+          type: Type.STRING,
+          description: 'Nomor WhatsApp kontak (opsional) khusus SIMPAN_KONTAK.',
         },
         scope_alarm: {
           type: Type.STRING,
@@ -1799,7 +1988,14 @@ FORMAT OUTPUT JSON WAJIB (hanya keluarkan 1 objek JSON valid tanpa teks tambahan
     "is_rutin": true/false,
     "is_presensi": true/false (true HANYA untuk jadwal presensi/absen/kuliah/kelas/praktikum/KRS; false untuk alarm biasa/pengingat kegiatan umum),
     "ring_loud": true/false (true jika pengguna meminta ring/dering keras/telpon/call/alarm keras/bangunin; false jika tidak),
-    "target_kontak": "string (nama kontak alias atau nomor WA tujuan khusus KIRIM_ALARM_ORANG/STOP_ALARM_ORANG/HAPUS_ALARM/SIMPAN_KONTAK)",
+    "target_kontak": "string (nama kontak alias atau nomor WA tujuan khusus KIRIM_ALARM_ORANG/STOP_ALARM_ORANG/HAPUS_ALARM/SIMPAN_KONTAK/CARI_KONTAK/HAPUS_KONTAK)",
+    "nama_lengkap": "string (nama lengkap khusus SIMPAN_KONTAK)",
+    "nik": "string (NIK khusus SIMPAN_KONTAK)",
+    "tanggal_lahir": "YYYY-MM-DD (tanggal lahir khusus SIMPAN_KONTAK)",
+    "umur": integer_opsional_khusus_SIMPAN_KONTAK,
+    "alamat": "string (alamat khusus SIMPAN_KONTAK)",
+    "relasi": "string (relasi/hubungan khusus SIMPAN_KONTAK)",
+    "nomor_wa": "string (nomor WA opsional khusus SIMPAN_KONTAK)",
     "scope_alarm": "ALL|JADWAL|REMINDER|OUTBOUND (khusus HAPUS_ALARM)",
     "hapus_semua": true/false (khusus HAPUS_ALARM, true hanya jika pengguna eksplisit bilang 'semua')",
     "also_notify_owner": true/false (true jika mengingatkan DIRI SENDIRI SEKALIGUS kontak/pacar, misal "ingetin aku dan pacarku"),
@@ -2255,7 +2451,12 @@ ATURAN KLASIFIKASI INTENT:
     - Jika pengguna menyebut "aku dan pacarku" / "aku sama <kontak>" / "kita berdua", WAJIB set payload.also_notify_owner = true agar pemilik DAN kontak tujuan sama-sama diingatkan!
     - Isi payload.target_kontak (nama kontak misal "pacar" atau nomor WA), payload.isi_catatan (isi pesan singkat & bersih untuk penerima, misal "Sterilin soflens"), payload.mode_jadwal ("SEKARANG", "SEKALI", "HARIAN", atau "MINGGUAN"), payload.jam (HH:MM), payload.tanggal (YYYY-MM-DD jika SEKALI), payload.hari (jika MINGGUAN), payload.ulang_sampai_ok (false untuk kirim foto/pesan/pengingat biasa 1x, true untuk alarm sampai dibalas ok), payload.interval_menit (default 10), payload.max_repeats (default 20).
 14C. STOP_ALARM_ORANG: Pengguna menyuruh menghentikan alarm yang sedang berjalan ke nomor lain ("stop alarm ke pacar", "matikan pengingat ke 08123456789"). Isi payload.target_kontak (atau "SEMUA").
-14D. SIMPAN_KONTAK: Pengguna menyimpan nomor kontak alias untuk fitur kirim alarm ("simpan kontak pacar 08123456789"). Isi payload.target_kontak (nama kontak) dan payload.kata_kunci (nomor WA).
+14D. SIMPAN_KONTAK: Pengguna menyimpan atau memperbarui data diri / profil kontak (termasuk foto profil jika melampirkan foto, NIK, nama lengkap, panggilan/alias, tanggal lahir, umur, alamat, nomor WA, relasi, catatan). Contoh: "simpan kontak pacar 08123456789", "simpan data diri Rina Putri, NIK 3201012345670001, lahir 14 Mei 2003, alamat Bandung", "update alamat Budi jadi Jl. Sudirman No 5", atau mengirim foto dengan caption "simpan foto profil kontak Rina".
+    - Isi payload.target_kontak (nama panggilan/alias), payload.nama_lengkap, payload.nik, payload.tanggal_lahir (YYYY-MM-DD — otomatis masuk Momen Spesial "Ulang Tahun <Nama>"), payload.umur (integer jika tanpa tanggal lahir), payload.alamat, payload.nomor_wa (opsional), payload.relasi, payload.isi_catatan (catatan tambahan), dan payload.kata_kunci.
+14D2. CARI_KONTAK: Pengguna ingin melihat daftar kontak atau mencari data diri kontak (NIK, nama lengkap, tanggal lahir, umur, alamat, nomor WA, foto profil). Contoh: "cek kontak", "daftar kontak", "cek kontak Rina", "NIK nya Budi berapa?", "alamat Rina di mana?", "data diri pacar".
+    - Isi payload.kata_kunci dengan nama/nomor/NIK yang dicari (atau "SEMUA" jika meminta seluruh daftar kontak).
+14D3. HAPUS_KONTAK: Pengguna ingin menghapus profil kontak dari daftar kontak ("hapus kontak Budi", "delete data diri Rina").
+    - Isi payload.kata_kunci dan payload.target_kontak dengan nama/nomor kontak yang ingin dihapus.
 14E. GENERATE_GAMBAR: Pengguna meminta AI membuat/menggambar gambar baru ("buatkan gambar kucing lucu pegang kopi", "generate ilustrasi matahari terbit lalu kirim ke pacarku dengan pesan selamat pagi").
     - Isi payload.prompt_gambar dengan deskripsi gambar yang diinginkan.
     - Jika pengguna juga meminta hasilnya langsung dikirim ke orang lain/kontak, isi payload.target_kontak (nama kontak atau nomor WA) dan payload.isi_catatan (pesan/caption untuk penerima).
@@ -3441,10 +3642,10 @@ export function tryLocalVipFastIntent({ text = '', hasMedia = false, now = new D
 
   // Rule V0: Explicit owner-private data lookup / mutation block (Zero-Leak Guard)
   const isOwnerPrivateProbe =
-    /^(?:cek|lihat|tampilkan|buka|daftar|list|rekap|cari|hapus|export|download|ambil|kirim)\s+(?:data\s+)?(?:pengeluaran|pemasukan|keuangan|saldo|budget|vault|brankas|memori|wishlist|momen(?:\s+spesial)?|catatan\s+kuliah|jadwal\s+kuliah|tugas(?:\s+kuliah)?|habit|kebiasaan|fokus|backup|database|db|kontak(?:\s+tujuan)?)\b/i.test(
+    /^(?:cek|lihat|tampilkan|buka|daftar|list|rekap|cari|hapus|export|download|ambil|kirim)\s+(?:data\s+)?(?:pengeluaran|pemasukan|keuangan|saldo|budget|vault|brankas|memori|wishlist|momen(?:\s+spesial)?|catatan\s+kuliah|jadwal\s+kuliah|tugas(?:\s+kuliah)?|habit|kebiasaan|fokus|backup|database|db|kontak(?:\s+tujuan)?|nik|biodata|data\s+diri)\b/i.test(
       raw
     ) ||
-    /\b(?:pengeluaran|pemasukan|keuangan|saldo|vault|brankas|memori|wishlist|momen|backup|kontak)\s+(?:pacar|pacarku|sayang|dia|pemilik|owner)\b/i.test(
+    /\b(?:pengeluaran|pemasukan|keuangan|saldo|vault|brankas|memori|wishlist|momen|backup|kontak|nik|biodata|data\s+diri)\s+(?:pacar|pacarku|sayang|dia|pemilik|owner)\b/i.test(
       raw
     ) ||
     /\b(?:siapa\s+aja|daftar)\s+kontak\b/i.test(raw);

@@ -28,6 +28,7 @@ import {
   wishlistRepo,
 } from '../config/db.js';
 import {
+  BULAN_ID,
   addMinutesWib,
   formatCountdown,
   formatRupiah,
@@ -38,6 +39,7 @@ import {
   normalizeDeadline,
   normalizeHari,
   normalizeJam,
+  parseFlexibleBirthDate,
   shiftDateStr,
 } from '../utils/time.js';
 import { userRepo } from '../config/masterDb.js';
@@ -120,6 +122,43 @@ function parsePipe(str) {
   const idx = str.indexOf('|');
   if (idx === -1) return [str.trim(), ''];
   return [str.slice(0, idx).trim(), str.slice(idx + 1).trim()];
+}
+
+function formatBirthDateIndo(dateStr) {
+  const norm = parseFlexibleBirthDate(dateStr);
+  if (!norm) return dateStr || '';
+  const [y, m, d] = norm.split('-').map(Number);
+  return `${d} ${BULAN_ID[m - 1] || m} ${y}`;
+}
+
+export function formatContactCard(c, { heading = '📇 *Profil Kontak*' } = {}) {
+  const displayName = c.nama_lengkap || c.nama;
+  const lines = [heading];
+  lines.push(`• Nama Lengkap: *${displayName}*`);
+  if (c.nama_lengkap && c.nama && c.nama_lengkap.toLowerCase() !== c.nama.toLowerCase()) {
+    lines.push(`• Panggilan / Alias: *${c.nama}*`);
+  }
+  if (c.relasi) lines.push(`• Relasi: ${c.relasi}`);
+  if (c.nik) lines.push(`• NIK: \`${c.nik}\``);
+  if (c.tanggal_lahir) {
+    const ageNote = c.umur !== null && c.umur !== undefined ? ` (${c.umur} tahun)` : '';
+    const cdNote =
+      c.birthday_days_until === 0
+        ? ' — *Ultah HARI INI!*'
+        : c.birthday_days_until !== null && c.birthday_days_until !== undefined
+          ? ` _(H-${c.birthday_days_until} ultah${c.birthday_turning_age ? ` ke-${c.birthday_turning_age}` : ''})_`
+          : '';
+    lines.push(`• Tanggal Lahir: ${formatBirthDateIndo(c.tanggal_lahir)}${ageNote}${cdNote}`);
+  } else if (c.umur !== null && c.umur !== undefined) {
+    lines.push(`• Umur: ${c.umur} tahun`);
+  }
+  if (c.nomor) {
+    lines.push(`• Nomor WA: \`${c.nomor}\`${Number(c.can_use_bot) === 1 ? ' *[VIP Bot]*' : ''}`);
+  }
+  if (c.alamat) lines.push(`• Alamat: ${c.alamat}`);
+  if (c.catatan) lines.push(`• Catatan: _${c.catatan}_`);
+  if (c.foto_path) lines.push('• Foto Profil: Tersimpan');
+  return lines.join('\n');
 }
 
 const ALARM_DELETE_STOPWORDS = new Set([
@@ -2168,8 +2207,12 @@ function buildHelpText() {
     '• `/ring [detik]` — Tes dering keras HP (`ntfy` Urgent + `[ALARM-RING]`)',
     '• `/ntfy` — Lihat topik rahasia & cara pasang aplikasi `ntfy`',
     '',
-    '📤 *Alarm, Gambar & Akses VIP Bot*',
-    '• `/kontak` atau `/kontak <nama> <nomor>` — Lihat/simpan kontak tujuan',
+    '📤 *Kontak Profil, Alarm Nomor Lain & VIP Bot*',
+    '• `/kontak` — Lihat daftar kontak & profil tersimpan',
+    '• `/kontak <nama>` atau `/kontak cari <kata kunci>` — Lihat data diri lengkap (+ foto profil)',
+    '• `/kontak <nama> <nomor>` — Simpan cepat kontak WA',
+    '• `/kontak + nama: ... | nik: ... | lahir: YYYY-MM-DD | alamat: ... | hp: ...` _(bisa + foto)_',
+    '• `/hapuskontak <nama/nomor>` — Hapus profil kontak',
     '• `/vip` atau `/vip <kontak/no> <on|off>` — Atur izin Mode Pacar VIP Terbatas',
     '• `/kirim` — Lihat daftar alarm ke nomor lain & antrean aktif',
     '• `/kirim <kontak/no> <sekarang|harian|hari|YYYY-MM-DD> [HH:MM] | <pesan> [| interval_m]` _(bisa lampirkan foto)_',
@@ -3185,30 +3228,245 @@ export async function handleSlashCommand({
       };
     }
 
-    /* ==================== OUTBOUND ALARMS (/kontak, /kirim, /stopkirim) ==================== */
+    /* ==================== KONTAK PROFIL & OUTBOUND ALARMS (/kontak, /hapuskontak, /kirim, /stopkirim) ==================== */
+    case 'hapuskontak': {
+      if (!args) {
+        return { text: 'Format: `/hapuskontak <nama / nomor / NIK>`\nContoh: `/hapuskontak Budi`' };
+      }
+      const target = contactRepo.findByNameOrNumber(args);
+      if (!target) {
+        return { text: `Kontak *"${args}"* tidak ditemukan. Ketik \`/kontak\` untuk melihat semua kontak.` };
+      }
+      const hadBirthday = Boolean(target.tanggal_lahir);
+      contactRepo.remove(target.id);
+      emitDataChange('contacts', 'whatsapp');
+      emitDataChange('outbound', 'whatsapp');
+      emitDataChange('wishlist', 'whatsapp');
+      return {
+        text:
+          `🗑️ *Kontak Dihapus:* *${target.display_name || target.nama}*` +
+          (hadBirthday ? '\n_Momen ulang tahun otomatis yang terhubung juga ikut dihapus._' : ''),
+      };
+    }
+
     case 'kontak': {
       if (!args) {
-        const list = contactRepo.list();
+        const list = contactRepo.list({}, now);
         if (!list.length) {
           return {
-            text: '📇 Belum ada kontak tujuan tersimpan.\nSimpan dengan `/kontak pacar 08123456789` atau lewat Web Dashboard.',
+            text:
+              '📇 Belum ada kontak tersimpan.\n' +
+              '• Simpan cepat WA: `/kontak pacar 08123456789`\n' +
+              '• Simpan profil lengkap: `/kontak + nama: Rina Putri | nik: 3201... | lahir: 2003-05-14 | alamat: Bandung | hp: 0812...`',
           };
         }
-        const lines = list.map(
-          (c, i) =>
-            `${i + 1}. *${c.nama}* — \`${c.nomor}\`${Number(c.can_use_bot) === 1 ? ' *[VIP Bot]*' : ''}${c.catatan ? ` _(${c.catatan})_` : ''}`
+        const lines = list.map((c, i) => {
+          const title =
+            c.nama_lengkap && c.nama && c.nama_lengkap.toLowerCase() !== c.nama.toLowerCase()
+              ? `*${c.nama_lengkap}* (${c.nama})`
+              : `*${c.display_name || c.nama}*`;
+          const meta = [];
+          if (c.nomor) meta.push(`\`${c.nomor}\``);
+          if (c.umur !== null && c.umur !== undefined) meta.push(`${c.umur} th`);
+          if (c.tanggal_lahir) meta.push(`Lahir ${c.tanggal_lahir}`);
+          if (c.nik) meta.push(`NIK ${c.nik}`);
+          if (Number(c.can_use_bot) === 1) meta.push('*[VIP Bot]*');
+          return `${i + 1}. ${title}${meta.length ? ` — ${meta.join(' · ')}` : ''}${c.alamat ? `\n    📍 ${c.alamat}` : ''}`;
+        });
+        return {
+          text: `📇 *Daftar Kontak & Profil (${list.length}):*\n\n${lines.join('\n')}\n\n_Ketik \`/kontak <nama>\` untuk melihat data diri lengkap (+ foto profil)._`,
+        };
+      }
+
+      const delMatch = args.match(/^(?:hapus|delete|del)\s+([\s\S]+)$/i);
+      if (delMatch) {
+        const target = contactRepo.findByNameOrNumber(delMatch[1].trim());
+        if (!target) {
+          return { text: `Kontak *"${delMatch[1].trim()}"* tidak ditemukan.` };
+        }
+        const hadBirthday = Boolean(target.tanggal_lahir);
+        contactRepo.remove(target.id);
+        emitDataChange('contacts', 'whatsapp');
+        emitDataChange('outbound', 'whatsapp');
+        emitDataChange('wishlist', 'whatsapp');
+        return {
+          text:
+            `🗑️ *Kontak Dihapus:* *${target.display_name || target.nama}*` +
+            (hadBirthday ? '\n_Momen ulang tahun otomatis yang terhubung juga ikut dihapus._' : ''),
+        };
+      }
+
+      const fotoMatch = args.match(/^foto\s+([\s\S]+)$/i);
+      if (fotoMatch) {
+        if (!(mediaBuffer && mediaType === 'image')) {
+          return { text: 'Kirim foto disertai caption `/kontak foto <nama kontak>` untuk memperbarui foto profil.' };
+        }
+        const target = contactRepo.findByNameOrNumber(fotoMatch[1].trim());
+        if (!target) {
+          return { text: `Kontak *"${fotoMatch[1].trim()}"* belum ditemukan.` };
+        }
+        const fotoPath = saveMediaFile(
+          getActiveUploadsDir('contacts'),
+          'uploads/contacts',
+          mediaBuffer,
+          mimeType,
+          fileName || target.nama
         );
-        return { text: `📇 *Daftar Kontak Tujuan (${list.length}):*\n\n${lines.join('\n')}` };
+        const updated = contactRepo.update(target.id, { foto_path: fotoPath }, now);
+        emitDataChange('contacts', 'whatsapp');
+        emitDataChange('outbound', 'whatsapp');
+        return {
+          text: formatContactCard(updated, { heading: '📸 *Foto Profil Kontak Diperbarui*' }),
+        };
+      }
+
+      if (args.startsWith('+') || args.includes('|')) {
+        const rawBody = args.replace(/^\+\s*/, '').trim();
+        const segments = rawBody.split('|').map((s) => s.trim());
+        const hasKeyValue = segments.some((s) =>
+          /^(?:nama(?:\s+lengkap)?|panggilan|alias|nik|no(?:mor)?(?:\s*wa|\s*hp)?|hp|wa|telp|lahir|tgl\s*lahir|tanggal\s*lahir|ultah|umur|usia|alamat|domisili|relasi|hubungan|catatan|note)\s*[:=]/i.test(
+            s
+          )
+        );
+
+        const fields = {};
+        if (hasKeyValue) {
+          for (const seg of segments) {
+            const kv = seg.match(/^([^:=]+?)\s*[:=]\s*([\s\S]+)$/);
+            if (!kv) {
+              if (!fields.nama_lengkap && seg) fields.nama_lengkap = seg;
+              continue;
+            }
+            const k = kv[1].trim().toLowerCase();
+            const v = kv[2].trim();
+            if (!v || v === '-') continue;
+            if (/^nama\s+lengkap$/.test(k)) fields.nama_lengkap = v;
+            else if (/^(?:nama|panggilan|alias)$/.test(k)) {
+              if (!fields.nama) fields.nama = v;
+              else if (!fields.nama_lengkap) fields.nama_lengkap = v;
+            } else if (/^nik$/.test(k)) fields.nik = v;
+            else if (/^(?:no(?:mor)?(?:\s*wa|\s*hp)?|hp|wa|telp)$/.test(k)) fields.nomor = v;
+            else if (/^(?:lahir|tgl\s*lahir|tanggal\s*lahir|ultah)$/.test(k)) fields.tanggal_lahir = v;
+            else if (/^(?:umur|usia)$/.test(k)) fields.umur = v;
+            else if (/^(?:alamat|domisili)$/.test(k)) fields.alamat = v;
+            else if (/^(?:relasi|hubungan)$/.test(k)) fields.relasi = v;
+            else if (/^(?:catatan|note)$/.test(k)) fields.catatan = v;
+          }
+        } else {
+          const cleanSeg = (val) => (val && val !== '-' ? val.trim() : '');
+          const s0 = cleanSeg(segments[0]);
+          const s1 = cleanSeg(segments[1]);
+          const s2 = cleanSeg(segments[2]);
+          const s3 = cleanSeg(segments[3]);
+          const s4 = cleanSeg(segments[4]);
+          if (s0) {
+            fields.nama_lengkap = s0;
+            fields.nama = s0;
+          }
+          if (s1) fields.nomor = s1;
+          if (s2) fields.tanggal_lahir = s2;
+          if (s3) fields.nik = s3;
+          if (s4) fields.alamat = s4;
+        }
+
+        if (!fields.nama && fields.nama_lengkap) fields.nama = fields.nama_lengkap;
+        if (!fields.nama) {
+          return {
+            text:
+              'Format simpan profil kontak:\n' +
+              '• `/kontak + nama: Rina Putri | nik: 3201... | lahir: 2003-05-14 | alamat: Bandung | hp: 0812...`\n' +
+              '• Atau: `/kontak + Nama Lengkap | Nomor WA | YYYY-MM-DD | NIK | Alamat`',
+          };
+        }
+
+        if (mediaBuffer && mediaType === 'image') {
+          fields.foto_path = saveMediaFile(
+            getActiveUploadsDir('contacts'),
+            'uploads/contacts',
+            mediaBuffer,
+            mimeType,
+            fileName || fields.nama
+          );
+        }
+
+        let saved;
+        try {
+          const byPhone = fields.nomor ? contactRepo.findByNameOrNumber(fields.nomor) : null;
+          const byExactName =
+            !byPhone
+              ? contactRepo
+                  .list({}, now)
+                  .find(
+                    (c) =>
+                      c.nama.toLowerCase() === fields.nama.toLowerCase() ||
+                      (fields.nama_lengkap && c.nama_lengkap.toLowerCase() === fields.nama_lengkap.toLowerCase())
+                  )
+              : null;
+          const existing = byPhone || byExactName;
+          saved = existing ? contactRepo.update(existing.id, fields, now) : contactRepo.create(fields, now);
+        } catch (err) {
+          return { text: `⚠️ ${err.message}` };
+        }
+
+        emitDataChange('contacts', 'whatsapp');
+        emitDataChange('outbound', 'whatsapp');
+        emitDataChange('wishlist', 'whatsapp');
+        const syncNote = saved.tanggal_lahir
+          ? `\n\n🎉 _Otomatis masuk ke Momen Spesial: *Ulang Tahun ${saved.display_name || saved.nama}* (Tahunan)._`
+          : '';
+        return {
+          text: `${formatContactCard(saved, { heading: '✅ *Profil Kontak Tersimpan*' })}${syncNote}`,
+        };
       }
 
       const kMatch = args.match(/^(.+?)\s+([+\d][\d\s\-()]{8,18})$/);
-      if (!kMatch) {
-        return { text: 'Format: `/kontak <nama> <nomor WA>`\nContoh: `/kontak pacar 08123456789`' };
+      if (kMatch && !/^cari\b/i.test(kMatch[1].trim())) {
+        const fields = { nama: kMatch[1].trim(), nomor: kMatch[2].trim() };
+        if (mediaBuffer && mediaType === 'image') {
+          fields.foto_path = saveMediaFile(
+            getActiveUploadsDir('contacts'),
+            'uploads/contacts',
+            mediaBuffer,
+            mimeType,
+            fileName || fields.nama
+          );
+        }
+        const saved = contactRepo.upsert(fields, now);
+        emitDataChange('contacts', 'whatsapp');
+        emitDataChange('outbound', 'whatsapp');
+        return {
+          text: `✅ *Kontak Tersimpan:*\n• Nama: *${saved.nama}*\n• Nomor WA: \`${saved.nomor}\`${saved.foto_path ? '\n• Foto Profil: Tersimpan' : ''}`,
+        };
       }
-      const saved = contactRepo.upsert({ nama: kMatch[1].trim(), nomor: kMatch[2].trim() });
-      emitDataChange('outbound', 'whatsapp');
+
+      const searchQuery = args.replace(/^(?:cari|search|info|lihat)\s+/i, '').trim();
+      const matches = contactRepo.search(searchQuery, now);
+      if (!matches.length) {
+        return {
+          text:
+            `Kontak *"${searchQuery}"* belum ditemukan.\n` +
+            `• Simpan cepat: \`/kontak ${searchQuery} 0812xxxxxxxx\`\n` +
+            `• Simpan profil lengkap: \`/kontak + nama: ${searchQuery} | nik: ... | lahir: YYYY-MM-DD | alamat: ...\``,
+        };
+      }
+
+      if (matches.length === 1) {
+        const c = matches[0];
+        const absFoto = c.foto_path ? resolveUploadPath(c.foto_path) : null;
+        return {
+          text: formatContactCard(c),
+          imagePath: absFoto && fs.existsSync(absFoto) ? absFoto : null,
+        };
+      }
+
+      const cards = matches.slice(0, 5).map((c, i) => formatContactCard(c, { heading: `${i + 1}. *${c.display_name || c.nama}*` }));
+      const firstPhoto = matches.find((c) => {
+        const p = c.foto_path ? resolveUploadPath(c.foto_path) : null;
+        return p && fs.existsSync(p);
+      });
       return {
-        text: `✅ *Kontak Tersimpan:*\n• Nama: *${saved.nama}*\n• Nomor WA: \`${saved.nomor}\``,
+        text: `📇 *Hasil Pencarian Kontak "${searchQuery}" (${matches.length}):*\n\n${cards.join('\n\n')}`,
+        imagePath: firstPhoto ? resolveUploadPath(firstPhoto.foto_path) : null,
       };
     }
 
@@ -3253,10 +3511,15 @@ export async function handleSlashCommand({
       const targetQuery = vMatch[1].trim();
       const enable = /^(?:on|aktif|ya|1)$/i.test(vMatch[2].trim());
       const existingContact = contactRepo.findByNameOrNumber(targetQuery);
-      const resolvedNum = existingContact ? existingContact.nomor : normalizeWaPhone(targetQuery);
+      const resolvedNum = existingContact?.nomor ? existingContact.nomor : normalizeWaPhone(targetQuery);
       if (!existingContact && !resolvedNum) {
         return {
           text: `Kontak *"${targetQuery}"* belum ditemukan. Simpan dulu dengan \`/kontak ${targetQuery} 0812xxxxxxxx\`.`,
+        };
+      }
+      if (enable && !resolvedNum) {
+        return {
+          text: `⚠️ Kontak *${existingContact.display_name || existingContact.nama}* belum memiliki nomor WhatsApp sehingga belum bisa diberi akses Bot VIP.`,
         };
       }
       if (enable) {
@@ -3267,10 +3530,16 @@ export async function handleSlashCommand({
           return { text: `⚠️ ${err.message}` };
         }
       }
-      let updated = contactRepo.setVipAccess(targetQuery, enable);
+      let updated;
+      try {
+        updated = contactRepo.setVipAccess(targetQuery, enable);
+      } catch (err) {
+        return { text: `⚠️ ${err.message}` };
+      }
       if (!updated && resolvedNum) {
         updated = contactRepo.upsert({ nama: resolvedNum, nomor: resolvedNum, can_use_bot: enable ? 1 : 0 });
       }
+      emitDataChange('contacts', 'whatsapp');
       emitDataChange('outbound', 'whatsapp');
       return {
         text: enable
@@ -3447,11 +3716,13 @@ export async function handleSlashCommand({
       const maxRepeats = parts[3] ? Math.max(1, Math.min(60, Number(parts[3]) || 20)) : 20;
 
       const savedContact = contactRepo.findByNameOrNumber(targetQuery);
-      const cleanNomor = savedContact ? savedContact.nomor : normalizeWaPhone(targetQuery);
+      const cleanNomor = savedContact?.nomor ? savedContact.nomor : normalizeWaPhone(targetQuery);
       const targetNama = savedContact ? savedContact.nama : cleanNomor;
       if (!cleanNomor) {
         return {
-          text: `Kontak *"${targetQuery}"* belum ditemukan. Simpan dulu dengan \`/kontak ${targetQuery} 0812xxxxxxxx\`.`,
+          text: savedContact
+            ? `Kontak *${savedContact.display_name || savedContact.nama}* belum memiliki nomor WhatsApp. Tambahkan dulu dengan \`/kontak ${savedContact.nama} 0812xxxxxxxx\`.`
+            : `Kontak *"${targetQuery}"* belum ditemukan. Simpan dulu dengan \`/kontak ${targetQuery} 0812xxxxxxxx\`.`,
         };
       }
 
@@ -3556,10 +3827,14 @@ export async function handleSlashCommand({
           return { text: 'Format: `/gambar ke <kontak/nomor> | <deskripsi gambar> [| pesan]`' };
         }
         const savedContact = contactRepo.findByNameOrNumber(targetQuery);
-        const cleanNomor = savedContact ? savedContact.nomor : normalizeWaPhone(targetQuery);
+        const cleanNomor = savedContact?.nomor ? savedContact.nomor : normalizeWaPhone(targetQuery);
         const targetNama = savedContact ? savedContact.nama : cleanNomor;
         if (!cleanNomor) {
-          return { text: `Kontak *"${targetQuery}"* belum terdaftar. Simpan dulu dengan \`/kontak ${targetQuery} 0812xxxxxxxx\`.` };
+          return {
+            text: savedContact
+              ? `Kontak *${savedContact.display_name || savedContact.nama}* belum memiliki nomor WhatsApp. Tambahkan dulu dengan \`/kontak ${savedContact.nama} 0812xxxxxxxx\`.`
+              : `Kontak *"${targetQuery}"* belum terdaftar. Simpan dulu dengan \`/kontak ${targetQuery} 0812xxxxxxxx\`.`,
+          };
         }
 
         const img = await generateAiImage(promptPart);
@@ -3587,7 +3862,7 @@ export async function handleSlashCommand({
         stopped = outboundPendingRepo.acknowledgeAll(nowParts.dateTimeStr, 'OWNER');
       } else {
         const savedContact = contactRepo.findByNameOrNumber(args);
-        const cleanNomor = savedContact ? savedContact.nomor : normalizeWaPhone(args);
+        const cleanNomor = savedContact?.nomor ? savedContact.nomor : normalizeWaPhone(args);
         if (cleanNomor) {
           stopped = outboundPendingRepo.acknowledgeByPhone(cleanNomor, nowParts.dateTimeStr, 'OWNER');
         }

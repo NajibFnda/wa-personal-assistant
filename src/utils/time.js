@@ -149,6 +149,100 @@ export function normalizeDateStr(input) {
   return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 }
 
+const MONTH_NAME_MAP = {
+  januari: 1,
+  jan: 1,
+  january: 1,
+  februari: 2,
+  feb: 2,
+  pebruari: 2,
+  february: 2,
+  maret: 3,
+  mar: 3,
+  march: 3,
+  april: 4,
+  apr: 4,
+  mei: 5,
+  may: 5,
+  juni: 6,
+  jun: 6,
+  june: 6,
+  juli: 7,
+  jul: 7,
+  july: 7,
+  agustus: 8,
+  agu: 8,
+  agt: 8,
+  aug: 8,
+  august: 8,
+  september: 9,
+  sep: 9,
+  sept: 9,
+  oktober: 10,
+  okt: 10,
+  oct: 10,
+  october: 10,
+  november: 11,
+  nov: 11,
+  nopember: 11,
+  desember: 12,
+  des: 12,
+  dec: 12,
+  december: 12,
+};
+
+/**
+ * Parse flexible birth/event date inputs into canonical YYYY-MM-DD:
+ * - "2003-05-14"
+ * - "14-05-2003" or "14/05/2003"
+ * - "14 Mei 2003" / "5 Agu 2001"
+ */
+export function parseFlexibleBirthDate(input) {
+  if (!input || typeof input !== 'string') return null;
+  const str = input.trim();
+  if (!str) return null;
+
+  const iso = normalizeDateStr(str);
+  if (iso) return iso;
+
+  const dmy = str.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})$/);
+  if (dmy) {
+    const d = Number(dmy[1]);
+    const m = Number(dmy[2]);
+    const y = Number(dmy[3]);
+    if (y >= 1900 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+
+  const named = str.match(/^(\d{1,2})\s+([a-zA-Z]+)\s+(\d{4})$/);
+  if (named) {
+    const d = Number(named[1]);
+    const m = MONTH_NAME_MAP[named[2].toLowerCase()];
+    const y = Number(named[3]);
+    if (m && y >= 1900 && y <= 2100 && d >= 1 && d <= 31) {
+      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Calculate exact completed age in years from a YYYY-MM-DD birth date in WIB timezone.
+ */
+export function calculateAgeFromBirthDate(birthDateStr, nowDate = new Date()) {
+  const norm = parseFlexibleBirthDate(birthDateStr);
+  if (!norm) return null;
+  const [by, bm, bd] = norm.split('-').map(Number);
+  const today = getWibParts(nowDate);
+  let age = today.year - by;
+  if (today.month < bm || (today.month === bm && today.day < bd)) {
+    age -= 1;
+  }
+  return age >= 0 && age <= 150 ? age : null;
+}
+
 /**
  * Get Indonesian weekday name from a YYYY-MM-DD date string.
  */

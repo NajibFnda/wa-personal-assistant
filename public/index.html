@@ -193,8 +193,13 @@
             <span class="nav-count count-warn" id="badge-tugas">0</span>
           </button>
           <button class="pill-nav-item" data-tab="memori" type="button">
-            <i data-lucide="heart" class="icon-15"></i>
+            <i data-lucide="heart" class="icon-15" aria-hidden="true"></i>
             <span>Memori &amp; Momen</span>
+          </button>
+          <button class="pill-nav-item" data-tab="kontak" type="button">
+            <i data-lucide="users" class="icon-15" aria-hidden="true"></i>
+            <span>Kontak</span>
+            <span class="nav-count" id="badge-kontak">0</span>
           </button>
           <button class="pill-nav-item" data-tab="catatan" type="button">
             <i data-lucide="book-open" class="icon-15"></i>
@@ -1137,37 +1142,102 @@
           </div>
         </div>
       </section>
+      <!-- ==================== TAB KONTAK & PROFIL ==================== -->
+      <section id="tab-kontak" class="tab-panel">
+        <div class="section-header">
+          <div>
+            <h1>Kontak &amp; Profil</h1>
+            <p class="muted">Simpan data diri lengkap (foto profil, NIK, nama lengkap, tanggal lahir, alamat). Tanggal lahir otomatis masuk ke Momen Spesial.</p>
+          </div>
+          <div class="section-actions">
+            <button id="btn-open-contact-profile-modal" class="btn btn-primary" type="button">
+              <i data-lucide="plus" class="icon-15" aria-hidden="true"></i>
+              <span>Tambah Kontak</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="contacts-toolbar">
+            <div class="contacts-search-wrap">
+              <label for="contacts-search-input" class="sr-only">Cari kontak berdasarkan nama, NIK, nomor WhatsApp, atau alamat</label>
+              <i data-lucide="search" class="icon-15 contacts-search-icon" aria-hidden="true"></i>
+              <input
+                id="contacts-search-input"
+                type="search"
+                placeholder="Cari nama, NIK, nomor WA, atau alamat..."
+                autocomplete="off"
+              />
+            </div>
+            <div class="filter-bar contacts-filter-bar" role="group" aria-label="Filter Kontak">
+              <button class="filter-pill active" type="button" data-contact-filter="all">Semua</button>
+              <button class="filter-pill" type="button" data-contact-filter="birthday">Ada Ultah</button>
+              <button class="filter-pill" type="button" data-contact-filter="vip">VIP Bot</button>
+              <button class="filter-pill" type="button" data-contact-filter="Pacar">Pacar</button>
+              <button class="filter-pill" type="button" data-contact-filter="Keluarga">Keluarga</button>
+              <button class="filter-pill" type="button" data-contact-filter="Teman">Teman</button>
+            </div>
+          </div>
+
+          <div id="contacts-loading" class="contacts-state hidden" role="status" aria-live="polite">
+            <p class="muted text-sm">Memuat daftar kontak dan profil...</p>
+          </div>
+
+          <div id="contacts-error" class="contacts-state hidden" role="alert">
+            <p id="contacts-error-text" class="text-sm"></p>
+            <button id="btn-retry-contacts" class="btn btn-secondary btn-sm" type="button">
+              <i data-lucide="refresh-cw" class="icon-14" aria-hidden="true"></i>
+              <span>Coba Lagi</span>
+            </button>
+          </div>
+
+          <div id="contacts-grid" class="contacts-grid"></div>
+
+          <div id="contacts-empty" class="empty-state hidden">
+            <span class="empty-icon-wrap"><i data-lucide="users" class="icon-24" aria-hidden="true"></i></span>
+            <p id="contacts-empty-text">Belum ada kontak tersimpan. Tambahkan profil beserta tanggal lahir agar otomatis masuk ke Momen Spesial.</p>
+            <button id="btn-contacts-empty-action" class="btn btn-primary btn-sm" type="button" style="margin-top:12px;">
+              <i data-lucide="plus" class="icon-14" aria-hidden="true"></i>
+              <span id="contacts-empty-action-label">Tambah Kontak Pertama</span>
+            </button>
+          </div>
+        </div>
+      </section>
     </main>
 
     <!-- Mobile Floating Pill Bottom Navigation -->
     <nav class="mobile-pill-dock" aria-label="Navigasi Mobile">
       <span class="dock-slider" id="dock-nav-slider" aria-hidden="true"></span>
       <button class="dock-item active" data-tab="overview" type="button">
-        <i data-lucide="layout-grid" class="icon-18"></i>
+        <i data-lucide="layout-grid" class="icon-18" aria-hidden="true"></i>
         <span>Overview</span>
       </button>
       <button class="dock-item" data-tab="jadwal" type="button">
-        <i data-lucide="calendar-clock" class="icon-18"></i>
+        <i data-lucide="calendar-clock" class="icon-18" aria-hidden="true"></i>
         <span>Jadwal</span>
       </button>
       <button class="dock-item" data-tab="tugas" type="button">
-        <i data-lucide="check-square" class="icon-18"></i>
+        <i data-lucide="check-square" class="icon-18" aria-hidden="true"></i>
         <span>Tugas</span>
       </button>
       <button class="dock-item" data-tab="memori" type="button">
-        <i data-lucide="heart" class="icon-18"></i>
+        <i data-lucide="heart" class="icon-18" aria-hidden="true"></i>
         <span>Memori</span>
       </button>
+      <button class="dock-item" data-tab="kontak" type="button">
+        <i data-lucide="users" class="icon-18" aria-hidden="true"></i>
+        <span>Kontak</span>
+      </button>
       <button class="dock-item" data-tab="catatan" type="button">
-        <i data-lucide="book-open" class="icon-18"></i>
+        <i data-lucide="book-open" class="icon-18" aria-hidden="true"></i>
         <span>Catatan</span>
       </button>
       <button class="dock-item" data-tab="vault" type="button">
-        <i data-lucide="folder-lock" class="icon-18"></i>
+        <i data-lucide="folder-lock" class="icon-18" aria-hidden="true"></i>
         <span>Vault</span>
       </button>
       <button class="dock-item" data-tab="keuangan" type="button">
-        <i data-lucide="wallet" class="icon-18"></i>
+        <i data-lucide="wallet" class="icon-18" aria-hidden="true"></i>
         <span>Biaya</span>
       </button>
     </nav>
@@ -1397,43 +1467,154 @@
     </div>
   </div>
 
-  <!-- Modal Kelola Kontak Tujuan -->
-  <div id="modal-contacts" class="modal hidden" role="dialog" aria-modal="true">
+  <!-- Modal Kelola Kontak Tujuan (Akses Cepat dari Tab Jadwal) -->
+  <div id="modal-contacts" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-contacts-title">
     <div class="modal-backdrop" data-close-modal="modal-contacts"></div>
     <div class="modal-content">
       <div class="modal-header">
-        <h3>Kontak Tujuan Alarm WA</h3>
+        <h3 id="modal-contacts-title">Kontak Tujuan Alarm WA</h3>
         <button class="icon-btn" type="button" data-close-modal="modal-contacts" aria-label="Tutup">
-          <i data-lucide="x" class="icon-16"></i>
+          <i data-lucide="x" class="icon-16" aria-hidden="true"></i>
         </button>
       </div>
       <form id="form-contact" class="stack-md" style="margin-bottom:16px;">
         <div class="form-row">
-          <label class="field">
+          <label class="field" for="contact-nama">
             <span>Nama Alias</span>
-            <input id="contact-nama" type="text" placeholder="Contoh: Pacar" required />
+            <input id="contact-nama" type="text" placeholder="Nama panggilan atau alias" required />
           </label>
-          <label class="field">
+          <label class="field" for="contact-nomor">
             <span>Nomor WhatsApp</span>
-            <input id="contact-nomor" type="tel" placeholder="0812xxxxxxxx" required />
+            <input id="contact-nomor" type="tel" placeholder="08xxxxxxxxxx" required />
           </label>
         </div>
-        <label class="field">
+        <label class="field" for="contact-catatan">
           <span>Catatan (Opsional)</span>
-          <input id="contact-catatan" type="text" placeholder="Contoh: Alarm bangun pagi" />
+          <input id="contact-catatan" type="text" placeholder="Catatan singkat kontak" />
         </label>
         <label class="checkbox-row">
           <input id="contact-vip" type="checkbox" />
-          <span>Izinkan akses Bot VIP Terbatas (chat AI, gambar AI, & alarm; data pribadimu tetap terkunci)</span>
+          <span>Izinkan akses Bot VIP Terbatas (chat AI, gambar AI, dan alarm; data pribadimu tetap terkunci)</span>
         </label>
-        <div class="modal-footer" style="margin-top:0;">
+        <div class="modal-footer" style="margin-top:0;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+          <button id="btn-goto-contacts-tab" type="button" class="btn btn-secondary btn-sm">
+            <i data-lucide="users" class="icon-14" aria-hidden="true"></i>
+            <span>Buka Profil Lengkap</span>
+          </button>
           <button type="submit" class="btn btn-primary btn-sm">
-            <i data-lucide="plus" class="icon-14"></i>
+            <i data-lucide="plus" class="icon-14" aria-hidden="true"></i>
             <span>Simpan Kontak</span>
           </button>
         </div>
       </form>
       <div id="contacts-list" class="list-stack"></div>
+    </div>
+  </div>
+
+  <!-- Modal Tambah / Edit Profil Kontak Lengkap -->
+  <div id="modal-contact-profile" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-contact-profile-title">
+    <div class="modal-backdrop" data-close-modal="modal-contact-profile"></div>
+    <div class="modal-content modal-content-lg">
+      <div class="modal-header">
+        <h3 id="modal-contact-profile-title">Tambah Profil Kontak</h3>
+        <button class="icon-btn" type="button" data-close-modal="modal-contact-profile" aria-label="Tutup">
+          <i data-lucide="x" class="icon-16" aria-hidden="true"></i>
+        </button>
+      </div>
+      <form id="form-contact-profile" class="stack-md">
+        <input type="hidden" id="cp-id" />
+        <input type="hidden" id="cp-remove-foto" value="0" />
+
+        <div class="cp-photo-picker">
+          <div class="cp-photo-preview" id="cp-photo-preview" aria-hidden="true">
+            <i data-lucide="user" class="icon-24"></i>
+          </div>
+          <div class="cp-photo-controls">
+            <label class="field" for="cp-foto">
+              <span>Foto Profil (Opsional)</span>
+              <input id="cp-foto" type="file" accept="image/jpeg,image/png,image/webp,image/gif" />
+            </label>
+            <div class="cp-photo-actions">
+              <span class="text-xs muted">Format JPG, PNG, WEBP, atau GIF (maks 10 MB).</span>
+              <button id="btn-cp-remove-foto" type="button" class="btn btn-danger-ghost btn-xs hidden">
+                <i data-lucide="trash-2" class="icon-12" aria-hidden="true"></i>
+                <span>Hapus Foto</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label class="field" for="cp-nama-lengkap">
+            <span>Nama Lengkap</span>
+            <input id="cp-nama-lengkap" type="text" placeholder="Nama lengkap sesuai identitas" />
+          </label>
+          <label class="field" for="cp-nama">
+            <span>Nama Panggilan / Alias</span>
+            <input id="cp-nama" type="text" placeholder="Alias singkat untuk panggilan WA" />
+          </label>
+        </div>
+
+        <div class="form-row">
+          <label class="field" for="cp-nik">
+            <span>NIK (Opsional)</span>
+            <input id="cp-nik" type="text" inputmode="numeric" placeholder="16 digit NIK" maxlength="32" />
+          </label>
+          <label class="field" for="cp-relasi">
+            <span>Relasi (Opsional)</span>
+            <input id="cp-relasi" type="text" list="cp-relasi-options" placeholder="Pacar, Keluarga, Teman..." />
+            <datalist id="cp-relasi-options">
+              <option value="Pacar"></option>
+              <option value="Keluarga"></option>
+              <option value="Sahabat"></option>
+              <option value="Teman"></option>
+              <option value="Kerja"></option>
+              <option value="Lainnya"></option>
+            </datalist>
+          </label>
+        </div>
+
+        <div class="form-row">
+          <label class="field" for="cp-tanggal-lahir">
+            <span>Tanggal Lahir (Auto-sync Momen Spesial)</span>
+            <input id="cp-tanggal-lahir" type="date" />
+          </label>
+          <label class="field" for="cp-umur">
+            <span>Umur (Tahun)</span>
+            <input id="cp-umur" type="number" min="0" max="150" placeholder="Otomatis dari tanggal lahir" />
+          </label>
+        </div>
+
+        <div id="cp-birthday-sync-note" class="cp-sync-note hidden" role="status">
+          <i data-lucide="cake" class="icon-15" aria-hidden="true"></i>
+          <span id="cp-birthday-sync-text"></span>
+        </div>
+
+        <label class="field" for="cp-nomor">
+          <span>Nomor WhatsApp (Opsional)</span>
+          <input id="cp-nomor" type="tel" placeholder="08xxxxxxxxxx atau kosongkan jika tidak perlu" />
+        </label>
+
+        <label class="field" for="cp-alamat">
+          <span>Alamat</span>
+          <textarea id="cp-alamat" rows="2" placeholder="Alamat lengkap atau domisili saat ini"></textarea>
+        </label>
+
+        <label class="field" for="cp-catatan">
+          <span>Catatan Tambahan (Opsional)</span>
+          <textarea id="cp-catatan" rows="2" placeholder="Kesukaan, alergi, ukuran pakaian, atau catatan penting lain"></textarea>
+        </label>
+
+        <label class="checkbox-row" id="cp-vip-row">
+          <input id="cp-vip" type="checkbox" />
+          <span id="cp-vip-label">Izinkan akses Bot VIP Terbatas (memerlukan Nomor WhatsApp)</span>
+        </label>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-contact-profile">Batal</button>
+          <button id="btn-cp-submit" type="submit" class="btn btn-primary">Simpan Profil</button>
+        </div>
+      </form>
     </div>
   </div>
 
@@ -2004,7 +2185,7 @@
     <div class="modal-content spotlight-modal">
       <div class="spotlight-bar">
         <i data-lucide="search" class="icon-18 muted"></i>
-        <input id="spotlight-input" type="search" placeholder="Cari tugas, jadwal, memori pacar, wishlist, vault, transaksi, habit..." autocomplete="off" />
+        <input id="spotlight-input" type="search" placeholder="Cari tugas, jadwal, kontak, NIK, memori, wishlist, vault, transaksi..." autocomplete="off" />
         <kbd class="kbd-hint">ESC</kbd>
       </div>
       <div id="spotlight-results" class="spotlight-results">

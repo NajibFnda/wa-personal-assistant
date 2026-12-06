@@ -11,6 +11,7 @@ import {
 } from './masterDb.js';
 import { getCurrentUserId } from './userContext.js';
 import {
+  calculateAgeFromBirthDate,
   getDaysUntilMoment,
   getHariFromDateStr,
   getWibParts,
@@ -18,6 +19,7 @@ import {
   normalizeDeadline,
   normalizeHari,
   normalizeJam,
+  parseFlexibleBirthDate,
   shiftDateStr,
 } from '../utils/time.js';
 
@@ -28,6 +30,7 @@ export const MEMORI_UPLOADS_DIR = path.join(UPLOADS_DIR, 'memori');
 export const VAULT_UPLOADS_DIR = path.join(UPLOADS_DIR, 'vault');
 export const OUTBOUND_UPLOADS_DIR = path.join(UPLOADS_DIR, 'outbound');
 export const GENERATED_UPLOADS_DIR = path.join(UPLOADS_DIR, 'generated');
+export const CONTACTS_UPLOADS_DIR = path.join(UPLOADS_DIR, 'contacts');
 
 export function getActiveDbPath(userId = getCurrentUserId()) {
   return getUserDbPath(userId);
@@ -217,8 +220,16 @@ function initializeUserDatabase(conn) {
   CREATE TABLE IF NOT EXISTS target_contacts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     nama TEXT NOT NULL,
-    nomor TEXT NOT NULL UNIQUE,
+    nama_lengkap TEXT DEFAULT '',
+    nomor TEXT DEFAULT NULL,
+    nik TEXT DEFAULT '',
+    tanggal_lahir TEXT DEFAULT '',
+    umur INTEGER DEFAULT NULL,
+    alamat TEXT DEFAULT '',
+    foto_path TEXT DEFAULT '',
+    relasi TEXT DEFAULT '',
     catatan TEXT DEFAULT '',
+    can_use_bot INTEGER DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
 
@@ -289,7 +300,69 @@ function initializeUserDatabase(conn) {
   ensureColumn('momen_wishlist', 'notif_days', "TEXT DEFAULT ''");
   ensureColumn('momen_wishlist', 'notif_jam', "TEXT DEFAULT ''");
   ensureColumn('momen_wishlist', 'ulang', "TEXT DEFAULT 'TAHUNAN'");
+  ensureColumn('momen_wishlist', 'contact_id', 'INTEGER DEFAULT NULL');
   ensureColumn('pengeluaran', 'tipe', "TEXT DEFAULT 'PENGELUARAN'");
+
+  const contactCols = conn.prepare('PRAGMA table_info(target_contacts)').all();
+  const nomorCol = contactCols.find((c) => c.name === 'nomor');
+  if (nomorCol && Number(nomorCol.notnull) === 1) {
+    const colNames = new Set(contactCols.map((c) => c.name));
+    const sel = (name, fallbackSql) => (colNames.has(name) ? name : fallbackSql);
+    const migrateContacts = conn.transaction(() => {
+      conn.exec(`
+        CREATE TABLE target_contacts_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          nama TEXT NOT NULL,
+          nama_lengkap TEXT DEFAULT '',
+          nomor TEXT DEFAULT NULL,
+          nik TEXT DEFAULT '',
+          tanggal_lahir TEXT DEFAULT '',
+          umur INTEGER DEFAULT NULL,
+          alamat TEXT DEFAULT '',
+          foto_path TEXT DEFAULT '',
+          relasi TEXT DEFAULT '',
+          catatan TEXT DEFAULT '',
+          can_use_bot INTEGER DEFAULT 0,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO target_contacts_new
+          (id, nama, nama_lengkap, nomor, nik, tanggal_lahir, umur, alamat, foto_path, relasi, catatan, can_use_bot, created_at)
+        SELECT
+          id,
+          nama,
+          ${sel('nama_lengkap', "''")},
+          NULLIF(trim(coalesce(nomor, '')), ''),
+          ${sel('nik', "''")},
+          ${sel('tanggal_lahir', "''")},
+          ${sel('umur', 'NULL')},
+          ${sel('alamat', "''")},
+          ${sel('foto_path', "''")},
+          ${sel('relasi', "''")},
+          coalesce(catatan, ''),
+          coalesce(${sel('can_use_bot', '0')}, 0),
+          created_at
+        FROM target_contacts;
+        DROP TABLE target_contacts;
+        ALTER TABLE target_contacts_new RENAME TO target_contacts;
+      `);
+    });
+    migrateContacts();
+  }
+
+  ensureColumn('target_contacts', 'nama_lengkap', "TEXT DEFAULT ''");
+  ensureColumn('target_contacts', 'nik', "TEXT DEFAULT ''");
+  ensureColumn('target_contacts', 'tanggal_lahir', "TEXT DEFAULT ''");
+  ensureColumn('target_contacts', 'umur', 'INTEGER DEFAULT NULL');
+  ensureColumn('target_contacts', 'alamat', "TEXT DEFAULT ''");
+  ensureColumn('target_contacts', 'foto_path', "TEXT DEFAULT ''");
+  ensureColumn('target_contacts', 'relasi', "TEXT DEFAULT ''");
+
+  conn.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_target_contacts_nomor
+      ON target_contacts (nomor) WHERE nomor IS NOT NULL AND nomor != '';
+    CREATE INDEX IF NOT EXISTS idx_momen_wishlist_contact_id
+      ON momen_wishlist (contact_id);
+  `);
 }
 
 const userDbPool = new Map();
@@ -2208,6 +2281,7 @@ export function globalSearch(query, limitPerGroup = 5) {
       habits: [],
       reminders: [],
       catatan: [],
+      contacts: [],
       total: 0,
     };
   }
@@ -2242,6 +2316,20 @@ export function globalSearch(query, limitPerGroup = 5) {
   const catatan = db
     .prepare("SELECT * FROM catatan_kuliah WHERE lower(judul) LIKE ? OR lower(coalesce(kategori, '')) LIKE ? OR lower(ringkasan) LIKE ? ORDER BY id DESC LIMIT ?")
     .all(pat, pat, pat, lim);
+  const contacts = db
+    .prepare(
+      `SELECT * FROM target_contacts
+       WHERE lower(nama) LIKE ?
+          OR lower(coalesce(nama_lengkap, '')) LIKE ?
+          OR lower(coalesce(nik, '')) LIKE ?
+          OR lower(coalesce(nomor, '')) LIKE ?
+          OR lower(coalesce(alamat, '')) LIKE ?
+          OR lower(coalesce(relasi, '')) LIKE ?
+          OR lower(coalesce(catatan, '')) LIKE ?
+       ORDER BY lower(coalesce(nullif(nama_lengkap, ''), nama)) ASC, id ASC LIMIT ?`
+    )
+    .all(pat, pat, pat, pat, pat, pat, pat, lim)
+    .map((r) => enrichContactRow(r));
 
   const total =
     jadwal.length +
@@ -2252,9 +2340,10 @@ export function globalSearch(query, limitPerGroup = 5) {
     keuangan.length +
     habits.length +
     reminders.length +
-    catatan.length;
+    catatan.length +
+    contacts.length;
 
-  return { jadwal, tugas, memori, wishlist, vault, keuangan, habits, reminders, catatan, total };
+  return { jadwal, tugas, memori, wishlist, vault, keuangan, habits, reminders, catatan, contacts, total };
 }
 
 /* ==================== SECURITY & ACCESS AUDIT LOGS ==================== */
@@ -2344,67 +2433,397 @@ export function normalizeOutboundMode(mode) {
   return 'SEKALI';
 }
 
+function deleteUploadFileSafe(relPath) {
+  if (!relPath) return;
+  const absPath = resolveUploadPath(relPath);
+  if (absPath && fs.existsSync(absPath)) {
+    try {
+      fs.unlinkSync(absPath);
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
+
+function normalizeNik(input) {
+  const raw = String(input ?? '').trim();
+  if (!raw) return '';
+  const compact = raw.replace(/[\s.-]+/g, '');
+  if (/^\d{4,32}$/.test(compact)) return compact;
+  return raw.slice(0, 40);
+}
+
+function parseOptionalUmur(input) {
+  if (input === undefined || input === null || String(input).trim() === '') return null;
+  const n = Number(String(input).replace(/[^\d]/g, ''));
+  if (!Number.isFinite(n) || n < 0 || n > 150) return null;
+  return Math.round(n);
+}
+
+function enrichContactRow(row, nowDate = new Date()) {
+  if (!row) return null;
+  const birthDate = parseFlexibleBirthDate(row.tanggal_lahir || '') || '';
+  const umurHitung = birthDate ? calculateAgeFromBirthDate(birthDate, nowDate) : null;
+  const storedUmur = row.umur !== undefined && row.umur !== null && row.umur !== '' ? Number(row.umur) : null;
+  const umurEfektif = umurHitung !== null ? umurHitung : storedUmur;
+  const bdayCalc = birthDate ? getDaysUntilMoment(birthDate, nowDate, 'TAHUNAN') : null;
+  const displayName = String(row.nama_lengkap || row.nama || '').trim();
+  return {
+    ...row,
+    nama_lengkap: String(row.nama_lengkap || ''),
+    nomor: row.nomor ? String(row.nomor) : '',
+    nik: String(row.nik || ''),
+    tanggal_lahir: birthDate,
+    umur: umurEfektif,
+    umur_manual: storedUmur,
+    umur_hitung: umurHitung,
+    alamat: String(row.alamat || ''),
+    foto_path: String(row.foto_path || ''),
+    relasi: String(row.relasi || ''),
+    catatan: String(row.catatan || ''),
+    can_use_bot: row.nomor ? (Number(row.can_use_bot) === 1 ? 1 : 0) : 0,
+    display_name: displayName,
+    birthday_next_date: bdayCalc?.nextDate || null,
+    birthday_days_until: bdayCalc?.daysUntil ?? null,
+    birthday_turning_age: bdayCalc?.milestoneCount ?? null,
+  };
+}
+
+function syncContactBirthdayMoment(contactRow) {
+  if (!contactRow || !contactRow.id) return null;
+  const birthDate = parseFlexibleBirthDate(contactRow.tanggal_lahir || '');
+  const existing = db
+    .prepare('SELECT * FROM momen_wishlist WHERE contact_id = ? LIMIT 1')
+    .get(Number(contactRow.id));
+
+  if (!birthDate) {
+    if (existing) {
+      db.prepare('DELETE FROM momen_wishlist WHERE contact_id = ?').run(Number(contactRow.id));
+    }
+    return null;
+  }
+
+  const displayName = String(contactRow.nama_lengkap || contactRow.nama || '').trim();
+  const momentTitle = `Ulang Tahun ${displayName}`;
+  const noteParts = [];
+  if (contactRow.relasi) noteParts.push(`Relasi: ${contactRow.relasi}`);
+  if (
+    contactRow.nama_lengkap &&
+    contactRow.nama &&
+    contactRow.nama_lengkap.trim().toLowerCase() !== contactRow.nama.trim().toLowerCase()
+  ) {
+    noteParts.push(`Panggilan: ${contactRow.nama.trim()}`);
+  }
+  const autoNote = noteParts.length
+    ? `${noteParts.join(' | ')} (Otomatis dari Kontak)`
+    : 'Otomatis dari Data Kontak';
+
+  if (existing) {
+    db.prepare(
+      `UPDATE momen_wishlist
+       SET tipe = 'MOMEN', judul = ?, tanggal = ?, catatan = ?, ulang = 'TAHUNAN'
+       WHERE id = ?`
+    ).run(momentTitle, birthDate, autoNote, existing.id);
+    return wishlistRepo.getById(existing.id);
+  }
+
+  const duplicateManual = db
+    .prepare(
+      `SELECT * FROM momen_wishlist
+       WHERE tipe = 'MOMEN' AND contact_id IS NULL AND lower(judul) = lower(?) AND tanggal = ?
+       LIMIT 1`
+    )
+    .get(momentTitle, birthDate);
+  if (duplicateManual) {
+    db.prepare('UPDATE momen_wishlist SET contact_id = ?, ulang = ? WHERE id = ?').run(
+      Number(contactRow.id),
+      'TAHUNAN',
+      duplicateManual.id
+    );
+    return wishlistRepo.getById(duplicateManual.id);
+  }
+
+  const res = db
+    .prepare(
+      `INSERT INTO momen_wishlist (tipe, judul, tanggal, catatan, terpenuhi, notif_days, notif_jam, ulang, contact_id)
+       VALUES ('MOMEN', ?, ?, ?, 0, '', '', 'TAHUNAN', ?)`
+    )
+    .run(momentTitle, birthDate, autoNote, Number(contactRow.id));
+  return wishlistRepo.getById(res.lastInsertRowid);
+}
+
 export const contactRepo = {
-  list() {
-    return db.prepare('SELECT * FROM target_contacts ORDER BY lower(nama) ASC, id ASC').all();
+  list({ q, relasi } = {}, nowDate = new Date()) {
+    const conditions = [];
+    const params = [];
+    const cleanQ = String(q || '').trim().toLowerCase();
+    const cleanRel = String(relasi || '').trim().toLowerCase();
+
+    if (cleanQ) {
+      const pat = `%${cleanQ}%`;
+      conditions.push(
+        `(lower(nama) LIKE ? OR lower(coalesce(nama_lengkap, '')) LIKE ? OR lower(coalesce(nik, '')) LIKE ? OR lower(coalesce(nomor, '')) LIKE ? OR lower(coalesce(alamat, '')) LIKE ? OR lower(coalesce(relasi, '')) LIKE ? OR lower(coalesce(catatan, '')) LIKE ?)`
+      );
+      params.push(pat, pat, pat, pat, pat, pat, pat);
+    }
+    if (cleanRel && cleanRel !== 'all') {
+      conditions.push("lower(coalesce(relasi, '')) = ?");
+      params.push(cleanRel);
+    }
+
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = db
+      .prepare(
+        `SELECT * FROM target_contacts ${where}
+         ORDER BY lower(coalesce(nullif(nama_lengkap, ''), nama)) ASC, id ASC`
+      )
+      .all(...params);
+    return rows.map((r) => enrichContactRow(r, nowDate));
   },
 
-  getById(id) {
-    return db.prepare('SELECT * FROM target_contacts WHERE id = ?').get(Number(id));
+  getById(id, nowDate = new Date()) {
+    const row = db.prepare('SELECT * FROM target_contacts WHERE id = ?').get(Number(id));
+    return enrichContactRow(row, nowDate);
   },
 
-  findByNameOrNumber(query) {
+  search(query, nowDate = new Date()) {
     const raw = String(query || '').trim();
-    if (!raw) return null;
+    if (!raw) return this.list({}, nowDate);
     const lower = raw.toLowerCase();
     const stripped = lower.replace(/(?:ku|nya)$/i, '').trim();
     const candidates = [...new Set([lower, stripped].filter((s) => s.length >= 2))];
     const asPhone = normalizeWaPhone(raw);
-    const all = this.list();
-    if (asPhone) {
-      const byPhone = all.find((c) => c.nomor === asPhone);
-      if (byPhone) return byPhone;
+    const cleanNik = normalizeNik(raw);
+    const all = this.list({}, nowDate);
+
+    const scored = [];
+    for (const c of all) {
+      let score = 0;
+      const nLower = c.nama.toLowerCase();
+      const fullLower = (c.nama_lengkap || '').toLowerCase();
+      const nikLower = (c.nik || '').toLowerCase();
+      const addrLower = (c.alamat || '').toLowerCase();
+      const relLower = (c.relasi || '').toLowerCase();
+      const noteLower = (c.catatan || '').toLowerCase();
+
+      if (asPhone && c.nomor && c.nomor === asPhone) score = Math.max(score, 100);
+      if (cleanNik && cleanNik.length >= 4 && nikLower && nikLower === cleanNik.toLowerCase()) score = Math.max(score, 100);
+
+      for (const q of candidates) {
+        if (nLower === q || (fullLower && fullLower === q)) score = Math.max(score, 95);
+        else if (nLower.startsWith(q) || (fullLower && fullLower.startsWith(q))) score = Math.max(score, 85);
+        else if (nLower.includes(q) || (fullLower && fullLower.includes(q))) score = Math.max(score, 75);
+        else if (q.includes(nLower) && nLower.length >= 3) score = Math.max(score, 65);
+        else if (fullLower && q.includes(fullLower) && fullLower.length >= 3) score = Math.max(score, 65);
+        else if (nikLower && nikLower.includes(q)) score = Math.max(score, 60);
+        else if (relLower && relLower.includes(q)) score = Math.max(score, 45);
+        else if (addrLower && addrLower.includes(q)) score = Math.max(score, 40);
+        else if (noteLower && noteLower.includes(q)) score = Math.max(score, 35);
+      }
+
+      if (score > 0) scored.push({ contact: c, score });
     }
-    for (const q of candidates) {
-      const exactName = all.find((c) => c.nama.toLowerCase() === q);
-      if (exactName) return exactName;
-    }
-    for (const q of candidates) {
-      const partialName = all.find(
-        (c) => c.nama.toLowerCase().includes(q) || q.includes(c.nama.toLowerCase())
-      );
-      if (partialName) return partialName;
-    }
-    for (const q of candidates) {
-      const byNote = all.find((c) => String(c.catatan || '').toLowerCase().includes(q));
-      if (byNote) return byNote;
-    }
-    return null;
+
+    scored.sort((a, b) => b.score - a.score || a.contact.id - b.contact.id);
+    return scored.map((s) => s.contact);
   },
 
-  upsert({ nama, nomor, catatan = '', can_use_bot }) {
-    const cleanNama = String(nama || '').trim();
-    const cleanNomor = normalizeWaPhone(nomor);
-    if (!cleanNama) throw new Error('Nama kontak wajib diisi.');
-    if (!cleanNomor) throw new Error('Nomor WhatsApp tidak valid (gunakan format 08... atau 628...).');
-    const existing = db.prepare('SELECT * FROM target_contacts WHERE nomor = ?').get(cleanNomor);
+  findByNameOrNumber(query, nowDate = new Date()) {
+    const raw = String(query || '').trim();
+    if (!raw) return null;
+    const matches = this.search(raw, nowDate);
+    return matches[0] || null;
+  },
+
+  create(fields = {}, nowDate = new Date()) {
+    const rawNama = String(fields.nama ?? '').trim();
+    const rawNamaLengkap = String(fields.nama_lengkap ?? '').trim();
+    const cleanNama = rawNama || rawNamaLengkap;
+    const cleanNamaLengkap = rawNamaLengkap || '';
+    if (!cleanNama) throw new Error('Nama atau nama lengkap kontak wajib diisi.');
+
+    const rawNomor = String(fields.nomor ?? '').trim();
+    let cleanNomor = null;
+    if (rawNomor) {
+      cleanNomor = normalizeWaPhone(rawNomor);
+      if (!cleanNomor) {
+        throw new Error('Nomor WhatsApp tidak valid (gunakan format 08... atau 628...).');
+      }
+      const dup = db.prepare('SELECT id, nama FROM target_contacts WHERE nomor = ?').get(cleanNomor);
+      if (dup) {
+        throw new Error(`Nomor WhatsApp ${cleanNomor} sudah terdaftar pada kontak "${dup.nama}".`);
+      }
+    }
+
+    const rawBirth = String(fields.tanggal_lahir ?? '').trim();
+    let cleanBirth = '';
+    if (rawBirth) {
+      const parsedBirth = parseFlexibleBirthDate(rawBirth);
+      if (!parsedBirth) {
+        throw new Error('Format tanggal lahir tidak valid (gunakan YYYY-MM-DD atau DD/MM/YYYY).');
+      }
+      cleanBirth = parsedBirth;
+    }
+
+    const manualUmur = cleanBirth ? null : parseOptionalUmur(fields.umur);
+    const cleanNik = normalizeNik(fields.nik);
+    const cleanAlamat = String(fields.alamat ?? '').trim();
+    const cleanFoto = String(fields.foto_path ?? '').trim();
+    const cleanRelasi = String(fields.relasi ?? '').trim();
+    const cleanCatatan = String(fields.catatan ?? '').trim();
     const vipFlag =
-      can_use_bot !== undefined && can_use_bot !== null && can_use_bot !== ''
-        ? can_use_bot === true || Number(can_use_bot) === 1
-          ? 1
-          : 0
-        : existing
-          ? Number(existing.can_use_bot) || 0
-          : 0;
-    db.prepare(`
-      INSERT INTO target_contacts (nama, nomor, catatan, can_use_bot)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(nomor) DO UPDATE SET
-        nama = excluded.nama,
-        catatan = excluded.catatan,
-        can_use_bot = excluded.can_use_bot
-    `).run(cleanNama, cleanNomor, String(catatan || '').trim(), vipFlag);
-    return db.prepare('SELECT * FROM target_contacts WHERE nomor = ?').get(cleanNomor);
+      cleanNomor && (fields.can_use_bot === true || Number(fields.can_use_bot) === 1) ? 1 : 0;
+
+    const res = db
+      .prepare(
+        `INSERT INTO target_contacts
+          (nama, nama_lengkap, nomor, nik, tanggal_lahir, umur, alamat, foto_path, relasi, catatan, can_use_bot)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        cleanNama,
+        cleanNamaLengkap,
+        cleanNomor,
+        cleanNik,
+        cleanBirth,
+        manualUmur,
+        cleanAlamat,
+        cleanFoto,
+        cleanRelasi,
+        cleanCatatan,
+        vipFlag
+      );
+
+    const createdRow = db.prepare('SELECT * FROM target_contacts WHERE id = ?').get(res.lastInsertRowid);
+    const syncedMoment = syncContactBirthdayMoment(createdRow);
+    const enriched = enrichContactRow(createdRow, nowDate);
+    if (syncedMoment) enriched.synced_moment_id = syncedMoment.id;
+    return enriched;
+  },
+
+  update(id, fields = {}, nowDate = new Date()) {
+    const existing = db.prepare('SELECT * FROM target_contacts WHERE id = ?').get(Number(id));
+    if (!existing) return null;
+
+    const nextNamaLengkap =
+      fields.nama_lengkap !== undefined ? String(fields.nama_lengkap ?? '').trim() : String(existing.nama_lengkap || '');
+    const nextNamaRaw = fields.nama !== undefined ? String(fields.nama ?? '').trim() : String(existing.nama || '');
+    const nextNama = nextNamaRaw || nextNamaLengkap;
+    if (!nextNama) throw new Error('Nama atau nama lengkap kontak wajib diisi.');
+
+    let nextNomor = existing.nomor || null;
+    if (fields.nomor !== undefined) {
+      const rawNomor = String(fields.nomor ?? '').trim();
+      if (!rawNomor) {
+        nextNomor = null;
+      } else {
+        const cleanNomor = normalizeWaPhone(rawNomor);
+        if (!cleanNomor) {
+          throw new Error('Nomor WhatsApp tidak valid (gunakan format 08... atau 628...).');
+        }
+        const dup = db
+          .prepare('SELECT id, nama FROM target_contacts WHERE nomor = ? AND id != ?')
+          .get(cleanNomor, Number(id));
+        if (dup) {
+          throw new Error(`Nomor WhatsApp ${cleanNomor} sudah terdaftar pada kontak "${dup.nama}".`);
+        }
+        nextNomor = cleanNomor;
+      }
+    }
+
+    let nextBirth = String(existing.tanggal_lahir || '');
+    if (fields.tanggal_lahir !== undefined) {
+      const rawBirth = String(fields.tanggal_lahir ?? '').trim();
+      if (!rawBirth) {
+        nextBirth = '';
+      } else {
+        const parsedBirth = parseFlexibleBirthDate(rawBirth);
+        if (!parsedBirth) {
+          throw new Error('Format tanggal lahir tidak valid (gunakan YYYY-MM-DD atau DD/MM/YYYY).');
+        }
+        nextBirth = parsedBirth;
+      }
+    }
+
+    let nextUmur = existing.umur ?? null;
+    if (nextBirth) {
+      nextUmur = null;
+    } else if (fields.umur !== undefined) {
+      nextUmur = parseOptionalUmur(fields.umur);
+    }
+
+    const nextNik = fields.nik !== undefined ? normalizeNik(fields.nik) : String(existing.nik || '');
+    const nextAlamat = fields.alamat !== undefined ? String(fields.alamat ?? '').trim() : String(existing.alamat || '');
+    const nextRelasi = fields.relasi !== undefined ? String(fields.relasi ?? '').trim() : String(existing.relasi || '');
+    const nextCatatan =
+      fields.catatan !== undefined ? String(fields.catatan ?? '').trim() : String(existing.catatan || '');
+
+    let nextFoto = String(existing.foto_path || '');
+    const removeFoto = fields.remove_foto === true || String(fields.remove_foto) === 'true' || String(fields.remove_foto) === '1';
+    if (removeFoto) {
+      if (existing.foto_path) deleteUploadFileSafe(existing.foto_path);
+      nextFoto = '';
+    } else if (fields.foto_path !== undefined) {
+      const incomingFoto = String(fields.foto_path ?? '').trim();
+      if (existing.foto_path && existing.foto_path !== incomingFoto) {
+        deleteUploadFileSafe(existing.foto_path);
+      }
+      nextFoto = incomingFoto;
+    }
+
+    let nextVip = existing.can_use_bot ? 1 : 0;
+    if (fields.can_use_bot !== undefined && fields.can_use_bot !== null && fields.can_use_bot !== '') {
+      nextVip = fields.can_use_bot === true || String(fields.can_use_bot) === 'true' || Number(fields.can_use_bot) === 1 ? 1 : 0;
+    }
+    if (!nextNomor) nextVip = 0;
+
+    db.prepare(
+      `UPDATE target_contacts
+       SET nama = ?, nama_lengkap = ?, nomor = ?, nik = ?, tanggal_lahir = ?, umur = ?,
+           alamat = ?, foto_path = ?, relasi = ?, catatan = ?, can_use_bot = ?
+       WHERE id = ?`
+    ).run(
+      nextNama,
+      nextNamaLengkap,
+      nextNomor,
+      nextNik,
+      nextBirth,
+      nextUmur,
+      nextAlamat,
+      nextFoto,
+      nextRelasi,
+      nextCatatan,
+      nextVip,
+      Number(id)
+    );
+
+    const updatedRow = db.prepare('SELECT * FROM target_contacts WHERE id = ?').get(Number(id));
+    const syncedMoment = syncContactBirthdayMoment(updatedRow);
+    const enriched = enrichContactRow(updatedRow, nowDate);
+    if (syncedMoment) enriched.synced_moment_id = syncedMoment.id;
+    return enriched;
+  },
+
+  upsert(fields = {}, nowDate = new Date()) {
+    if (fields.id) {
+      const updated = this.update(fields.id, fields, nowDate);
+      if (updated) return updated;
+    }
+
+    const rawNomor = String(fields.nomor ?? '').trim();
+    if (rawNomor) {
+      const cleanNomor = normalizeWaPhone(rawNomor);
+      if (!cleanNomor) {
+        throw new Error('Nomor WhatsApp tidak valid (gunakan format 08... atau 628...).');
+      }
+      const existingByPhone = db.prepare('SELECT * FROM target_contacts WHERE nomor = ?').get(cleanNomor);
+      if (existingByPhone) {
+        const patch = { ...fields, nomor: cleanNomor };
+        return this.update(existingByPhone.id, patch, nowDate);
+      }
+    }
+
+    return this.create(fields, nowDate);
   },
 
   setVipAccess(idOrQuery, enabled) {
@@ -2414,27 +2833,40 @@ export const contactRepo = {
         ? this.getById(asNum)
         : this.findByNameOrNumber(idOrQuery);
     if (!target) return null;
-    const flag = enabled === true || Number(enabled) === 1 ? 1 : 0;
+    const flag = enabled === true || String(enabled) === 'true' || Number(enabled) === 1 ? 1 : 0;
+    if (flag === 1 && !target.nomor) {
+      throw new Error('Kontak ini belum memiliki nomor WhatsApp sehingga belum bisa diberi akses Bot VIP.');
+    }
     db.prepare('UPDATE target_contacts SET can_use_bot = ? WHERE id = ?').run(flag, target.id);
     return this.getById(target.id);
   },
 
   listVip() {
     return db
-      .prepare('SELECT * FROM target_contacts WHERE can_use_bot = 1 ORDER BY lower(nama) ASC, id ASC')
-      .all();
+      .prepare(
+        "SELECT * FROM target_contacts WHERE can_use_bot = 1 AND nomor IS NOT NULL AND nomor != '' ORDER BY lower(nama) ASC, id ASC"
+      )
+      .all()
+      .map((r) => enrichContactRow(r));
   },
 
   findVipByPhone(nomor) {
     const clean = normalizeWaPhone(nomor);
     if (!clean) return null;
-    return db
+    const row = db
       .prepare('SELECT * FROM target_contacts WHERE nomor = ? AND can_use_bot = 1')
-      .get(clean) || null;
+      .get(clean);
+    return enrichContactRow(row) || null;
   },
 
   remove(id) {
+    const existing = db.prepare('SELECT * FROM target_contacts WHERE id = ?').get(Number(id));
+    if (!existing) return false;
+    db.prepare('DELETE FROM momen_wishlist WHERE contact_id = ?').run(Number(id));
     const res = db.prepare('DELETE FROM target_contacts WHERE id = ?').run(Number(id));
+    if (res.changes > 0 && existing.foto_path) {
+      deleteUploadFileSafe(existing.foto_path);
+    }
     return res.changes > 0;
   },
 };
@@ -2890,6 +3322,7 @@ export function getDatabaseStats() {
     vault: db.prepare('SELECT COUNT(*) AS c FROM vault').get().c,
     catatan_kuliah: db.prepare('SELECT COUNT(*) AS c FROM catatan_kuliah').get().c,
     pengeluaran: db.prepare('SELECT COUNT(*) AS c FROM pengeluaran').get().c,
+    contacts: db.prepare('SELECT COUNT(*) AS c FROM target_contacts').get().c,
     push_subscriptions: db.prepare('SELECT COUNT(*) AS c FROM push_subscriptions').get().c,
   };
   counts.total_records =
@@ -2899,7 +3332,8 @@ export function getDatabaseStats() {
     counts.momen_wishlist +
     counts.vault +
     counts.catatan_kuliah +
-    counts.pengeluaran;
+    counts.pengeluaran +
+    counts.contacts;
   return counts;
 }
 
