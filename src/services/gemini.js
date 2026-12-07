@@ -1104,6 +1104,84 @@ function parseSingleContactBlock(blockText = '') {
   return entry;
 }
 
+/**
+ * Check whether a 16-digit Indonesian NIK encodes the exact YYYY-MM-DD birth date.
+ * Digits 7-12 = DDMMYY (female adds +40 to DD).
+ */
+function nikMatchesBirthDate(nik, dobYmd) {
+  const digits = String(nik || '').replace(/\D/g, '');
+  const dob = String(dobYmd || '').trim();
+  if (!/^\d{16}$/.test(digits) || !/^\d{4}-\d{2}-\d{2}$/.test(dob)) return false;
+  const rawDD = Number(digits.slice(6, 8));
+  const nikMM = Number(digits.slice(8, 10));
+  const nikYY = Number(digits.slice(10, 12));
+  const nikDD = rawDD > 40 ? rawDD - 40 : rawDD;
+  const [y, m, d] = dob.split('-').map(Number);
+  return nikDD === d && nikMM === m && nikYY === y % 100;
+}
+
+/**
+ * Safety net for multi-person contact batches (from text or Kartu Keluarga Vision AI):
+ * If any 16-digit NIK does not match its assigned person's DOB, but DOES match another person's
+ * exact DDMMYY in the same batch (e.g. a 1-row OCR/table shift), reassign those shifted NIKs
+ * cleanly back to their rightful owners without touching already-matching or unmatched NIKs.
+ */
+export function alignBatchContactsNikByDob(contacts = []) {
+  if (!Array.isArray(contacts) || contacts.length < 2) return contacts;
+
+  const cloned = contacts.map((c) => ({ ...c }));
+  const mismatchedPool = []; // { fromIdx, nik }
+
+  for (let i = 0; i < cloned.length; i += 1) {
+    const nikDigits = String(cloned[i].nik || '').replace(/\D/g, '');
+    const dob = parseFlexibleBirthDate(cloned[i].tanggal_lahir || '') || '';
+    if (!/^\d{16}$/.test(nikDigits)) continue;
+    if (dob && nikMatchesBirthDate(nikDigits, dob)) continue;
+    mismatchedPool.push({ fromIdx: i, nik: nikDigits });
+  }
+
+  if (!mismatchedPool.length) return cloned;
+
+  // Find people who currently lack a DOB-matching NIK (empty or mismatched)
+  const needsNik = [];
+  for (let i = 0; i < cloned.length; i += 1) {
+    const nikDigits = String(cloned[i].nik || '').replace(/\D/g, '');
+    const dob = parseFlexibleBirthDate(cloned[i].tanggal_lahir || '') || '';
+    if (!dob) continue;
+    if (/^\d{16}$/.test(nikDigits) && nikMatchesBirthDate(nikDigits, dob)) continue;
+    needsNik.push({ idx: i, dob });
+  }
+
+  if (!needsNik.length) return cloned;
+
+  const assignments = new Map(); // targetIdx -> { nik, fromIdx }
+  const usedPoolIndices = new Set();
+
+  for (const target of needsNik) {
+    const poolIdx = mismatchedPool.findIndex(
+      (p, idx) => !usedPoolIndices.has(idx) && p.fromIdx !== target.idx && nikMatchesBirthDate(p.nik, target.dob)
+    );
+    if (poolIdx !== -1) {
+      usedPoolIndices.add(poolIdx);
+      assignments.set(target.idx, mismatchedPool[poolIdx]);
+    }
+  }
+
+  if (!assignments.size) return cloned;
+
+  // Clear moved NIKs from their old wrong owners first, then place onto rightful owners
+  for (const moved of assignments.values()) {
+    if (String(cloned[moved.fromIdx].nik || '').replace(/\D/g, '') === moved.nik) {
+      cloned[moved.fromIdx].nik = '';
+    }
+  }
+  for (const [targetIdx, moved] of assignments.entries()) {
+    cloned[targetIdx].nik = moved.nik;
+  }
+
+  return cloned;
+}
+
 function parseMultiOrSingleContactFastPath(clean) {
   const profileSaveLead = clean.match(
     /^(?:tolong\s+)?(?:simpan(?:in|kan)?|catat|tambah(?:kan)?|save|update|ubah|edit|masukin|masukkan)\s+(?:(?:semua|daftar|list|beberapa)\s+)?(?:data\s+diri|biodata|profil(?:\s+kontak)?|kontak)(?:\s+(?:berikut|ini|di\s+bawah(?:\s+ini)?|beberapa\s+orang|keluarga|teman))?\s*[:\-]?\s*([\s\S]+)$/i
@@ -1128,16 +1206,24 @@ function parseMultiOrSingleContactFastPath(clean) {
 
   if (!rawBody) return null;
 
-  const blankSplit = rawBody
-    .split(/\n\s*(?:[-=_*]{3,}\s*)?\n+/)
+  const penemuanBatchSplit = rawBody
+    .split(/(?=(?:^|\n)\s*penemuan[\s.:=]*[:=]+\s*\d+\s+dari\s+\d+)/i)
     .map((b) => b.trim())
     .filter(Boolean);
   const permintaanSplit = rawBody
     .split(/(?=(?:^|\n)\s*permintaan[\s.:=]*[:=])/i)
     .map((b) => b.trim())
     .filter(Boolean);
+  const blankSplit = rawBody
+    .split(/\n\s*(?:[-=_*]{3,}\s*)?\n+/)
+    .map((b) => b.trim())
+    .filter(Boolean);
   const numberedSplit = rawBody
     .split(/(?:^|\n)\s*\d{1,2}[.)]\s+/)
+    .map((b) => b.trim())
+    .filter(Boolean);
+  const nikStartSplit = rawBody
+    .split(/(?=(?:^|\n)\s*(?:[-•*]\s*)?nik[\s.:=]*[:=])/i)
     .map((b) => b.trim())
     .filter(Boolean);
   const nameStartSplit = rawBody
@@ -1149,23 +1235,40 @@ function parseMultiOrSingleContactFastPath(clean) {
     .map((b) => b.trim())
     .filter(Boolean);
 
+  const nikLineCount = (rawBody.match(/(?:^|\n)\s*(?:[-•*]\s*)?nik[\s.:=]*[:=]/gi) || []).length;
   const nikCount = (rawBody.match(/(?:^|[,;\n|]|\s+)\bnik\b/gi) || []).length;
   const nameLabelCount = (rawBody.match(/(?:^|[,;\n|]|\s+)\b(?:nama\s+lengkap|nama[\s.:=]*[:=])/gi) || []).length;
+
+  // Determine whether NIK appears BEFORE Nama in the first record so we NEVER split in the middle of a person!
+  const firstNikPos = rawBody.search(/(?:^|\n)\s*(?:[-•*]\s*)?nik[\s.:=]*[:=]/i);
+  const firstNamePos = rawBody.search(/(?:^|\n)\s*(?:[-•*]\s*)?(?:nama\s+lengkap|nama[\s.:=]*[:=])/i);
+  const nikPrecedesName = firstNikPos !== -1 && (firstNamePos === -1 || firstNikPos < firstNamePos);
+
   const numberedNonPhoneMarkers = rawBody
     .split(/\r?\n/)
     .filter((ln) => /^\s*\d{1,2}[.)]\s+/.test(ln) && !/^\s*\d{1,2}[.)]\s*(?:\+?62|0)8\d/.test(ln)).length;
   const looksMultiPerson =
+    penemuanBatchSplit.length >= 2 ||
     permintaanSplit.length >= 2 ||
     nameLabelCount >= 2 ||
+    nikLineCount >= 2 ||
     nikCount >= 2 ||
     numberedNonPhoneMarkers >= 2 ||
     (blankSplit.length >= 2 && !fromImplicitBiodataForm);
 
+  const leadingFieldSplit =
+    nikPrecedesName && nikLineCount >= 2
+      ? [nikStartSplit]
+      : !nikPrecedesName && nameLabelCount >= 2
+        ? [nameStartSplit]
+        : [];
+
   const candidateGroups = [
+    penemuanBatchSplit,
     permintaanSplit,
     blankSplit,
     numberedSplit,
-    ...(nameLabelCount >= 2 ? [nameStartSplit] : []),
+    ...leadingFieldSplit,
     lineSplit,
   ].filter((g) => g.length >= 2);
   for (const group of candidateGroups) {
@@ -1181,12 +1284,13 @@ function parseMultiOrSingleContactFastPath(clean) {
       parsed.push(item);
     }
     if (allValid && parsed.length >= 2) {
+      const aligned = alignBatchContactsNikByDob(parsed);
       return {
         intent: 'SIMPAN_KONTAK',
-        reply_message: `Siap, ${parsed.length} profil kontak langsung diproses!`,
+        reply_message: `Siap, ${aligned.length} profil kontak langsung diproses!`,
         payload: {
-          contacts: parsed,
-          kata_kunci: parsed.map((c) => c.nama_lengkap || c.target_kontak).join(', ').slice(0, 120),
+          contacts: aligned,
+          kata_kunci: aligned.map((c) => c.nama_lengkap || c.target_kontak).join(', ').slice(0, 120),
           isi_catatan: '',
         },
       };
@@ -3346,7 +3450,7 @@ ATURAN KLASIFIKASI INTENT:
 14D. SIMPAN_KONTAK: Pengguna menyimpan atau memperbarui data diri / profil kontak (termasuk foto profil jika melampirkan foto, NIK, nama lengkap, panggilan/alias, tanggal lahir, umur, alamat, nomor WA, relasi, catatan). Contoh: "simpan kontak pacar 08123456789", "simpan data diri Rina Putri, NIK 3201012345670001, lahir 14 Mei 2003, alamat Bandung", "update alamat Budi jadi Jl. Sudirman No 5", atau mengirim foto/teks daftar biodata/Kartu Keluarga (KK)/KTP.
     - SANITASI NILAI (WAJIB): Jangan PERNAH memasukkan tanda pemisah form/KTP/OCR (seperti ":", ".:", "......:", "-", "=", titik-titik, bullet, atau nomor urut "1.") maupun nama label ("Nama:", "NIK:") ke dalam nilai JSON! Contoh: "Nama Lengkap.: KOMARIAH" -> nama_lengkap: "KOMARIAH"; "NIK : 1673075412340001" atau "Pencarian....: 1673075412340001" -> nik: "1673075412340001" (HANYA angka digit murni tanpa titik dua/spasi!).
     - ALAMAT LENGKAP (WAJIB): Jika input memiliki rincian alamat terpisah (Alamat, RT, RW, Kelurahan/Desa, Kecamatan, Kab/Kota, Provinsi — termasuk yang memakai titik-titik seperti "Alamat.......:"), WAJIB gabungkan semuanya menjadi satu string rapi di field alamat (contoh: "JL. MERDEKA, RT 2/RW 0, Kel. TANAH PERIUK, Kec. LUBUKLINGGAU, KOTA LUBUKLINGGAU, SUMATERA SELATAN"). JANGAN PERNAH mengosongkan field alamat jika informasi alamat tersedia!
-    - MULTI-ORANG (WAJIB): Jika teks, foto (misal Kartu Keluarga / KK, daftar anggota, tabel biodata), atau PDF memuat LEBIH DARI SATU orang, WAJIB ekstrak SEMUA orang ke array payload.contacts: [{ target_kontak, nama_lengkap, nik, tanggal_lahir (YYYY-MM-DD), umur, alamat, nomor_wa, relasi, isi_catatan }] tanpa ada satu orang pun yang terlewat! Jika ada alamat bersama (misal alamat keluarga pada Kartu Keluarga), salin alamat tersebut ke setiap anggota di payload.contacts.
+    - MULTI-ORANG (WAJIB): Jika teks, foto (misal Kartu Keluarga / KK, daftar anggota, tabel biodata), atau PDF memuat LEBIH DARI SATU orang, WAJIB ekstrak SEMUA orang ke array payload.contacts: [{ target_kontak, nama_lengkap, nik, tanggal_lahir (YYYY-MM-DD), umur, alamat, nomor_wa, relasi, isi_catatan }] tanpa ada satu orang pun yang terlewat! Pastikan NIK setiap orang benar-benar cocok dengan baris & tanggal lahir orang tersebut (cek digit 7-12 NIK DDMMYY, +40 untuk perempuan, agar tidak tertukar antar baris!). Jika ada alamat bersama (misal alamat keluarga pada Kartu Keluarga), salin alamat tersebut ke setiap anggota di payload.contacts.
     - Untuk 1 orang saja: isi payload.target_kontak (nama panggilan/alias), payload.nama_lengkap, payload.nik, payload.tanggal_lahir (YYYY-MM-DD — otomatis masuk Momen Spesial "Ulang Tahun <Nama>"), payload.umur (integer jika tanpa tanggal lahir), payload.alamat, payload.nomor_wa (opsional), payload.relasi, payload.isi_catatan (catatan tambahan), dan payload.kata_kunci.
 14D2. CARI_KONTAK: Pengguna ingin melihat daftar kontak atau mencari data diri kontak (NIK, nama lengkap, tanggal lahir, umur, alamat, nomor WA, foto profil). Contoh: "cek kontak", "daftar kontak", "cek kontak Rina", "NIK nya Budi berapa?", "alamat Rina di mana?", "data diri pacar".
     - Isi payload.kata_kunci dengan nama/nomor/NIK yang dicari (atau "SEMUA" jika meminta seluruh daftar kontak).

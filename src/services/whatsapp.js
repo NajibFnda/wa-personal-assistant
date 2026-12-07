@@ -51,6 +51,7 @@ import {
 } from '../utils/time.js';
 import { checkBudgetThresholds } from './budget.js';
 import {
+  alignBatchContactsNikByDob,
   analyzeMessage,
   analyzeVipMessage,
   generateAiImage,
@@ -1518,9 +1519,10 @@ export async function executeIntent({
         return fields;
       };
 
-      const validItems = rawBatch
+      const rawValidItems = rawBatch
         .map((item) => buildContactFields(item, !isMultiBatch))
         .filter((f) => Boolean(f.nama));
+      const validItems = rawValidItems.length >= 2 ? alignBatchContactsNikByDob(rawValidItems) : rawValidItems;
 
       if (!validItems.length) {
         return {

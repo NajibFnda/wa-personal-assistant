@@ -3814,6 +3814,65 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     );
     contactRepo.remove(destyRow.id);
 
+    // 11. Multi-person "Penemuan.....: N DARI M" where NIK precedes Nama Lengkap (MUST produce exact N people with ZERO NIK shift!)
+    const { alignBatchContactsNikByDob } = await import('../src/services/gemini.js');
+    const penemuanBatchMsg = [
+      'simpan data diri ini:',
+      'Penemuan.....: 1 DARI 3',
+      'NIK..........: 1673073012750001',
+      'Nama Lengkap.: RUDIONO',
+      'Tanggal Lahir: 30 DESEMBER 1975',
+      'Umur.........: 50 TAHUN 9 BULAN',
+      'Jenis Kelamin: LAKI-LAKI',
+      'Penemuan.....: 2 DARI 3',
+      'NIK..........: 1673076512760002',
+      'Nama Lengkap.: SRI YANAH',
+      'Tanggal Lahir: 25 DESEMBER 1976',
+      'Umur.........: 49 TAHUN 9 BULAN',
+      'Jenis Kelamin: PEREMPUAN',
+      'Penemuan.....: 3 DARI 3',
+      'NIK..........: 1673075811160001',
+      'Nama Lengkap.: NABILA DINA SORAYA',
+      'Tanggal Lahir: 18 NOVEMBER 2016',
+      'Umur.........: 10 TAHUN',
+      'Jenis Kelamin: PEREMPUAN',
+    ].join('\n');
+
+    const parsedPenBatch = tryLocalFastIntent({ text: penemuanBatchMsg, hasMedia: false, now });
+    assert.equal(parsedPenBatch?.intent, 'SIMPAN_KONTAK');
+    assert.equal(parsedPenBatch?.payload?.contacts?.length, 3, 'Must extract exactly 3 people, never a fake Penemuan header row');
+    assert.equal(parsedPenBatch.payload.contacts[0].nama_lengkap, 'RUDIONO');
+    assert.equal(parsedPenBatch.payload.contacts[0].nik, '1673073012750001');
+    assert.equal(parsedPenBatch.payload.contacts[1].nama_lengkap, 'SRI YANAH');
+    assert.equal(parsedPenBatch.payload.contacts[1].nik, '1673076512760002');
+    assert.equal(parsedPenBatch.payload.contacts[2].nama_lengkap, 'NABILA DINA SORAYA');
+    assert.equal(parsedPenBatch.payload.contacts[2].nik, '1673075811160001');
+
+    // 12. NIK-before-Nama batch without Penemuan header also splits cleanly without shifting NIK
+    const nikFirstMsg = [
+      'simpan data diri:',
+      'NIK: 1673073012750001',
+      'Nama: RUDIONO',
+      'Tanggal Lahir: 30-12-1975',
+      'NIK: 1673076512760002',
+      'Nama: SRI YANAH',
+      'Tanggal Lahir: 25-12-1976',
+    ].join('\n');
+    const parsedNikFirst = tryLocalFastIntent({ text: nikFirstMsg, hasMedia: false, now });
+    assert.equal(parsedNikFirst?.payload?.contacts?.length, 2);
+    assert.equal(parsedNikFirst.payload.contacts[0].nik, '1673073012750001');
+    assert.equal(parsedNikFirst.payload.contacts[1].nik, '1673076512760002');
+
+    // 13. alignBatchContactsNikByDob auto-repairs a simulated Vision AI 1-row NIK shift while preserving non-colliding NIKs
+    const shiftedBatch = alignBatchContactsNikByDob([
+      { nama_lengkap: 'RUDIONO', nik: '1673076512760002', tanggal_lahir: '1975-12-30' },
+      { nama_lengkap: 'SRI YANAH', nik: '1673075811160001', tanggal_lahir: '1976-12-25' },
+      { nama_lengkap: 'NABILA DINA SORAYA', nik: '', tanggal_lahir: '2016-11-18' },
+    ]);
+    assert.equal(shiftedBatch[0].nik, '', 'Wrong Sri Yanah NIK must be cleared from Rudiono');
+    assert.equal(shiftedBatch[1].nik, '1673076512760002', 'Sri Yanah recovers her exact NIK');
+    assert.equal(shiftedBatch[2].nik, '1673075811160001', 'Nabila recovers her exact NIK');
+
     // Cleanup contacts created in Test 23
     for (const c of [andi, sinta, bagas, citra, hendra, dewi, twinRes.contact]) {
       contactRepo.remove(c.id);
