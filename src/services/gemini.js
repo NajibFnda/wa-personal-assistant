@@ -808,7 +808,7 @@ function parseSingleContactBlock(blockText = '') {
   }
 
   const labelRegex =
-    /(?:^|[,;\n|]|\s+)\b(nama\s+lengkap|nama\s+panggilan|panggilan|alias|nama(?=\s*[:=])|nik|tempat\s*[/,&]?\s*(?:tgl|tanggal)\s+lahir|ttl|tanggal\s+lahir|tgl\s+lahir|lahir|ultah|ulang\s+tahun|umur|usia|alamat|domisili|nomor\s*wa|no\.?\s*wa|nomor\s*hp|no\.?\s*hp|wa|hp|telp|relasi|hubungan|catatan)\b\s*(?:[:=]|adalah|nya)?\s*/gi;
+    /(?:^|[,;\n|]|\s+)\b(nama\s+lengkap|nama\s+panggilan|panggilan|alias|nama(?=[\s.:=]*[:=])|nik|tempat\s*[/,&]?\s*(?:tgl|tanggal)\s+lahir|ttl|tanggal\s+lahir|tgl\s+lahir|lahir|ultah|ulang\s+tahun|umur|usia|alamat|domisili|nomor\s*wa|no\.?\s*wa|nomor\s*hp|no\.?\s*hp|wa|hp|telp|relasi|hubungan|catatan)\b\s*(?:[\s.:=]*[:=]+|adalah|nya)?\s*/gi;
   const foundLabels = [...cleaned.matchAll(labelRegex)];
   if (!foundLabels.length) return null;
 
@@ -817,8 +817,9 @@ function parseSingleContactBlock(blockText = '') {
 
   const leadName = cleaned
     .slice(0, foundLabels[0].index)
-    .replace(/^[,;:\-|\s]+|[,;:\-|\s]+$/g, '')
-    .replace(/^(?:nama(?:\s+lengkap)?|atas\s+nama|untuk|buat)\s*[:=]?\s*/i, '')
+    .replace(/^[,;:\-|\s.:=•*]+|[,;:\-|\s:=•*]+$/g, '')
+    .replace(/^(?:nama(?:\s+lengkap)?|atas\s+nama|untuk|buat)\s*[:=.\s]*/i, '')
+    .replace(/^[\s.:;=|\-–—•*\/,]+/, '')
     .trim();
   if (leadName) {
     entry.nama_lengkap = leadName;
@@ -832,7 +833,7 @@ function parseSingleContactBlock(blockText = '') {
     const valEnd = i + 1 < foundLabels.length ? foundLabels[i + 1].index : cleaned.length;
     const val = cleaned
       .slice(valStart, valEnd)
-      .replace(/^[,;:\-|\s]+|[,;:\-|\s]+$/g, '')
+      .replace(/^[\s.:;=|\-–—•*\/,]+|[\s:;=|\-–—•*\/,]+$/g, '')
       .trim();
     if (!val) continue;
 
@@ -846,7 +847,7 @@ function parseSingleContactBlock(blockText = '') {
     } else if (rawKey === 'nik') {
       if (seenCore.has('nik')) return null; // Duplicate NIK -> multiple people inside one block!
       seenCore.add('nik');
-      entry.nik = val.replace(/[\s.-]+/g, '');
+      entry.nik = val.replace(/\D/g, '') || val.replace(/[\s.:=|\-]+/g, '');
     } else if (
       rawKey === 'ttl' ||
       rawKey.includes('lahir') ||
@@ -912,7 +913,7 @@ function parseMultiOrSingleContactFastPath(clean) {
     .map((b) => b.trim())
     .filter(Boolean);
   const nameStartSplit = rawBody
-    .split(/(?=(?:^|\n)\s*(?:[-•*]\s*)?(?:nama\s+lengkap|nama\s*[:=]))/i)
+    .split(/(?=(?:^|\n)\s*(?:[-•*]\s*)?(?:nama\s+lengkap|nama[\s.:=]*[:=]))/i)
     .map((b) => b.trim())
     .filter(Boolean);
   const lineSplit = rawBody
@@ -921,7 +922,7 @@ function parseMultiOrSingleContactFastPath(clean) {
     .filter(Boolean);
 
   const nikCount = (rawBody.match(/\bnik\b/gi) || []).length;
-  const nameLabelCount = (rawBody.match(/(?:^|[,;\n|]|\s+)\b(?:nama\s+lengkap|nama\s*[:=])/gi) || []).length;
+  const nameLabelCount = (rawBody.match(/(?:^|[,;\n|]|\s+)\b(?:nama\s+lengkap|nama[\s.:=]*[:=])/gi) || []).length;
   const numberedMarkers = (rawBody.match(/(?:^|\n)\s*\d{1,2}[.)]\s+/g) || []).length;
   const looksMultiPerson =
     blankSplit.length >= 2 || numberedMarkers >= 2 || nikCount >= 2 || nameLabelCount >= 2;
@@ -3102,7 +3103,8 @@ ATURAN KLASIFIKASI INTENT:
     - Jika pengguna menyebut "aku dan pacarku" / "aku sama <kontak>" / "kita berdua", WAJIB set payload.also_notify_owner = true agar pemilik DAN kontak tujuan sama-sama diingatkan!
     - Isi payload.target_kontak (nama kontak misal "pacar" atau nomor WA), payload.isi_catatan (isi pesan singkat & bersih untuk penerima, misal "Sterilin soflens"), payload.mode_jadwal ("SEKARANG", "SEKALI", "HARIAN", atau "MINGGUAN"), payload.jam (HH:MM), payload.tanggal (YYYY-MM-DD jika SEKALI), payload.hari (jika MINGGUAN), payload.ulang_sampai_ok (false untuk kirim foto/pesan/pengingat biasa 1x, true untuk alarm sampai dibalas ok), payload.interval_menit (default 10), payload.max_repeats (default 20).
 14C. STOP_ALARM_ORANG: Pengguna menyuruh menghentikan alarm yang sedang berjalan ke nomor lain ("stop alarm ke pacar", "matikan pengingat ke 08123456789"). Isi payload.target_kontak (atau "SEMUA").
-14D. SIMPAN_KONTAK: Pengguna menyimpan atau memperbarui data diri / profil kontak (termasuk foto profil jika melampirkan foto, NIK, nama lengkap, panggilan/alias, tanggal lahir, umur, alamat, nomor WA, relasi, catatan). Contoh: "simpan kontak pacar 08123456789", "simpan data diri Rina Putri, NIK 3201012345670001, lahir 14 Mei 2003, alamat Bandung", "update alamat Budi jadi Jl. Sudirman No 5", atau mengirim foto/teks daftar biodata/Kartu Keluarga (KK).
+14D. SIMPAN_KONTAK: Pengguna menyimpan atau memperbarui data diri / profil kontak (termasuk foto profil jika melampirkan foto, NIK, nama lengkap, panggilan/alias, tanggal lahir, umur, alamat, nomor WA, relasi, catatan). Contoh: "simpan kontak pacar 08123456789", "simpan data diri Rina Putri, NIK 3201012345670001, lahir 14 Mei 2003, alamat Bandung", "update alamat Budi jadi Jl. Sudirman No 5", atau mengirim foto/teks daftar biodata/Kartu Keluarga (KK)/KTP.
+    - SANITASI NILAI (WAJIB): Jangan PERNAH memasukkan tanda pemisah form/KTP/OCR (seperti ":", ".:", "-", "=", titik-titik, bullet, atau nomor urut "1.") maupun nama label ("Nama:", "NIK:") ke dalam nilai JSON! Contoh: "Nama . : KOMARIAH" -> nama_lengkap: "KOMARIAH"; "NIK : 1673075412340001" -> nik: "1673075412340001" (HANYA angka digit murni tanpa titik dua/spasi!).
     - MULTI-ORANG (WAJIB): Jika teks, foto (misal Kartu Keluarga / KK, daftar anggota, tabel biodata), atau PDF memuat LEBIH DARI SATU orang, WAJIB ekstrak SEMUA orang ke array payload.contacts: [{ target_kontak, nama_lengkap, nik, tanggal_lahir (YYYY-MM-DD), umur, alamat, nomor_wa, relasi, isi_catatan }] tanpa ada satu orang pun yang terlewat! Jika ada alamat bersama (misal alamat keluarga pada Kartu Keluarga), salin alamat tersebut ke setiap anggota di payload.contacts.
     - Untuk 1 orang saja: isi payload.target_kontak (nama panggilan/alias), payload.nama_lengkap, payload.nik, payload.tanggal_lahir (YYYY-MM-DD — otomatis masuk Momen Spesial "Ulang Tahun <Nama>"), payload.umur (integer jika tanpa tanggal lahir), payload.alamat, payload.nomor_wa (opsional), payload.relasi, payload.isi_catatan (catatan tambahan), dan payload.kata_kunci.
 14D2. CARI_KONTAK: Pengguna ingin melihat daftar kontak atau mencari data diri kontak (NIK, nama lengkap, tanggal lahir, umur, alamat, nomor WA, foto profil). Contoh: "cek kontak", "daftar kontak", "cek kontak Rina", "NIK nya Budi berapa?", "alamat Rina di mana?", "data diri pacar".

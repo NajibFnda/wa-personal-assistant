@@ -2096,7 +2096,13 @@ function calcClientAgeFromDate(dateStr) {
 }
 
 function getContactInitials(name = '') {
-  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+  const cleaned = String(name || '')
+    .replace(/^[\s.:;=|\-–—•*\/,]+/, '')
+    .trim();
+  const parts = cleaned
+    .split(/\s+/)
+    .map((p) => p.replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, ''))
+    .filter(Boolean);
   if (!parts.length) return '?';
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();

@@ -2577,12 +2577,39 @@ function deleteUploadFileSafe(relPath) {
   }
 }
 
+function sanitizeContactName(input) {
+  let s = String(input ?? '').trim();
+  if (!s) return '';
+  s = s.replace(/^(?:nama(?:\s+lengkap|\s+panggilan)?|panggilan|alias)\b[\s.:=|\-]*/i, '');
+  s = s.replace(/^[\s.:;=|\-–—•*\/,]+/, '');
+  s = s.replace(/^(?:\d{1,2}\s*[.)]\s*)+/, '');
+  s = s.replace(/^[\s.:;=|\-–—•*\/,]+/, '');
+  s = s.replace(/[\s:;=|\-–—•*\/,]+$/, '');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function sanitizeContactField(input, labelPrefixRe = null) {
+  let s = String(input ?? '').trim();
+  if (!s) return '';
+  if (labelPrefixRe) s = s.replace(labelPrefixRe, '');
+  s = s.replace(/^[\s.:;=|\-–—•*\/,]+/, '').replace(/[\s:;=|\-–—•*\/,]+$/, '');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
 function normalizeNik(input) {
   const raw = String(input ?? '').trim();
   if (!raw) return '';
-  const compact = raw.replace(/[\s.-]+/g, '');
-  if (/^\d{4,32}$/.test(compact)) return compact;
-  return raw.slice(0, 40);
+  const stripped = raw
+    .replace(/^(?:nik|no\.?\s*ktp|no\.?\s*nik|nomor\s+induk(?:\s+kependudukan)?)\b[\s.:=|\-]*/i, '')
+    .replace(/^[\s.:;=|\-–—•*\/,]+/, '')
+    .replace(/[\s.:;=|\-–—•*\/,]+$/, '');
+  if (!stripped) return '';
+  const digitsOnly = stripped.replace(/\D/g, '');
+  const nonSepLen = stripped.replace(/[\s.:;=|\-–—\/,]+/g, '').length;
+  if (digitsOnly.length >= 4 && digitsOnly.length <= 32 && digitsOnly.length >= nonSepLen) {
+    return digitsOnly;
+  }
+  return stripped.slice(0, 40);
 }
 
 function parseOptionalUmur(input) {
@@ -2768,8 +2795,8 @@ export const contactRepo = {
   },
 
   create(fields = {}, nowDate = new Date()) {
-    const rawNama = String(fields.nama ?? '').trim();
-    const rawNamaLengkap = String(fields.nama_lengkap ?? '').trim();
+    const rawNama = sanitizeContactName(fields.nama);
+    const rawNamaLengkap = sanitizeContactName(fields.nama_lengkap);
     const cleanNama = rawNama || rawNamaLengkap;
     const cleanNamaLengkap = rawNamaLengkap || '';
     if (!cleanNama) throw new Error('Nama atau nama lengkap kontak wajib diisi.');
@@ -2799,10 +2826,10 @@ export const contactRepo = {
 
     const manualUmur = cleanBirth ? null : parseOptionalUmur(fields.umur);
     const cleanNik = normalizeNik(fields.nik);
-    const cleanAlamat = String(fields.alamat ?? '').trim();
+    const cleanAlamat = sanitizeContactField(fields.alamat, /^(?:alamat|domisili)\b[\s.:=|\-]*/i);
     const cleanFoto = String(fields.foto_path ?? '').trim();
-    const cleanRelasi = String(fields.relasi ?? '').trim();
-    const cleanCatatan = String(fields.catatan ?? '').trim();
+    const cleanRelasi = sanitizeContactField(fields.relasi, /^(?:relasi|hubungan)\b[\s.:=|\-]*/i);
+    const cleanCatatan = sanitizeContactField(fields.catatan, /^(?:catatan|keterangan)\b[\s.:=|\-]*/i);
     const vipFlag =
       cleanNomor && (fields.can_use_bot === true || Number(fields.can_use_bot) === 1) ? 1 : 0;
 
@@ -2838,8 +2865,11 @@ export const contactRepo = {
     if (!existing) return null;
 
     const nextNamaLengkap =
-      fields.nama_lengkap !== undefined ? String(fields.nama_lengkap ?? '').trim() : String(existing.nama_lengkap || '');
-    const nextNamaRaw = fields.nama !== undefined ? String(fields.nama ?? '').trim() : String(existing.nama || '');
+      fields.nama_lengkap !== undefined
+        ? sanitizeContactName(fields.nama_lengkap)
+        : sanitizeContactName(existing.nama_lengkap);
+    const nextNamaRaw =
+      fields.nama !== undefined ? sanitizeContactName(fields.nama) : sanitizeContactName(existing.nama);
     const nextNama = nextNamaRaw || nextNamaLengkap;
     if (!nextNama) throw new Error('Nama atau nama lengkap kontak wajib diisi.');
 
@@ -2884,11 +2914,19 @@ export const contactRepo = {
       nextUmur = parseOptionalUmur(fields.umur);
     }
 
-    const nextNik = fields.nik !== undefined ? normalizeNik(fields.nik) : String(existing.nik || '');
-    const nextAlamat = fields.alamat !== undefined ? String(fields.alamat ?? '').trim() : String(existing.alamat || '');
-    const nextRelasi = fields.relasi !== undefined ? String(fields.relasi ?? '').trim() : String(existing.relasi || '');
+    const nextNik = fields.nik !== undefined ? normalizeNik(fields.nik) : normalizeNik(existing.nik);
+    const nextAlamat =
+      fields.alamat !== undefined
+        ? sanitizeContactField(fields.alamat, /^(?:alamat|domisili)\b[\s.:=|\-]*/i)
+        : String(existing.alamat || '');
+    const nextRelasi =
+      fields.relasi !== undefined
+        ? sanitizeContactField(fields.relasi, /^(?:relasi|hubungan)\b[\s.:=|\-]*/i)
+        : String(existing.relasi || '');
     const nextCatatan =
-      fields.catatan !== undefined ? String(fields.catatan ?? '').trim() : String(existing.catatan || '');
+      fields.catatan !== undefined
+        ? sanitizeContactField(fields.catatan, /^(?:catatan|keterangan)\b[\s.:=|\-]*/i)
+        : String(existing.catatan || '');
 
     let nextFoto = String(existing.foto_path || '');
     const removeFoto = fields.remove_foto === true || String(fields.remove_foto) === 'true' || String(fields.remove_foto) === '1';
@@ -2941,7 +2979,9 @@ export const contactRepo = {
     const cleanNik = normalizeNik(fields.nik);
     const cleanNomor = fields.nomor ? normalizeWaPhone(fields.nomor) : '';
     const cleanBirth = fields.tanggal_lahir ? parseFlexibleBirthDate(fields.tanggal_lahir) : '';
-    const incomingNames = [...new Set([normTxt(fields.nama), normTxt(fields.nama_lengkap)].filter(Boolean))];
+    const incomingNames = [
+      ...new Set([normTxt(sanitizeContactName(fields.nama)), normTxt(sanitizeContactName(fields.nama_lengkap))].filter(Boolean)),
+    ];
 
     const allRows = db.prepare('SELECT * FROM target_contacts ORDER BY id ASC').all();
 
@@ -2968,7 +3008,7 @@ export const contactRepo = {
     // 3. Exact case-insensitive name / full-name match (unless conflicting NIK or DOB proves different people)
     if (incomingNames.length) {
       const byName = allRows.find((r) => {
-        const rNames = [normTxt(r.nama), normTxt(r.nama_lengkap)].filter(Boolean);
+        const rNames = [normTxt(sanitizeContactName(r.nama)), normTxt(sanitizeContactName(r.nama_lengkap))].filter(Boolean);
         if (!incomingNames.some((n) => rNames.includes(n))) return false;
         const rNik = normalizeNik(r.nik);
         if (cleanNik && rNik && rNik !== cleanNik) return false;
@@ -2990,8 +3030,8 @@ export const contactRepo = {
       if (updated) return { contact: updated, action: 'updated' };
     }
 
-    const rawNama = String(fields.nama ?? '').trim();
-    const rawNamaLengkap = String(fields.nama_lengkap ?? '').trim();
+    const rawNama = sanitizeContactName(fields.nama);
+    const rawNamaLengkap = sanitizeContactName(fields.nama_lengkap);
     const cleanNama = rawNama || rawNamaLengkap;
     if (!cleanNama) throw new Error('Nama atau nama lengkap kontak wajib diisi.');
 
@@ -3036,13 +3076,15 @@ export const contactRepo = {
     }
 
     // Preserve distinct short alias when incoming batch only mirrors existing nama_lengkap
+    const existingCleanFull = sanitizeContactName(existing.nama_lengkap);
     const incomingAliasDistinct =
       rawNama &&
       normTxt(rawNama) !== normTxt(existing.nama) &&
       !(
-        existing.nama_lengkap &&
-        normTxt(rawNama) === normTxt(existing.nama_lengkap) &&
-        (!rawNamaLengkap || normTxt(rawNama) === normTxt(rawNamaLengkap))
+        existingCleanFull &&
+        normTxt(rawNama) === normTxt(existingCleanFull) &&
+        (!rawNamaLengkap || normTxt(rawNama) === normTxt(rawNamaLengkap)) &&
+        normTxt(existing.nama) === normTxt(sanitizeContactName(existing.nama))
       );
     if (incomingAliasDistinct) {
       patch.nama = rawNama;
@@ -3053,7 +3095,7 @@ export const contactRepo = {
     }
 
     const cleanNik = normalizeNik(fields.nik);
-    if (cleanNik && cleanNik !== normalizeNik(existing.nik)) {
+    if (cleanNik && cleanNik !== String(existing.nik || '').trim()) {
       patch.nik = cleanNik;
     }
 
@@ -3068,17 +3110,17 @@ export const contactRepo = {
       }
     }
 
-    const cleanAlamat = String(fields.alamat ?? '').trim();
+    const cleanAlamat = sanitizeContactField(fields.alamat, /^(?:alamat|domisili)\b[\s.:=|\-]*/i);
     if (cleanAlamat && normTxt(cleanAlamat) !== normTxt(existing.alamat)) {
       patch.alamat = cleanAlamat;
     }
 
-    const cleanRelasi = String(fields.relasi ?? '').trim();
+    const cleanRelasi = sanitizeContactField(fields.relasi, /^(?:relasi|hubungan)\b[\s.:=|\-]*/i);
     if (cleanRelasi && normTxt(cleanRelasi) !== normTxt(existing.relasi)) {
       patch.relasi = cleanRelasi;
     }
 
-    const cleanCatatan = String(fields.catatan ?? '').trim();
+    const cleanCatatan = sanitizeContactField(fields.catatan, /^(?:catatan|keterangan)\b[\s.:=|\-]*/i);
     if (cleanCatatan && normTxt(cleanCatatan) !== normTxt(existing.catatan)) {
       patch.catatan = cleanCatatan;
     }

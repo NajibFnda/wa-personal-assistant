@@ -3728,6 +3728,49 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
       'simpan data diri keluargaku:\n1. Ayahku bernama Eko lahir 1968 di Solo\n2. Ibuku bernama Yuni lahir 1972 di Klaten';
     assert.equal(tryLocalFastIntent({ text: messyMulti, hasMedia: false, now }), null);
 
+    // 9. Strict sanitization of OCR/form punctuation (":", ".:", "Nama . :", "NIK : :") + auto-clean pre-existing dirty DB row
+    const dirtyFormText = [
+      'simpan data diri:',
+      'Nama . : KOMARIAH SARI',
+      'NIK : : 1673075412340001',
+      'Lahir : 30-05-1998',
+      'Alamat .: Jl. Merdeka No. 9',
+    ].join('\n');
+    const parsedDirty = tryLocalFastIntent({ text: dirtyFormText, hasMedia: false, now });
+    assert.equal(parsedDirty?.intent, 'SIMPAN_KONTAK');
+    assert.equal(parsedDirty?.payload?.nama_lengkap, 'KOMARIAH SARI');
+    assert.equal(parsedDirty?.payload?.nik, '1673075412340001');
+    assert.equal(parsedDirty?.payload?.alamat, 'Jl. Merdeka No. 9');
+
+    // Simulate a legacy dirty row already stored in DB, then re-send -> auto-matches by NIK and cleans in-place without duplicating
+    const dirtyInsert = db
+      .prepare(
+        `INSERT INTO target_contacts (nama, nama_lengkap, nik, tanggal_lahir, alamat)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run('.: KOMARIAH SARI', '.: KOMARIAH SARI', ':1673075412340001', '1998-05-30', ': Jl. Merdeka No. 9');
+    const dirtyRowId = Number(dirtyInsert.lastInsertRowid);
+
+    const cleanedRes = contactRepo.saveWithDedupe(
+      {
+        nama: '.: KOMARIAH SARI',
+        nama_lengkap: 'Nama .: KOMARIAH SARI',
+        nik: ':1673075412340001',
+        tanggal_lahir: '1998-05-30',
+        alamat: ': Jl. Merdeka No. 9',
+        relasi: ': Keluarga',
+      },
+      now
+    );
+    assert.equal(cleanedRes.action, 'updated');
+    assert.equal(cleanedRes.contact.id, dirtyRowId, 'Must update existing dirty row in-place rather than duplicating');
+    assert.equal(cleanedRes.contact.nama, 'KOMARIAH SARI');
+    assert.equal(cleanedRes.contact.nama_lengkap, 'KOMARIAH SARI');
+    assert.equal(cleanedRes.contact.nik, '1673075412340001');
+    assert.equal(cleanedRes.contact.alamat, 'Jl. Merdeka No. 9');
+    assert.equal(cleanedRes.contact.relasi, 'Keluarga');
+    contactRepo.remove(dirtyRowId);
+
     // Cleanup contacts created in Test 23
     for (const c of [andi, sinta, bagas, citra, hendra, dewi, twinRes.contact]) {
       contactRepo.remove(c.id);
