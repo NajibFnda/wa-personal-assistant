@@ -782,12 +782,218 @@ function parseFlexibleBirthFromTtl(val = '') {
   return null;
 }
 
+function cleanBiodataVal(v = '') {
+  return String(v || '')
+    .trim()
+    .replace(/^[\s.:;=|\-–—•*\/,]+/, '')
+    .replace(/[\s:;=|\-–—•*\/,]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function assembleFullAddress(parts = {}) {
+  const out = [];
+  const street = cleanBiodataVal(parts.street);
+  if (street && street !== '-') out.push(street);
+
+  const rtrw = cleanBiodataVal(parts.rtrw);
+  const rt = cleanBiodataVal(parts.rt);
+  const rw = cleanBiodataVal(parts.rw);
+  if (rtrw && rtrw !== '-') {
+    out.push(/^rt\b/i.test(rtrw) ? rtrw : `RT/RW ${rtrw}`);
+  } else if ((rt && rt !== '-') || (rw && rw !== '-')) {
+    const rtPart = rt && rt !== '-' ? (/^rt\b/i.test(rt) ? rt : `RT ${rt}`) : '';
+    const rwPart = rw && rw !== '-' ? (/^rw\b/i.test(rw) ? rw : `RW ${rw}`) : '';
+    out.push([rtPart, rwPart].filter(Boolean).join('/'));
+  }
+
+  const kel = cleanBiodataVal(parts.kel);
+  if (kel && kel !== '-') {
+    out.push(/^(?:kel\.?|kelurahan|desa)\b/i.test(kel) ? kel : `Kel. ${kel}`);
+  }
+  const kec = cleanBiodataVal(parts.kec);
+  if (kec && kec !== '-') {
+    out.push(/^(?:kec\.?|kecamatan)\b/i.test(kec) ? kec : `Kec. ${kec}`);
+  }
+  const city = cleanBiodataVal(parts.city);
+  if (city && city !== '-') out.push(city);
+  const prov = cleanBiodataVal(parts.prov);
+  if (prov && prov !== '-') out.push(prov);
+  const zip = cleanBiodataVal(parts.zip);
+  if (zip && zip !== '-') out.push(zip);
+
+  return out.join(', ');
+}
+
+/**
+ * Parse line-by-line key-value biodata forms (including dotted-leader forms like
+ * "Nama Lengkap.: ...", "Alamat.......: ...", "RT...........: 2", "Kelurahan....: ...").
+ */
+function parseKeyValueBiodataBlock(blockText = '') {
+  const lines = String(blockText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) return null;
+
+  const kvLineRe = /^(?:[-•*]|\d{1,2}[.)])?\s*([a-zA-Z][a-zA-Z0-9\s/&().-]{1,32}?)\s*[.\s]*[:=]+\s*(.*)$/;
+  const kvMatches = lines.map((line) => ({ line, m: line.match(kvLineRe) }));
+  const matchedCount = kvMatches.filter((x) => Boolean(x.m)).length;
+  if (matchedCount < 2) return null;
+
+  const entry = { kata_kunci: '', isi_catatan: '' };
+  const addrParts = {};
+  const seenCore = new Set();
+  let afterPenemuan = false;
+
+  for (const { line, m } of kvMatches) {
+    if (!m) {
+      // Capture phone number lines listed under "Penemuan.....: 1 Nomor"
+      if (afterPenemuan && !entry.nomor_wa) {
+        const phMatch = line.match(/(?:\+?62|0)8\d[\d\s\-]{7,13}/);
+        if (phMatch) {
+          const ph = normalizeWaPhone(phMatch[0]);
+          if (ph) entry.nomor_wa = ph;
+        }
+      }
+      continue;
+    }
+
+    const normKey = m[1]
+      .toLowerCase()
+      .replace(/[.]+/g, ' ')
+      .replace(/\s*\/\s*/g, '/')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const rawVal = cleanBiodataVal(m[2]);
+
+    if (normKey === 'penemuan' || normKey === 'hasil') {
+      afterPenemuan = true;
+      if (!entry.nomor_wa && rawVal) {
+        const phMatch = rawVal.match(/(?:\+?62|0)8\d[\d\s\-]{7,13}/);
+        if (phMatch) {
+          const ph = normalizeWaPhone(phMatch[0]);
+          if (ph) entry.nomor_wa = ph;
+        }
+      }
+      continue;
+    }
+
+    if (!rawVal || rawVal === '-') continue;
+
+    if (normKey === 'nama lengkap' || normKey === 'nama') {
+      if (seenCore.has('name')) return null; // Multiple people in one block
+      seenCore.add('name');
+      entry.nama_lengkap = rawVal;
+      if (!entry.target_kontak) entry.target_kontak = rawVal;
+    } else if (normKey === 'nama panggilan' || normKey === 'panggilan' || normKey === 'alias') {
+      entry.target_kontak = rawVal;
+    } else if (normKey === 'nik' || normKey === 'no ktp' || normKey === 'no nik' || normKey === 'nomor induk') {
+      if (seenCore.has('nik')) return null;
+      seenCore.add('nik');
+      entry.nik = rawVal.replace(/\D/g, '') || rawVal;
+    } else if (normKey === 'pencarian' || normKey === 'target' || normKey === 'query') {
+      const digits = rawVal.replace(/\D/g, '');
+      if (digits.length === 16 && !entry.nik) {
+        entry.nik = digits;
+        seenCore.add('nik');
+      } else if (!entry.nomor_wa) {
+        const ph = normalizeWaPhone(rawVal);
+        if (ph) entry.nomor_wa = ph;
+      }
+    } else if (
+      normKey === 'tanggal lahir' ||
+      normKey === 'tgl lahir' ||
+      normKey === 'ttl' ||
+      normKey === 'tempat/tanggal lahir' ||
+      normKey === 'tempat/tgl lahir' ||
+      normKey === 'lahir' ||
+      normKey === 'ultah' ||
+      normKey === 'ulang tahun'
+    ) {
+      if (seenCore.has('dob')) return null;
+      seenCore.add('dob');
+      const parsedDate = parseFlexibleBirthFromTtl(rawVal);
+      if (parsedDate) entry.tanggal_lahir = parsedDate;
+    } else if (normKey === 'umur' || normKey === 'usia') {
+      const num = Number(rawVal.replace(/[^\d]/g, ''));
+      if (Number.isFinite(num) && num >= 0 && num <= 150) entry.umur = num;
+    } else if (normKey === 'alamat' || normKey === 'domisili' || normKey === 'jalan') {
+      addrParts.street = rawVal;
+    } else if (normKey === 'rt') {
+      addrParts.rt = rawVal;
+    } else if (normKey === 'rw') {
+      addrParts.rw = rawVal;
+    } else if (normKey === 'rt/rw' || normKey === 'rt rw') {
+      addrParts.rtrw = rawVal;
+    } else if (normKey === 'kelurahan' || normKey === 'desa' || normKey === 'kel/desa' || normKey === 'kel') {
+      addrParts.kel = rawVal;
+    } else if (normKey === 'kecamatan' || normKey === 'kec') {
+      addrParts.kec = rawVal;
+    } else if (normKey === 'kab/kota' || normKey === 'kabupaten/kota' || normKey === 'kabupaten' || normKey === 'kota' || normKey === 'kab') {
+      addrParts.city = rawVal;
+    } else if (normKey === 'provinsi' || normKey === 'propinsi') {
+      addrParts.prov = rawVal;
+    } else if (normKey === 'kode pos' || normKey === 'kodepos') {
+      addrParts.zip = rawVal;
+    } else if (
+      normKey === 'no hp' ||
+      normKey === 'nomor hp' ||
+      normKey === 'no wa' ||
+      normKey === 'nomor wa' ||
+      normKey === 'wa' ||
+      normKey === 'hp' ||
+      normKey === 'telp' ||
+      normKey === 'telepon' ||
+      normKey === 'no telp' ||
+      normKey === 'nomor' ||
+      normKey === 'msisdn'
+    ) {
+      const ph = normalizeWaPhone(rawVal);
+      if (ph) entry.nomor_wa = ph;
+    } else if (normKey === 'relasi' || normKey === 'hubungan') {
+      entry.relasi = rawVal;
+    } else if (normKey === 'catatan' || normKey === 'keterangan') {
+      entry.isi_catatan = rawVal;
+    }
+    // Metadata lines like Permintaan, Waktu, Tanggal, Jenis Kelamin, Agama, Pekerjaan are cleanly ignored
+  }
+
+  const fullAddr = assembleFullAddress(addrParts);
+  if (fullAddr) {
+    entry.alamat = fullAddr;
+  }
+
+  const hasAnyDetail = Boolean(
+    entry.nik ||
+      entry.tanggal_lahir ||
+      entry.umur !== undefined ||
+      entry.alamat ||
+      entry.nomor_wa ||
+      entry.relasi ||
+      entry.isi_catatan
+  );
+  if (!(entry.target_kontak || entry.nama_lengkap) || !hasAnyDetail) return null;
+  entry.kata_kunci = entry.nomor_wa || entry.target_kontak || entry.nama_lengkap || '';
+  return entry;
+}
+
 function parseSingleContactBlock(blockText = '') {
   const cleaned = String(blockText || '')
     .trim()
     .replace(/^(?:\d{1,2}[.)]\s+|[-•*]\s+)/, '')
     .trim();
   if (!cleaned) return null;
+
+  // Try structured multi-line key-value biodata form first (supports dotted leaders & RT/RW/Kel/Kec/Kab/Prov!)
+  if (cleaned.includes('\n')) {
+    const kvLines = cleaned
+      .split(/\r?\n/)
+      .filter((l) => /^(?:[-•*]|\d{1,2}[.)])?\s*[a-zA-Z][a-zA-Z0-9\s/&().-]{1,32}?\s*[.\s]*[:=]+\s*/.test(l.trim())).length;
+    if (kvLines >= 2) {
+      return parseKeyValueBiodataBlock(cleaned);
+    }
+  }
 
   // Allow simple "Nama 081234567890" single-line entry inside a multi-person list
   if (!cleaned.includes('\n')) {
@@ -845,9 +1051,12 @@ function parseSingleContactBlock(blockText = '') {
     } else if (rawKey === 'nama panggilan' || rawKey === 'panggilan' || rawKey === 'alias') {
       entry.target_kontak = val;
     } else if (rawKey === 'nik') {
-      if (seenCore.has('nik')) return null; // Duplicate NIK -> multiple people inside one block!
-      seenCore.add('nik');
-      entry.nik = val.replace(/\D/g, '') || val.replace(/[\s.:=|\-]+/g, '');
+      const nikDigits = val.replace(/\D/g, '');
+      if (nikDigits.length >= 4) {
+        if (seenCore.has('nik')) return null; // Duplicate NIK -> multiple people inside one block!
+        seenCore.add('nik');
+        entry.nik = nikDigits;
+      }
     } else if (
       rawKey === 'ttl' ||
       rawKey.includes('lahir') ||
@@ -899,13 +1108,32 @@ function parseMultiOrSingleContactFastPath(clean) {
   const profileSaveLead = clean.match(
     /^(?:tolong\s+)?(?:simpan(?:in|kan)?|catat|tambah(?:kan)?|save|update|ubah|edit|masukin|masukkan)\s+(?:(?:semua|daftar|list|beberapa)\s+)?(?:data\s+diri|biodata|profil(?:\s+kontak)?|kontak)(?:\s+(?:berikut|ini|di\s+bawah(?:\s+ini)?|beberapa\s+orang|keluarga|teman))?\s*[:\-]?\s*([\s\S]+)$/i
   );
-  if (!profileSaveLead) return null;
 
-  const rawBody = profileSaveLead[1].trim();
+  let rawBody = '';
+  let fromImplicitBiodataForm = false;
+  if (profileSaveLead) {
+    rawBody = profileSaveLead[1].trim();
+  } else if (
+    clean.includes('\n') &&
+    !clean.includes('?') &&
+    !/^(?:hapus|delete|del|batal|cek|cari|lihat|rekap|ubah\s+jadwal|kirim)\b/i.test(clean) &&
+    /(?:^|\n)\s*(?:[-•*]|\d{1,2}[.)])?\s*(?:nama(?:\s+lengkap)?)\s*[.\s]*[:=]+\s*\S/i.test(clean) &&
+    /(?:^|\n)\s*(?:[-•*]|\d{1,2}[.)])?\s*(?:nik|pencarian|tanggal\s+lahir|tgl\s+lahir|ttl|alamat|domisili|kelurahan|kecamatan|kab\s*\/?\s*kota|provinsi|no\.?\s*hp|no\.?\s*wa)\s*[.\s]*[:=]+\s*\S/i.test(
+      clean
+    )
+  ) {
+    rawBody = clean;
+    fromImplicitBiodataForm = true;
+  }
+
   if (!rawBody) return null;
 
   const blankSplit = rawBody
     .split(/\n\s*(?:[-=_*]{3,}\s*)?\n+/)
+    .map((b) => b.trim())
+    .filter(Boolean);
+  const permintaanSplit = rawBody
+    .split(/(?=(?:^|\n)\s*permintaan[\s.:=]*[:=])/i)
     .map((b) => b.trim())
     .filter(Boolean);
   const numberedSplit = rawBody
@@ -921,13 +1149,25 @@ function parseMultiOrSingleContactFastPath(clean) {
     .map((b) => b.trim())
     .filter(Boolean);
 
-  const nikCount = (rawBody.match(/\bnik\b/gi) || []).length;
+  const nikCount = (rawBody.match(/(?:^|[,;\n|]|\s+)\bnik\b/gi) || []).length;
   const nameLabelCount = (rawBody.match(/(?:^|[,;\n|]|\s+)\b(?:nama\s+lengkap|nama[\s.:=]*[:=])/gi) || []).length;
-  const numberedMarkers = (rawBody.match(/(?:^|\n)\s*\d{1,2}[.)]\s+/g) || []).length;
+  const numberedNonPhoneMarkers = rawBody
+    .split(/\r?\n/)
+    .filter((ln) => /^\s*\d{1,2}[.)]\s+/.test(ln) && !/^\s*\d{1,2}[.)]\s*(?:\+?62|0)8\d/.test(ln)).length;
   const looksMultiPerson =
-    blankSplit.length >= 2 || numberedMarkers >= 2 || nikCount >= 2 || nameLabelCount >= 2;
+    permintaanSplit.length >= 2 ||
+    nameLabelCount >= 2 ||
+    nikCount >= 2 ||
+    numberedNonPhoneMarkers >= 2 ||
+    (blankSplit.length >= 2 && !fromImplicitBiodataForm);
 
-  const candidateGroups = [blankSplit, numberedSplit, nameStartSplit, lineSplit].filter((g) => g.length >= 2);
+  const candidateGroups = [
+    permintaanSplit,
+    blankSplit,
+    numberedSplit,
+    ...(nameLabelCount >= 2 ? [nameStartSplit] : []),
+    lineSplit,
+  ].filter((g) => g.length >= 2);
   for (const group of candidateGroups) {
     if (group.length > 30) continue;
     const parsed = [];
@@ -959,7 +1199,7 @@ function parseMultiOrSingleContactFastPath(clean) {
     return null;
   }
 
-  const single = parseSingleContactBlock(rawBody);
+  const single = fromImplicitBiodataForm ? parseKeyValueBiodataBlock(rawBody) : parseSingleContactBlock(rawBody);
   if (!single) return null;
   return {
     intent: 'SIMPAN_KONTAK',
@@ -3104,7 +3344,8 @@ ATURAN KLASIFIKASI INTENT:
     - Isi payload.target_kontak (nama kontak misal "pacar" atau nomor WA), payload.isi_catatan (isi pesan singkat & bersih untuk penerima, misal "Sterilin soflens"), payload.mode_jadwal ("SEKARANG", "SEKALI", "HARIAN", atau "MINGGUAN"), payload.jam (HH:MM), payload.tanggal (YYYY-MM-DD jika SEKALI), payload.hari (jika MINGGUAN), payload.ulang_sampai_ok (false untuk kirim foto/pesan/pengingat biasa 1x, true untuk alarm sampai dibalas ok), payload.interval_menit (default 10), payload.max_repeats (default 20).
 14C. STOP_ALARM_ORANG: Pengguna menyuruh menghentikan alarm yang sedang berjalan ke nomor lain ("stop alarm ke pacar", "matikan pengingat ke 08123456789"). Isi payload.target_kontak (atau "SEMUA").
 14D. SIMPAN_KONTAK: Pengguna menyimpan atau memperbarui data diri / profil kontak (termasuk foto profil jika melampirkan foto, NIK, nama lengkap, panggilan/alias, tanggal lahir, umur, alamat, nomor WA, relasi, catatan). Contoh: "simpan kontak pacar 08123456789", "simpan data diri Rina Putri, NIK 3201012345670001, lahir 14 Mei 2003, alamat Bandung", "update alamat Budi jadi Jl. Sudirman No 5", atau mengirim foto/teks daftar biodata/Kartu Keluarga (KK)/KTP.
-    - SANITASI NILAI (WAJIB): Jangan PERNAH memasukkan tanda pemisah form/KTP/OCR (seperti ":", ".:", "-", "=", titik-titik, bullet, atau nomor urut "1.") maupun nama label ("Nama:", "NIK:") ke dalam nilai JSON! Contoh: "Nama . : KOMARIAH" -> nama_lengkap: "KOMARIAH"; "NIK : 1673075412340001" -> nik: "1673075412340001" (HANYA angka digit murni tanpa titik dua/spasi!).
+    - SANITASI NILAI (WAJIB): Jangan PERNAH memasukkan tanda pemisah form/KTP/OCR (seperti ":", ".:", "......:", "-", "=", titik-titik, bullet, atau nomor urut "1.") maupun nama label ("Nama:", "NIK:") ke dalam nilai JSON! Contoh: "Nama Lengkap.: KOMARIAH" -> nama_lengkap: "KOMARIAH"; "NIK : 1673075412340001" atau "Pencarian....: 1673075412340001" -> nik: "1673075412340001" (HANYA angka digit murni tanpa titik dua/spasi!).
+    - ALAMAT LENGKAP (WAJIB): Jika input memiliki rincian alamat terpisah (Alamat, RT, RW, Kelurahan/Desa, Kecamatan, Kab/Kota, Provinsi — termasuk yang memakai titik-titik seperti "Alamat.......:"), WAJIB gabungkan semuanya menjadi satu string rapi di field alamat (contoh: "JL. MERDEKA, RT 2/RW 0, Kel. TANAH PERIUK, Kec. LUBUKLINGGAU, KOTA LUBUKLINGGAU, SUMATERA SELATAN"). JANGAN PERNAH mengosongkan field alamat jika informasi alamat tersedia!
     - MULTI-ORANG (WAJIB): Jika teks, foto (misal Kartu Keluarga / KK, daftar anggota, tabel biodata), atau PDF memuat LEBIH DARI SATU orang, WAJIB ekstrak SEMUA orang ke array payload.contacts: [{ target_kontak, nama_lengkap, nik, tanggal_lahir (YYYY-MM-DD), umur, alamat, nomor_wa, relasi, isi_catatan }] tanpa ada satu orang pun yang terlewat! Jika ada alamat bersama (misal alamat keluarga pada Kartu Keluarga), salin alamat tersebut ke setiap anggota di payload.contacts.
     - Untuk 1 orang saja: isi payload.target_kontak (nama panggilan/alias), payload.nama_lengkap, payload.nik, payload.tanggal_lahir (YYYY-MM-DD — otomatis masuk Momen Spesial "Ulang Tahun <Nama>"), payload.umur (integer jika tanpa tanggal lahir), payload.alamat, payload.nomor_wa (opsional), payload.relasi, payload.isi_catatan (catatan tambahan), dan payload.kata_kunci.
 14D2. CARI_KONTAK: Pengguna ingin melihat daftar kontak atau mencari data diri kontak (NIK, nama lengkap, tanggal lahir, umur, alamat, nomor WA, foto profil). Contoh: "cek kontak", "daftar kontak", "cek kontak Rina", "NIK nya Budi berapa?", "alamat Rina di mana?", "data diri pacar".

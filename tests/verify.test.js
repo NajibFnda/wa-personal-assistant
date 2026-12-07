@@ -3771,6 +3771,49 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     assert.equal(cleanedRes.contact.relasi, 'Keluarga');
     contactRepo.remove(dirtyRowId);
 
+    // 10. Dotted-leader lookup biodata form WITHOUT "simpan data diri" prefix (Alamat.......: + RT/RW/Kel/Kec/Kab/Prov + Pencarian NIK + Penemuan HP)
+    const dottedLookupForm = [
+      'Permintaan...: NIK KE NO HP',
+      'Waktu........: 17:59 WIB',
+      'Tanggal......: 07-12-2026',
+      'Pencarian....: 1673075412030001',
+      'Nama Lengkap.: DESTY CANDRIATI',
+      'Tanggal Lahir: 14 Desember 2003',
+      'Umur.........: 22 TAHUN',
+      'Jenis Kelamin: PEREMPUAN',
+      'Alamat.......: JL. PAHLAWAN NO. 12',
+      'RT...........: 2',
+      'RW...........: 0',
+      'Kelurahan....: TANAH PERIUK',
+      'Kecamatan....: LUBUKLINGGAU SELATAN II',
+      'Kab / Kota...: KOTA LUBUKLINGGAU',
+      'Provinsi.....: SUMATERA SELATAN',
+      'Penemuan.....: 1 Nomor',
+      '1. 081234560099',
+    ].join('\n');
+
+    const parsedDotted = tryLocalFastIntent({ text: dottedLookupForm, hasMedia: false, now });
+    assert.equal(parsedDotted?.intent, 'SIMPAN_KONTAK');
+    assert.equal(parsedDotted?.payload?.nama_lengkap, 'DESTY CANDRIATI');
+    assert.equal(parsedDotted?.payload?.nik, '1673075412030001');
+    assert.equal(parsedDotted?.payload?.tanggal_lahir, '2003-12-14');
+    assert.equal(parsedDotted?.payload?.nomor_wa, '6281234560099');
+    assert.equal(
+      parsedDotted?.payload?.alamat,
+      'JL. PAHLAWAN NO. 12, RT 2/RW 0, Kel. TANAH PERIUK, Kec. LUBUKLINGGAU SELATAN II, KOTA LUBUKLINGGAU, SUMATERA SELATAN'
+    );
+
+    const execDotted = await executeIntent({ result: parsedDotted, rawText: dottedLookupForm, now });
+    assert.match(execDotted.text, /DESTY CANDRIATI/);
+    assert.match(execDotted.text, /JL\. PAHLAWAN NO\. 12, RT 2\/RW 0/);
+    const destyRow = contactRepo.findByNameOrNumber('1673075412030001', now);
+    assert.ok(destyRow);
+    assert.equal(
+      destyRow.alamat,
+      'JL. PAHLAWAN NO. 12, RT 2/RW 0, Kel. TANAH PERIUK, Kec. LUBUKLINGGAU SELATAN II, KOTA LUBUKLINGGAU, SUMATERA SELATAN'
+    );
+    contactRepo.remove(destyRow.id);
+
     // Cleanup contacts created in Test 23
     for (const c of [andi, sinta, bagas, citra, hendra, dewi, twinRes.contact]) {
       contactRepo.remove(c.id);
