@@ -1335,7 +1335,7 @@ function enrichWishlistRow(row, settings, nowDate = new Date()) {
 }
 
 export const wishlistRepo = {
-  list({ tipe } = {}) {
+  list({ tipe } = {}, nowDate = new Date()) {
     const rows =
       tipe && ['WISHLIST', 'MOMEN'].includes(String(tipe).toUpperCase())
         ? db
@@ -1346,7 +1346,28 @@ export const wishlistRepo = {
             .all();
 
     const settings = settingsRepo.getNotificationSettings();
-    return rows.map((row) => enrichWishlistRow(row, settings));
+    const enriched = rows.map((row) => enrichWishlistRow(row, settings, nowDate));
+
+    // Sort MOMEN by closest upcoming date first (days_until ASC: H-0, H-1, H-7..., past/null & done at bottom)
+    enriched.sort((a, b) => {
+      if (a.tipe !== b.tipe) return a.tipe.localeCompare(b.tipe);
+      const aDone = Number(a.terpenuhi) ? 1 : 0;
+      const bDone = Number(b.terpenuhi) ? 1 : 0;
+      if (aDone !== bDone) return aDone - bDone;
+
+      if (a.tipe === 'MOMEN') {
+        const aDays =
+          typeof a.days_until === 'number' && Number.isFinite(a.days_until) ? a.days_until : Number.POSITIVE_INFINITY;
+        const bDays =
+          typeof b.days_until === 'number' && Number.isFinite(b.days_until) ? b.days_until : Number.POSITIVE_INFINITY;
+        if (aDays !== bDays) return aDays - bDays;
+        const titleCmp = String(a.judul || '').localeCompare(String(b.judul || ''), 'id');
+        if (titleCmp !== 0) return titleCmp;
+      }
+      return b.id - a.id;
+    });
+
+    return enriched;
   },
 
   getById(id) {

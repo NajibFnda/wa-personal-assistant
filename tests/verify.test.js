@@ -3873,6 +3873,20 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     assert.equal(shiftedBatch[1].nik, '1673076512760002', 'Sri Yanah recovers her exact NIK');
     assert.equal(shiftedBatch[2].nik, '1673075811160001', 'Nabila recovers her exact NIK');
 
+    // 14. Special Moments (MOMEN) are automatically sorted by closest upcoming date (days_until ASC: H-0 -> H-7 -> H-23 -> far -> past SEKALI)
+    const mFar = wishlistRepo.create({ tipe: 'MOMEN', judul: 'Ultah Jauh', tanggal: '2000-11-01', ulang: 'TAHUNAN' });
+    const mToday = wishlistRepo.create({ tipe: 'MOMEN', judul: 'Ultah Hari Ini', tanggal: '2000-12-07', ulang: 'TAHUNAN' });
+    const mSoon = wishlistRepo.create({ tipe: 'MOMEN', judul: 'Ultah H-7', tanggal: '2003-12-14', ulang: 'TAHUNAN' });
+    const mPastOnce = wishlistRepo.create({ tipe: 'MOMEN', judul: 'Acara Sekali Lewat', tanggal: '2026-01-01', ulang: 'SEKALI' });
+    const sortedMoments = wishlistRepo
+      .list({ tipe: 'MOMEN' }, now)
+      .filter((m) => [mFar.id, mToday.id, mSoon.id, mPastOnce.id].includes(m.id));
+    assert.deepEqual(
+      sortedMoments.map((m) => m.judul),
+      ['Ultah Hari Ini', 'Ultah H-7', 'Ultah Jauh', 'Acara Sekali Lewat']
+    );
+    for (const m of [mFar, mToday, mSoon, mPastOnce]) wishlistRepo.remove(m.id);
+
     // Cleanup contacts created in Test 23
     for (const c of [andi, sinta, bagas, citra, hendra, dewi, twinRes.contact]) {
       contactRepo.remove(c.id);
