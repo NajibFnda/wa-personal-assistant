@@ -3376,20 +3376,20 @@ function renderPengeluaran(data) {
       const isIncome = (e.tipe || 'PENGELUARAN') === 'PEMASUKAN';
       return `
     <tr>
-      <td class="mono text-xs">${escapeHtml(e.tanggal)}</td>
-      <td>
+      <td class="fin-col-date mono text-xs">${escapeHtml(e.tanggal)}</td>
+      <td class="fin-col-item">
         <div class="fin-item-cell">
-          <span class="fin-dir-badge ${isIncome ? 'is-income' : 'is-expense'}" title="${isIncome ? 'Pemasukan' : 'Pengeluaran'}">
+          <span class="fin-dir-badge ${isIncome ? 'is-income' : 'is-expense'}" title="${isIncome ? 'Pemasukan' : 'Pengeluaran'}" aria-hidden="true">
             <i data-lucide="${isIncome ? 'arrow-down-left' : 'arrow-up-right'}" class="icon-13"></i>
           </span>
-          <strong>${escapeHtml(e.item)}</strong>
+          <strong class="fin-item-name">${escapeHtml(e.item)}</strong>
         </div>
       </td>
-      <td><span class="pill ${isIncome ? 'pill-green' : 'pill-muted'}">${escapeHtml(e.kategori)}</span></td>
-      <td class="text-right mono fw-600 ${isIncome ? 'amount-income' : 'amount-expense'}">${isIncome ? '+' : '-'}${formatRupiah(e.nominal)}</td>
-      <td class="text-right">
-        <button class="btn btn-danger-ghost btn-sm" type="button" data-del-exp="${e.id}">
-          <i data-lucide="trash-2" class="icon-14"></i>
+      <td class="fin-col-cat"><span class="pill ${isIncome ? 'pill-green' : 'pill-muted'}">${escapeHtml(e.kategori)}</span></td>
+      <td class="fin-col-amt text-right mono fw-600 ${isIncome ? 'amount-income' : 'amount-expense'}">${isIncome ? '+' : '-'}${formatRupiah(e.nominal)}</td>
+      <td class="fin-col-act text-right">
+        <button class="btn btn-danger-ghost btn-sm fin-del-btn" type="button" data-del-exp="${e.id}" aria-label="Hapus transaksi ${escapeHtml(e.item)}">
+          <i data-lucide="trash-2" class="icon-14" aria-hidden="true"></i>
           <span>Hapus</span>
         </button>
       </td>
