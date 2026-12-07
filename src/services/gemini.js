@@ -10,17 +10,20 @@ import {
   normalizeCategory,
   normalizeIncomeCategory,
   normalizeWaPhone,
+  pengeluaranRepo,
 } from '../config/db.js';
 import { userRepo } from '../config/masterDb.js';
 import { getCurrentUserId } from '../config/userContext.js';
 import {
   HARI_ID,
   addMinutesWib,
+  formatRupiah,
   getWibParts,
   normalizeDateStr,
   normalizeHari,
   normalizeJam,
   parseFlexibleBirthDate,
+  parseIndonesianNominal,
   shiftDateStr,
 } from '../utils/time.js';
 
@@ -324,6 +327,439 @@ function extractBudgetFromText(str) {
   return val >= 5000 ? val : null;
 }
 
+const PROTEST_WHY_PREFIX_RE =
+  /^(?:(?:loh|lho|lah|eh|hah|wah|aduh|waduh|astaga|masa|masak)\s+)*(?:ko|kok|kenapa|knp|napa|mengapa|ngapa)\b/i;
+
+function isDirectFinanceClassificationProtest(clean) {
+  if (!clean || clean.length > 95) return false;
+  if (!PROTEST_WHY_PREFIX_RE.test(clean)) return false;
+  if (!/\b(pengeluaran|pemasukan|keluar|masuk|catat|dicatat|tercatat|salah|keliru|bukan|minus|plus|berkurang)\b/i.test(clean)) {
+    return false;
+  }
+  // Do not hijack actual summary / spending-habit questions
+  if (/\b(berapa|rekap|total|rincian|daftar|list|cek|lih?at|boros|gede|besar|banyak|habis|tinggi|naik|turun)\b/i.test(clean)) {
+    return false;
+  }
+  return true;
+}
+
+function buildFinanceProtestReply(clean = '') {
+  let latest = null;
+  try {
+    latest = pengeluaranRepo.getLatest();
+  } catch {
+    latest = null;
+  }
+
+  const protestedExpense = /\b(pengeluaran|keluar|minus|berkurang|bukan\s+pemasukan)\b/i.test(clean);
+  const protestedIncome = /\b(pemasukan|income|masuk|plus|bukan\s+pengeluaran)\b/i.test(clean) && !protestedExpense;
+
+  if (latest) {
+    const isInc = latest.tipe === 'PEMASUKAN';
+    const tipeLabel = isInc ? 'Pemasukan' : 'Pengeluaran';
+    const sign = isInc ? '+' : '-';
+    const flipCmd = isInc ? 'pengeluaran' : 'pemasukan';
+    const flipLabel = isInc ? 'Pengeluaran' : 'Pemasukan';
+
+    if ((protestedExpense && isInc) || (protestedIncome && !isInc)) {
+      return (
+        `Tenang, transaksi terakhirmu tercatat sebagai *${tipeLabel}* kok:\n` +
+        `• *${latest.item}* — *${sign}${formatRupiah(latest.nominal)}* _(${latest.kategori}, ${latest.tanggal})_\n\n` +
+        `Kalau mau diubah atau dibatalkan, ketik *"harusnya ${flipCmd}"*, \`/ut ${flipCmd}\`, atau *"hapus transaksi terakhir"* (\`/ht\`).`
+      );
+    }
+
+    return (
+      `Maaf ya kalau tadi salah catat! 🙏\n` +
+      `Transaksi terakhirmu tercatat sebagai *${tipeLabel}*:\n` +
+      `• *${latest.item}* — *${sign}${formatRupiah(latest.nominal)}* _(${latest.kategori}, ${latest.tanggal})_\n\n` +
+      `Kalau harusnya *${flipLabel}*, cukup balas:\n` +
+      `• *"harusnya ${flipCmd}"* atau \`/ut ${flipCmd}\`\n` +
+      `• Atau ketik *"hapus transaksi terakhir"* / \`/ht\` untuk membatalkannya.\n\n` +
+      `_(Tips: sekarang \`+50k\` otomatis dicatat sebagai Pemasukan dan \`-50k\` sebagai Pengeluaran.)_`
+    );
+  }
+
+  return (
+    'Maaf ya kalau tadi sempat salah tangkap! 🙏\n' +
+    'Kalau ada transaksi yang keliru, kamu bisa balas *"harusnya pemasukan"*, *"harusnya pengeluaran"*, atau *"hapus transaksi terakhir"* (`/ut` / `/ht`).\n' +
+    '_(Tips: format `+50k` otomatis dicatat sebagai Pemasukan dan `-50k` sebagai Pengeluaran.)_'
+  );
+}
+
+function parseFinanceTypeToken(str) {
+  const s = String(str || '').trim().toLowerCase();
+  if (/^(?:pemasukan|income|masuk|(?:uang|duit)\s+masuk)$/.test(s)) return 'PEMASUKAN';
+  if (/^(?:pengeluaran|expense|keluar|(?:uang|duit)\s+keluar)$/.test(s)) return 'PENGELUARAN';
+  return null;
+}
+
+function stripFinanceFillerTail(str) {
+  return String(str || '')
+    .trim()
+    .replace(/[.!]+$/, '')
+    .replace(/\s+(?:dong|ya|yah|aja|saja|nih|sih|pls|please|deh|kok)$/i, '')
+    .trim();
+}
+
+function parseFinanceEditValueTail(rawVal, { forceName = false, forceNominal = false } = {}) {
+  const val = stripFinanceFillerTail(rawVal).replace(/^["“'‘]+|["”'’]+$/g, '').trim();
+  if (!val) return null;
+
+  if (forceName) {
+    return { nama_baru: val.charAt(0).toUpperCase() + val.slice(1) };
+  }
+
+  const nomOnly = val.match(/^[+-]?\s*(?:(rp\.?)\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i);
+  if (nomOnly) {
+    const nominal = parseIndonesianNominal(nomOnly[2], nomOnly[3]);
+    if (nominal >= 100 && nominal <= 1_000_000_000) {
+      return { nominal };
+    }
+    return null;
+  }
+  if (forceNominal) return null;
+
+  const pureType = parseFinanceTypeToken(val);
+  if (pureType) {
+    return { tipe_keuangan: pureType };
+  }
+
+  // Type + rest (e.g. "pemasukan 75k", "pemasukan uang saku", "pemasukan uang saku 75k", "pemasukan 75k uang saku")
+  const typeLead = val.match(/^(pemasukan|income|(?:uang|duit)\s+masuk|pengeluaran|expense|(?:uang|duit)\s+keluar)\s+(.+)$/i);
+  if (typeLead) {
+    const tipe_keuangan = parseFinanceTypeToken(typeLead[1]);
+    const tail = typeLead[2].trim();
+    const tailNomOnly = tail.match(/^[+-]?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i);
+    if (tailNomOnly) {
+      const nominal = parseIndonesianNominal(tailNomOnly[1], tailNomOnly[2]);
+      if (nominal >= 100 && nominal <= 1_000_000_000) return { tipe_keuangan, nominal };
+    }
+    const tailNomFirst = tail.match(
+      /^[+-]?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?\s+(?:dari\s+|untuk\s+|buat\s+)?([a-zA-Z0-9\s&()\-/]{2,45})$/i
+    );
+    if (tailNomFirst) {
+      const nominal = parseIndonesianNominal(tailNomFirst[1], tailNomFirst[2]);
+      const name = tailNomFirst[3].trim();
+      if (nominal >= 100 && nominal <= 1_000_000_000 && name) {
+        return { tipe_keuangan, nominal, nama_baru: name.charAt(0).toUpperCase() + name.slice(1) };
+      }
+    }
+    const tailLabelFirst = tail.match(
+      /^([a-zA-Z0-9\s&()\-/]{2,45}?)\s+[+-]?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i
+    );
+    if (tailLabelFirst) {
+      const nominal = parseIndonesianNominal(tailLabelFirst[2], tailLabelFirst[3]);
+      const name = tailLabelFirst[1].trim();
+      if (nominal >= 100 && nominal <= 1_000_000_000 && name) {
+        return { tipe_keuangan, nominal, nama_baru: name.charAt(0).toUpperCase() + name.slice(1) };
+      }
+    }
+    if (/^[a-zA-Z0-9\s&()\-/]{2,45}$/.test(tail)) {
+      return { tipe_keuangan, nama_baru: tail.charAt(0).toUpperCase() + tail.slice(1) };
+    }
+  }
+
+  // Label + nominal (e.g. "kopi 25k") or nominal + label ("25k kopi")
+  const nomFirst = val.match(
+    /^[+-]?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?\s+([a-zA-Z0-9\s&()\-/]{2,45})$/i
+  );
+  if (nomFirst) {
+    const nominal = parseIndonesianNominal(nomFirst[1], nomFirst[2]);
+    const name = nomFirst[3].trim();
+    if (nominal >= 100 && nominal <= 1_000_000_000 && name) {
+      return { nominal, nama_baru: name.charAt(0).toUpperCase() + name.slice(1) };
+    }
+  }
+  const labelFirst = val.match(
+    /^([a-zA-Z0-9\s&()\-/]{2,45}?)\s+[+-]?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i
+  );
+  if (labelFirst) {
+    const nominal = parseIndonesianNominal(labelFirst[2], labelFirst[3]);
+    const name = labelFirst[1].trim();
+    if (nominal >= 100 && nominal <= 1_000_000_000 && name) {
+      return { nominal, nama_baru: name.charAt(0).toUpperCase() + name.slice(1) };
+    }
+  }
+
+  return null;
+}
+
+function parseFinanceEditFastPath(clean) {
+  if (!clean || clean.includes('?')) return null;
+  if (/\b(jadwal|alarm|pengingat|reminder|presensi|tugas|deadline|vault|kontak|memori|wishlist|momen|habit|fokus|pomodoro)\b/i.test(clean)) {
+    return null;
+  }
+
+  const trimmed = stripFinanceFillerTail(clean);
+
+  // Pattern A: Conversational type-flip correction ("harusnya pemasukan", "itu pemasukan", "bukan pengeluaran tapi pemasukan", "ubah jadi pemasukan")
+  const convA1 = trimmed.match(
+    /^(?:(?:salah|keliru|eh|loh|lho|aduh|maaf)\s*[,!]?\s*)*(?:bukan\s+(?:pengeluaran|pemasukan)\s*(?:[,!]\s*)?(?:(?:tapi|tp|melainkan)\s+)?)?(?:(?:se)?harusnya|harus\s+nya|maksud(?:nya|ku)|mksd(?:nya|ku)|itu|yang\s+(?:barusan|tadi|terakhir)|tadi\s+itu|barusan\s+itu|(?:tolong\s+)?(?:ubah|rubah|ganti|edit|koreksi|revisi|pindah(?:in|kan)?)\s+(?:jadi|menjadi|ke))\s+(.+)$/i
+  );
+  const convA2 =
+    !convA1 &&
+    trimmed.match(
+      /^(?:(?:salah|keliru|eh|loh|lho|aduh|maaf)\s*[,!]?\s*)*bukan\s+(?:pengeluaran|pemasukan)\s*(?:[,!]?\s*(?:tapi|tp|melainkan)\s+|,\s*)(.+)$/i
+    );
+  const convMatch = convA1 || convA2;
+  if (convMatch) {
+    const parsed = parseFinanceEditValueTail(convMatch[1]);
+    if (parsed && parsed.tipe_keuangan) {
+      return {
+        intent: 'UBAH_KEUANGAN',
+        reply_message: 'Siap, transaksi langsung dikoreksi!',
+        payload: {
+          kata_kunci: 'terakhir',
+          ...parsed,
+        },
+      };
+    }
+  }
+
+  // Pattern B: Explicit target + change ("ubah transaksi terakhir jadi 75k", "ubah pengeluaran kopi jadi 25k", "ganti nama transaksi terakhir jadi uang saku")
+  const explicitMatch = trimmed.match(
+    /^(?:tolong\s+)?(?:ubah(?:in|kan)?|rubah(?:in|kan)?|ganti(?:in|kan)?|edit|koreksi|revisi|rename)\s+(?:(nama|judul|item|nominal|jumlah|harga|tipe|jenis)\s+)?(?:catatan\s+)?(transaksi|keuangan|pengeluaran|pemasukan|nominal)(?:\s+(?:yang\s+)?(.+?))?\s+(?:menjadi|jadi|ke|->|=>)\s+(.+)$/i
+  );
+  if (explicitMatch) {
+    const fieldHint = (explicitMatch[1] || '').toLowerCase();
+    const noun = (explicitMatch[2] || '').toLowerCase();
+    const rawTarget = (explicitMatch[3] || '').trim();
+    const rawVal = (explicitMatch[4] || '').trim();
+
+    const forceName = /^(?:nama|judul|item)$/.test(fieldHint) || /^rename\b/i.test(trimmed);
+    const forceNominal = /^(?:nominal|jumlah|harga)$/.test(fieldHint) || noun === 'nominal';
+    const parsed = parseFinanceEditValueTail(rawVal, { forceName, forceNominal });
+    if (parsed) {
+      const targetQuery = !rawTarget || /^(?:terakhir|barusan|tadi|terbaru|ini|itu)$/i.test(rawTarget) ? 'terakhir' : rawTarget;
+      const filterTipe =
+        noun === 'pengeluaran' ? 'PENGELUARAN' : noun === 'pemasukan' ? 'PEMASUKAN' : undefined;
+      return {
+        intent: 'UBAH_KEUANGAN',
+        reply_message: 'Siap, transaksi langsung diperbarui!',
+        payload: {
+          kata_kunci: targetQuery,
+          ...(filterTipe ? { filter_tipe: filterTipe } : {}),
+          ...parsed,
+        },
+      };
+    }
+  }
+
+  return null;
+}
+
+function parseFinanceDeleteFastPath(clean) {
+  if (!clean || clean.includes('?')) return null;
+  if (/\b(jadwal|alarm|pengingat|reminder|presensi|tugas|deadline|vault|kontak|memori|wishlist|momen|habit|fokus|pomodoro)\b/i.test(clean)) {
+    return null;
+  }
+
+  const trimmed = stripFinanceFillerTail(clean);
+
+  const undoMatch = trimmed.match(
+    /^(?:tolong\s+)?undo\s+(pengeluaran|pemasukan|transaksi|catatan(?:\s+keuangan)?|keuangan)(?:\s+(?:yang\s+)?(.+))?$/i
+  );
+  const delMatch =
+    !undoMatch &&
+    trimmed.match(
+      /^(?:tolong\s+)?(?:hapus(?:kan|in)?|delete|del|batal(?:kan|in)?|cancel)\s+(?:catatan\s+)?(pengeluaran|pemasukan|transaksi|keuangan)(?:\s+(?:yang\s+)?(.+))?$/i
+    );
+
+  const m = undoMatch || delMatch;
+  if (!m) return null;
+
+  const noun = (m[1] || '').toLowerCase();
+  const rawQuery = stripFinanceFillerTail(m[2] || '');
+  const filterTipe = noun === 'pengeluaran' ? 'PENGELUARAN' : noun === 'pemasukan' ? 'PEMASUKAN' : undefined;
+  const kataKunci =
+    !rawQuery || /^(?:terakhir|barusan|tadi|terbaru|ini|itu)$/i.test(rawQuery) ? 'terakhir' : rawQuery;
+
+  return {
+    intent: 'HAPUS_KEUANGAN',
+    reply_message: 'Siap, transaksi langsung dihapus!',
+    payload: {
+      kata_kunci: kataKunci,
+      ...(filterTipe ? { tipe_keuangan: filterTipe } : {}),
+    },
+  };
+}
+
+function parseSignedFinanceFastPath(clean, nowParts) {
+  if (!clean || clean.includes('?')) return null;
+  if (!/^[+-]/.test(clean)) return null;
+  // Never mistake international phone numbers (e.g. "+6281234567890") for income shorthand
+  if (/^\+62\d{6,}/.test(clean)) return null;
+  if (/\b(jam|pukul|besok|lusa|tugas|jadwal|alarm|ingetin|ingatkan|kontak|nik|lahir|alamat|vault|menit|detik|bab|halaman)\b/i.test(clean)) {
+    return null;
+  }
+
+  const segments = clean
+    .split(/[,;\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segments.length < 1 || segments.length > 10) return null;
+
+  const firstSign = segments[0][0];
+  if (firstSign !== '+' && firstSign !== '-') return null;
+  // Require all segments to use the same sign so mixed "+50k, -20k" is never silently misfiled
+  if (!segments.every((seg) => seg[0] === firstSign)) return null;
+
+  const isIncome = firstSign === '+';
+  const items = [];
+
+  for (const seg of segments) {
+    const body = seg.slice(1).trim();
+    if (!body) return null;
+    if (isIncome && /^62\d{6,}/.test(body)) return null;
+
+    let itemName = '';
+    let hasRp = false;
+    let numStr = '';
+    let unitStr = '';
+
+    // Pattern A: bare nominal ("+50k", "-50rb", "+50.000", "+Rp 50.000", "+50000")
+    const bareNum = body.match(/^(?:(rp\.?)\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i);
+    // Pattern B: nominal first then label ("+50k uang saku", "+50rb dari ortu", "-20k kopi")
+    const numFirst =
+      !bareNum &&
+      body.match(
+        /^(?:(rp\.?)\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?\s+(?:dari\s+|untuk\s+|buat\s+)?([a-zA-Z0-9\s&()\-/]{2,45})$/i
+      );
+    // Pattern C: label first then nominal ("+uang saku 50k", "-kopi 20k", "-makan siang 18.000")
+    const labelFirst =
+      !bareNum &&
+      !numFirst &&
+      body.match(
+        /^(?:(?:dari|beli|bayar|jajan)\s+)?([a-zA-Z0-9\s&()\-/]{2,45}?)\s+(?:(rp\.?)\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i
+      );
+
+    if (bareNum) {
+      itemName = isIncome ? 'Uang Masuk' : 'Pengeluaran';
+      hasRp = Boolean(bareNum[1]);
+      numStr = bareNum[2];
+      unitStr = bareNum[3] || '';
+    } else if (numFirst) {
+      hasRp = Boolean(numFirst[1]);
+      numStr = numFirst[2];
+      unitStr = numFirst[3] || '';
+      itemName = numFirst[4].trim();
+    } else if (labelFirst) {
+      itemName = labelFirst[1].trim();
+      hasRp = Boolean(labelFirst[2]);
+      numStr = labelFirst[3];
+      unitStr = labelFirst[4] || '';
+    } else {
+      return null;
+    }
+
+    const nominal = parseIndonesianNominal(numStr, unitStr);
+    const hasSep = /[.,]/.test(numStr);
+    const bareDigits = !hasRp && !unitStr && !hasSep;
+
+    if (!itemName || !Number.isFinite(nominal) || nominal <= 0 || nominal > 1_000_000_000) {
+      return null;
+    }
+    if (bareDigits) {
+      // Reject phone-length digit strings and non-currency numbers like "+1", "-5", "+100", "-2026"
+      if (numStr.length >= 10) return null;
+      if (nominal < 1000 || nominal % 100 !== 0) return null;
+    } else if (nominal < 100) {
+      return null;
+    }
+
+    items.push({
+      item: itemName.charAt(0).toUpperCase() + itemName.slice(1),
+      nominal,
+      kategori: isIncome ? normalizeIncomeCategory(itemName) : normalizeCategory(itemName),
+    });
+  }
+
+  if (!items.length) return null;
+  return {
+    intent: isIncome ? 'CATAT_PEMASUKAN' : 'CATAT_PENGELUARAN',
+    reply_message: isIncome ? 'Mantap, pemasukan langsung dicatat!' : 'Siap, pengeluaran langsung dicatat!',
+    payload: {
+      tanggal: nowParts.dateStr,
+      expenses: items,
+    },
+  };
+}
+
+/**
+ * Post-LLM safety guard to prevent finance misclassifications even when a message falls through to Groq/Gemini:
+ * 1. Why/protest questions ("ko pengeluaran?", "kok jadi pengeluaran?") must NEVER trigger REKAP/CATAT finance intents.
+ * 2. Leading "+<nominal>" must NEVER become CATAT_PENGELUARAN; leading "-<nominal>" must NEVER become CATAT_PEMASUKAN.
+ */
+export function applyFinanceSafetyGuard(result, rawText = '') {
+  if (!result || typeof result !== 'object') return result;
+  const clean = String(rawText || '').trim();
+  if (!clean) return result;
+
+  // 1. Block protest/why-question from turning into REKAP_PENGELUARAN or CATAT_*
+  const isWhyProtest =
+    PROTEST_WHY_PREFIX_RE.test(clean) &&
+    !/\b(berapa|rekap|total|rincian|daftar|list|cek|lih?at)\b/i.test(clean);
+  if (
+    isWhyProtest &&
+    ['REKAP_PENGELUARAN', 'CATAT_PENGELUARAN', 'CATAT_PEMASUKAN'].includes(result.intent)
+  ) {
+    return {
+      intent: 'OBROLAN_BIASA',
+      reply_message: buildFinanceProtestReply(clean),
+      payload: {},
+    };
+  }
+
+  // 2. Enforce explicit "+" sign -> CATAT_PEMASUKAN
+  if (
+    result.intent === 'CATAT_PENGELUARAN' &&
+    /^\+\s*(?:rp\.?\s*)?\d/i.test(clean) &&
+    !/^\+62\d{6,}/.test(clean)
+  ) {
+    const fixedExpenses = Array.isArray(result.payload?.expenses)
+      ? result.payload.expenses.map((e) => {
+          const item = /^pengeluaran$/i.test(String(e.item || '').trim()) ? 'Uang Masuk' : e.item;
+          return { ...e, item, kategori: normalizeIncomeCategory(item || e.kategori) };
+        })
+      : [];
+    return {
+      ...result,
+      intent: 'CATAT_PEMASUKAN',
+      reply_message: /pengeluaran/i.test(String(result.reply_message || ''))
+        ? 'Mantap, pemasukan langsung dicatat!'
+        : result.reply_message,
+      payload: {
+        ...(result.payload || {}),
+        expenses: fixedExpenses,
+      },
+    };
+  }
+
+  // 3. Enforce explicit "-" sign -> CATAT_PENGELUARAN
+  if (result.intent === 'CATAT_PEMASUKAN' && /^-\s*(?:rp\.?\s*)?\d/i.test(clean)) {
+    const fixedExpenses = Array.isArray(result.payload?.expenses)
+      ? result.payload.expenses.map((e) => {
+          const item = /^(?:uang\s+masuk|pemasukan)$/i.test(String(e.item || '').trim()) ? 'Pengeluaran' : e.item;
+          return { ...e, item, kategori: normalizeCategory(item || e.kategori) };
+        })
+      : [];
+    return {
+      ...result,
+      intent: 'CATAT_PENGELUARAN',
+      reply_message: /pemasukan/i.test(String(result.reply_message || ''))
+        ? 'Siap, pengeluaran langsung dicatat!'
+        : result.reply_message,
+      payload: {
+        ...(result.payload || {}),
+        expenses: fixedExpenses,
+      },
+    };
+  }
+
+  return result;
+}
+
 /**
  * 0ms Local Fast-Path Classifier for unambiguous commands.
  * Bypasses LLM network latency completely for common deterministic patterns.
@@ -506,9 +942,12 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
   // 1B. Rename Vault Item ("ubah nama di vault ini menjadi deca", "ganti nama kripto jadi tugas kripto", "rename jadi deca")
   const isNonVaultDomainEdit =
     !/\bvault\b/i.test(clean) &&
-    /^(?:tolong\s+)?(?:ubah|ganti|edit|rename)\s+(?:(?:nama|judul|pesan|jam|waktu|hari|tanggal|tgl|deadline|nominal)\s+)?(?:jadwal|alarm|pengingat|reminder|presensi|tugas|deadline|habit|memori|catatan|wishlist|momen|kontak|pengeluaran|pemasukan|budget)\b/i.test(
+    (/^(?:tolong\s+)?(?:ubah|ganti|edit|rename)\s+(?:(?:nama|judul|pesan|jam|waktu|hari|tanggal|tgl|deadline|nominal|jumlah|harga)\s+)?(?:jadwal|alarm|pengingat|reminder|presensi|tugas|deadline|habit|memori|catatan|wishlist|momen|kontak|pengeluaran|pemasukan|transaksi|keuangan|nominal|budget)\b/i.test(
       clean
-    );
+    ) ||
+      /\b(?:menjadi|jadi|ke)\s+(?:pemasukan|income|(?:uang|duit)\s+masuk|pengeluaran|expense|(?:uang|duit)\s+keluar)\b/i.test(
+        clean
+      ));
   const vaultRenameMatch = !isNonVaultDomainEdit
     ? clean.match(
         /^(?:tolong\s+)?(?:ubah|ganti|edit|rename)\s+(?:nama|judul|label|kata\s+kunci)?\s*(?:(?:item|file|foto|gambar|link)\s+)?(?:(?:di|pada|dalam)\s+(?:quick\s+)?vault\s+)?(.*?)\s*(?:menjadi|jadi|ke)\s+(.+)$/i
@@ -1193,7 +1632,7 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
   );
   if (
     vaultGetMatch &&
-    !/\b(alarm|pengingat|kontak|nik|biodata|data\s+diri|alamat|tanggal\s+lahir|umur|profil|interval|menit|jam|pukul|ulang\w*|ring|dering|telpon|telepon|bangun\w*|tugas|deadline|jadwal|presensi|memori|cerita|pacar\w*|aktivitas|kegiatan|dia|doi|riwayat|history|pengeluaran|jajan|biaya|rekap|wishlist|momen|kemarin|lalu|catatan|kuliah|materi|rangkum|ringkas|kado|hadiah|kencan|date|weekend|budget|rekomendasi)\b/i.test(
+    !/\b(alarm|pengingat|kontak|nik|biodata|data\s+diri|alamat|tanggal\s+lahir|umur|profil|interval|menit|jam|pukul|ulang\w*|ring|dering|telpon|telepon|bangun\w*|tugas|deadline|jadwal|presensi|memori|cerita|pacar\w*|aktivitas|kegiatan|dia|doi|riwayat|history|pengeluaran|pemasukan|income|keuangan|saldo|transaksi|jajan|biaya|rekap|wishlist|momen|kemarin|lalu|catatan|kuliah|materi|rangkum|ringkas|kado|hadiah|kencan|date|weekend|budget|rekomendasi)\b/i.test(
       clean
     )
   ) {
@@ -1554,7 +1993,28 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
     };
   }
 
-  // 8. Finance Summary ("rekap pengeluaran hari ini", "rekap keuangan bulan ini", "saldo bulan ini", "pemasukan minggu ini")
+  // 8A. Direct Finance Protest / Clarification Guard ("ko pengeluaran?", "kok jadi pengeluaran?", "kenapa dicatat pengeluaran?")
+  if (isDirectFinanceClassificationProtest(clean)) {
+    return {
+      intent: 'OBROLAN_BIASA',
+      reply_message: buildFinanceProtestReply(clean),
+      payload: {},
+    };
+  }
+
+  // 8B. Finance Edit / Correction ("harusnya pemasukan", "ubah transaksi terakhir jadi 75k", "ganti nama transaksi terakhir jadi uang saku")
+  const financeEditFast = parseFinanceEditFastPath(clean);
+  if (financeEditFast) {
+    return financeEditFast;
+  }
+
+  // 8C. Finance Delete / Undo ("hapus transaksi terakhir", "batalkan pengeluaran barusan", "undo transaksi", "hapus pengeluaran 50k")
+  const financeDeleteFast = parseFinanceDeleteFastPath(clean);
+  if (financeDeleteFast) {
+    return financeDeleteFast;
+  }
+
+  // 8D. Finance Summary ("rekap pengeluaran hari ini", "rekap keuangan bulan ini", "saldo bulan ini", "pemasukan minggu ini")
   const rekapMatch = clean.match(
     /^(?:rekap|total|cek|lih?at)?\s*(?:pengeluaran|pemasukan|keuangan|saldo|jajan|biaya)(?:\s+(hari\s+ini|minggu\s+ini|bulan\s+ini))?\??$/i
   );
@@ -1574,23 +2034,23 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
     };
   }
 
-  // 8B. Simple Income List ("masuk 20k", "pemasukan 50rb", "pemasukan uang saku 500rb", "masuk 20k dari ortu", "dapat transfer ortu 1jt")
+  // 8E. Signed Shorthand Finance ("+50k", "+50rb uang saku", "+50.000", "-50k", "-20k kopi", "-18.000 makan")
+  const signedFinanceFast = parseSignedFinanceFastPath(clean, nowParts);
+  if (signedFinanceFast) {
+    return signedFinanceFast;
+  }
+
+  // 8F. Simple Income List ("masuk 20k", "pemasukan 50rb", "pemasukan 50.000", "tambah saldo 50k", "masuk 20k dari ortu")
   const incomeLeadMatch = clean.match(
-    /^(?:catat\s+)?(?:pemasukan|income|(?:uang|duit)\s+masuk|masuk(?:\s+duit|\s+uang)?|dapat|dapet|terima|diterima)\s+(.+)$/i
+    /^(?:catat\s+)?(?:pemasukan|income|(?:uang|duit)\s+masuk|masuk(?:\s+duit|\s+uang)?|(?:tambah(?:in|kan)?|nambah)\s+(?:saldo|uang|duit|pemasukan)|dapat|dapet|terima|diterima)\s+(.+)$/i
   );
   if (
     incomeLeadMatch &&
-    !/\b(jam|pukul|besok|lusa|senin|selasa|rabu|kamis|jumat|sabtu|minggu|tugas|jadwal|ingetin|pacar|dia)\b/i.test(clean)
+    !clean.includes('?') &&
+    !/\b(jam|pukul|besok|lusa|senin|selasa|rabu|kamis|jumat|sabtu|minggu|tugas|jadwal|ingetin|pacar|dia|ko|kok|kenapa|knp|napa|salah|bukan|harusnya|maksudnya)\b/i.test(
+      clean
+    )
   ) {
-    const parseNominal = (numStr, unitStr) => {
-      const rawNum = Number(String(numStr).replace(',', '.'));
-      const unit = String(unitStr || '').toLowerCase();
-      let mult = 1;
-      if (unit === 'rb' || unit === 'ribu' || unit === 'k') mult = 1000;
-      else if (unit === 'jt' || unit === 'juta') mult = 1000000;
-      return Math.round(rawNum * mult);
-    };
-
     const segments = incomeLeadMatch[1]
       .split(/[,;\n]+/)
       .map((s) => s.trim())
@@ -1601,28 +2061,32 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
       let itemName = '';
       let nominal = 0;
 
-      // Pattern A: bare nominal only ("masuk 20k", "pemasukan 50rb")
-      const bareNum = seg.match(/^(\d+(?:[.,]\d+)?)\s*(rb|ribu|k|jt|juta)?$/i);
+      // Pattern A: bare nominal only ("masuk 20k", "pemasukan 50.000", "masuk +50k")
+      const bareNum = seg.match(/^\+?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i);
       // Pattern B: nominal first then optional label ("masuk 20k dari ortu", "pemasukan 500rb uang saku")
-      const numFirst = seg.match(/^(\d+(?:[.,]\d+)?)\s*(rb|ribu|k|jt|juta)?\s+(?:dari\s+|untuk\s+|buat\s+)?([a-zA-Z0-9\s&()\-/]{2,45})$/i);
+      const numFirst = seg.match(
+        /^\+?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?\s+(?:dari\s+|untuk\s+|buat\s+)?([a-zA-Z0-9\s&()\-/]{2,45})$/i
+      );
       // Pattern C: label first then nominal ("uang saku 500rb", "gaji freelance 1.5jt")
-      const labelFirst = seg.match(/^(?:dari\s+)?([a-zA-Z0-9\s&()\-/]{2,45}?)\s+(\d+(?:[.,]\d+)?)\s*(rb|ribu|k|jt|juta)?$/i);
+      const labelFirst = seg.match(
+        /^(?:dari\s+)?([a-zA-Z0-9\s&()\-/]{2,45}?)\s+\+?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i
+      );
 
       if (bareNum) {
         itemName = 'Uang Masuk';
-        nominal = parseNominal(bareNum[1], bareNum[2]);
+        nominal = parseIndonesianNominal(bareNum[1], bareNum[2]);
       } else if (numFirst) {
         itemName = numFirst[3].trim();
-        nominal = parseNominal(numFirst[1], numFirst[2]);
+        nominal = parseIndonesianNominal(numFirst[1], numFirst[2]);
       } else if (labelFirst) {
         itemName = labelFirst[1].trim();
-        nominal = parseNominal(labelFirst[2], labelFirst[3]);
+        nominal = parseIndonesianNominal(labelFirst[2], labelFirst[3]);
       } else {
         allMatched = false;
         break;
       }
 
-      if (!itemName || nominal < 500) {
+      if (!itemName || nominal < 500 || nominal > 1_000_000_000) {
         allMatched = false;
         break;
       }
@@ -1644,9 +2108,11 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
     }
   }
 
-  // 9. Simple Expense List ("Makan siang 18rb, bensin 25rb, kopi 20k", "beli nasi goreng 15000")
+  // 9. Simple Expense List ("Makan siang 18rb, bensin 25rb, kopi 20k", "beli nasi goreng 15.000")
   if (
-    !/\b(jam|pukul|besok|lusa|senin|selasa|rabu|kamis|jum'?at|sabtu|minggu|ahad|tugas|jadwal|ingetin|ingatkan|pacar\w*|doi|dia|lahir|ultah|ulang\s+tahun|anniv\w*|jadian|momen|wishlist|tanggal|tgl|tahun|januari|februari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember|pemasukan|income|masuk|dapat|dapet|terima|diterima|gaji|beasiswa|uang\s+saku|kiriman|transfer\s+ortu|bonus|thr|cashback|kado|hadiah|budget|catatan|kuliah|rangkum|ringkas|rekomendasi|weekend)\b/i.test(
+    !clean.startsWith('+') &&
+    !clean.includes('?') &&
+    !/\b(jam|pukul|besok|lusa|senin|selasa|rabu|kamis|jum'?at|sabtu|minggu|ahad|tugas|jadwal|ingetin|ingatkan|pacar\w*|doi|dia|lahir|ultah|ulang\s+tahun|anniv\w*|jadian|momen|wishlist|tanggal|tgl|tahun|januari|februari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember|pemasukan|income|masuk|dapat|dapet|terima|diterima|gaji|beasiswa|uang\s+saku|kiriman|transfer\s+ortu|bonus|thr|cashback|kado|hadiah|budget|catatan|kuliah|rangkum|ringkas|rekomendasi|weekend|ko|kok|kenapa|knp|napa|mengapa|loh|lho|salah|keliru|bukan|harusnya|seharusnya|maksudnya|maksudku|ubah|ganti|edit|hapus|batal|batalkan|undo)\b/i.test(
       clean
     )
   ) {
@@ -1659,7 +2125,7 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
       let allMatched = true;
       for (const seg of segments) {
         const m = seg.match(
-          /^(?:(beli|bayar|jajan|keluar|pengeluaran)\s+)?([a-zA-Z0-9\s&()\-/]{2,40}?)\s+(?:(rp\.?)\s*)?(\d+(?:[.,]\d+)?)\s*(rb|ribu|k|jt|juta)?$/i
+          /^(?:(beli|bayar|jajan|keluar|pengeluaran)\s+)?([a-zA-Z0-9\s&()\-/]{2,40}?)\s+(?:(rp\.?)\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i
         );
         if (!m) {
           allMatched = false;
@@ -1668,18 +2134,16 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
         const leadVerb = (m[1] || '').toLowerCase();
         const itemName = m[2].trim();
         const hasRp = Boolean(m[3]);
-        const rawNum = Number(m[4].replace(',', '.'));
+        const numRaw = m[4];
         const unit = (m[5] || '').toLowerCase();
-        let mult = 1;
-        if (unit === 'rb' || unit === 'ribu' || unit === 'k') mult = 1000;
-        else if (unit === 'jt' || unit === 'juta') mult = 1000000;
-        const nominal = Math.round(rawNum * mult);
+        const nominal = parseIndonesianNominal(numRaw, unit);
+        const hasSep = /[.,]/.test(numRaw);
 
         // Guard against years (e.g. "2003", "2026") or random IDs without currency/unit
-        const looksLikeYear = !unit && !hasRp && !leadVerb && rawNum >= 1900 && rawNum <= 2100;
-        const oddBareNumber = !unit && !hasRp && nominal % 100 !== 0;
+        const looksLikeYear = !unit && !hasRp && !leadVerb && !hasSep && nominal >= 1900 && nominal <= 2100;
+        const oddBareNumber = !unit && !hasRp && !hasSep && nominal % 100 !== 0;
 
-        if (!itemName || nominal < 500 || looksLikeYear || oddBareNumber) {
+        if (!itemName || nominal < 500 || nominal > 1_000_000_000 || looksLikeYear || oddBareNumber) {
           allMatched = false;
           break;
         }
@@ -1735,6 +2199,8 @@ export const INTENTS = [
   'CATAT_PENGELUARAN',
   'CATAT_PEMASUKAN',
   'REKAP_PENGELUARAN',
+  'UBAH_KEUANGAN',
+  'HAPUS_KEUANGAN',
   'HABIT_CHECKIN',
   'MULAI_FOKUS',
   'OBROLAN_BIASA',
@@ -1858,8 +2324,17 @@ const RESPONSE_SCHEMA = {
         },
         menit_tunda: { type: Type.INTEGER, description: 'Jumlah menit tunda untuk SNOOZE_JADWAL.' },
         isi_catatan: { type: Type.STRING, description: 'Ringkasan memori pacar, catatan wishlist/momen, atau konten URL/teks untuk vault.' },
-        kata_kunci: { type: Type.STRING, description: 'Kata kunci pencarian memori, tugas, atau label item vault.' },
-        nama_baru: { type: Type.STRING, description: 'Nama/judul/pesan baru untuk intent UBAH_VAULT atau UBAH_JADWAL.' },
+        kata_kunci: { type: Type.STRING, description: 'Kata kunci pencarian memori, tugas, label item vault, atau target transaksi keuangan ("terakhir", nama item, nominal, atau "#id").' },
+        nama_baru: { type: Type.STRING, description: 'Nama/judul/pesan baru untuk intent UBAH_VAULT, UBAH_JADWAL, atau UBAH_KEUANGAN.' },
+        tipe_keuangan: {
+          type: Type.STRING,
+          enum: ['PEMASUKAN', 'PENGELUARAN'],
+          description: 'Tipe transaksi keuangan (PEMASUKAN atau PENGELUARAN) khusus UBAH_KEUANGAN / HAPUS_KEUANGAN.',
+        },
+        nominal: {
+          type: Type.INTEGER,
+          description: 'Nominal baru dalam Rupiah (integer) khusus UBAH_KEUANGAN jika nominal diubah.',
+        },
         tipe_item: {
           type: Type.STRING,
           enum: ['WISHLIST', 'MOMEN', 'LINK', 'FILE'],
@@ -2006,8 +2481,10 @@ FORMAT OUTPUT JSON WAJIB (hanya keluarkan 1 objek JSON valid tanpa teks tambahan
     "prompt_gambar": "string (deskripsi visual untuk GENERATE_GAMBAR)",
     "menit_tunda": integer,
     "isi_catatan": "string (ringkasan memori / detail wishlist / isi link/teks bersih untuk vault)",
-    "kata_kunci": "string (judul singkat Title Case 2-4 kata untuk vault / keyword pencarian)",
-    "nama_baru": "string (khusus UBAH_VAULT)",
+    "kata_kunci": "string (judul singkat Title Case 2-4 kata untuk vault / keyword pencarian / target transaksi keuangan seperti 'terakhir')",
+    "nama_baru": "string (khusus UBAH_VAULT/UBAH_JADWAL/UBAH_KEUANGAN)",
+    "tipe_keuangan": "PEMASUKAN|PENGELUARAN (khusus UBAH_KEUANGAN/HAPUS_KEUANGAN)",
+    "nominal": integer_rupiah_opsional_khusus_UBAH_KEUANGAN,
     "tipe_item": "WISHLIST|MOMEN|LINK|FILE",
     "ulang": "TAHUNAN|BULANAN|SEKALI",
     "expenses": [{ "item": "string", "nominal": integer_rupiah, "kategori": "Makan & Minum|Transportasi|Akademik|Hiburan|Uang Saku|Gaji & Freelance|Beasiswa|Hadiah & Bonus|Lainnya" }],
@@ -2434,17 +2911,25 @@ ATURAN KLASIFIKASI INTENT:
     - Isi payload.kata_kunci dengan kata kunci yang dicari (atau "SEMUA" jika pengguna meminta melihat daftar seluruh isi vault).
 11B. UBAH_VAULT: Pengguna ingin mengganti/mengubah nama atau kata kunci item di Quick Vault ("ubah nama di vault ini menjadi deca", "ganti nama kripto jadi tugas kripto").
     - Isi payload.kata_kunci dengan nama lama (atau "terakhir" jika menunjuk item terbaru) dan payload.nama_baru dengan nama barunya.
-12. CATAT_PENGELUARAN: Pengguna mencatat pengeluaran ("Makan siang 18rb, bensin 25rb, kopi 20k") atau mengirim foto struk belanja.
+12. CATAT_PENGELUARAN: Pengguna mencatat pengeluaran ("Makan siang 18rb, bensin 25rb, kopi 20k", "-50k", "-20rb kopi") atau mengirim foto struk belanja.
+    - Tanda minus "-" di depan nominal ("-50k", "-20k kopi", "-18.000 makan") adalah CATAT_PENGELUARAN.
+    - PENTING: JANGAN PERNAH pakai CATAT_PENGELUARAN untuk pesan bertanda plus "+" ("+50k", "+100rb", "+50.000") — itu WAJIB masuk CATAT_PEMASUKAN!
     - Ekstrak semua item ke payload.expenses: [{ item, nominal (integer Rupiah), kategori }].
-    - Konversi singkatan: 18rb/18k -> 18000, 1.5jt -> 1500000.
+    - Konversi singkatan: 18rb/18k -> 18000, 50.000 -> 50000, 1.5jt -> 1500000.
     - Kategori wajib salah satu dari: "Makan & Minum", "Transportasi", "Akademik", "Hiburan", "Lainnya".
     - Isi payload.tanggal jika tanggal transaksi disebutkan/tertera di struk, selain itu gunakan ${nowParts.dateStr}.
-12B. CATAT_PEMASUKAN: Pengguna mencatat pemasukan/uang masuk ("Dapat uang saku 500rb", "Baru gajian freelance 1.5jt", "Transferan ortu masuk 1jt", "Dapat cashback 25rb").
+12B. CATAT_PEMASUKAN: Pengguna mencatat pemasukan/uang masuk ("+50k", "+50rb uang saku", "+1.5jt", "Dapat uang saku 500rb", "Baru gajian freelance 1.5jt", "Transferan ortu masuk 1jt", "Dapat cashback 25rb").
+    - Tanda plus "+" di depan nominal ("+50k", "+50.000", "+100rb bonus") WAJIB masuk CATAT_PEMASUKAN (jika tanpa keterangan item, gunakan item "Uang Masuk" dan kategori "Lainnya").
     - Ekstrak semua item ke payload.expenses: [{ item, nominal (integer Rupiah), kategori }].
     - Kategori wajib salah satu dari: "Uang Saku", "Gaji & Freelance", "Beasiswa", "Hadiah & Bonus", "Lainnya".
     - Isi payload.tanggal (default ${nowParts.dateStr}).
 13. REKAP_PENGELUARAN: Pengguna meminta rekap keuangan, saldo, pemasukan, atau pengeluaran ("Pengeluaran hari ini berapa?", "rekap keuangan bulan ini", "saldo bulan ini berapa?", "rekap jajan minggu ini").
+    - PENTING: JANGAN PERNAH pakai REKAP_PENGELUARAN untuk pertanyaan protes/klarifikasi mengapa sesuatu dicatat sebagai pengeluaran/pemasukan (misal "ko pengeluaran?", "kok jadi pengeluaran?", "kenapa dicatat pengeluaran?", "loh kok bukan pemasukan?") — itu WAJIB OBROLAN_BIASA!
     - Hitung payload.tanggal_mulai dan payload.tanggal_akhir (YYYY-MM-DD) secara tepat berdasarkan ${nowParts.dateStr}.
+13B. UBAH_KEUANGAN: Pengguna ingin MENGOREKSI/MENGUBAH transaksi keuangan yang sudah tercatat ("harusnya pemasukan", "itu pemasukan", "bukan pengeluaran tapi pemasukan", "ubah transaksi terakhir jadi pemasukan", "ubah pengeluaran kopi jadi 25k", "ganti nama transaksi terakhir jadi uang saku").
+    - Isi payload.kata_kunci (default "terakhir" jika menunjuk transaksi barusan/terakhir, atau nama item/nominal/"#id"), payload.tipe_keuangan ("PEMASUKAN" atau "PENGELUARAN" jika jenis diubah), payload.nominal (integer Rupiah jika nominal diubah), dan payload.nama_baru (jika nama item diubah).
+13C. HAPUS_KEUANGAN: Pengguna ingin MENGHAPUS atau MEMBATALKAN transaksi keuangan yang sudah tercatat ("hapus transaksi terakhir", "batalkan pengeluaran barusan", "undo transaksi", "hapus pengeluaran 50k").
+    - Isi payload.kata_kunci (default "terakhir", atau nama item/nominal/"#id") dan opsional payload.tipe_keuangan ("PENGELUARAN" atau "PEMASUKAN" sebagai filter).
 14. TAMBAH_REMINDER: Pengingat cepat berbasis durasi ("ingetin 30 menit lagi matiin kompor", "ingatkan 2 jam lagi bayar kos pakai ring"). Isi payload.menit_tunda (integer menit), payload.judul (pesan pengingat), dan payload.ring_loud = true jika pengguna menyebut ring/dering/telpon/call/alarm keras.
 14B. KIRIM_ALARM_ORANG: Pengguna menyuruh bot mengirim foto/gambar, pesan langsung, atau alarm/pengingat ke NOMOR WA LAIN atau kontak tersimpan — TERMASUK jika mengingatkan DIRINYA SENDIRI SEKALIGUS ORANG LAIN ("nanti malem jam 8 ingetin aku dan pacarku buat sterilin soflens", "ingetin kita berdua jam 7 pagi minum vitamin", "kirim ke pacarku", "kirim alarm ke pacar mulai jam 6 pagi 'Bangun tidur!' tiap 10 menit sampai jawab ok").
     - PENTING: Bot BISA langsung mengirim foto/gambar/pesan/alarm ke kontak lain via WhatsApp! JANGAN PERNAH menolak atau bilang "tidak bisa mengirim file/gambar ke kontak lain". Selalu arahkan ke intent KIRIM_ALARM_ORANG!
@@ -2470,7 +2955,7 @@ ATURAN KLASIFIKASI INTENT:
     - Isi payload.kata_kunci dengan kata kunci pencarian (atau "SEMUA" jika minta daftar semua catatan) dan payload.kategori jika mata kuliah disebut.
 18. HABIT_CHECKIN: Pengguna melaporkan sudah menyelesaikan habit harian ("udah olahraga hari ini", "habit ngoding selesai"). Isi payload.kata_kunci dengan nama habit.
 19. MULAI_FOKUS: Pengguna ingin memulai sesi fokus / Pomodoro ("mulai fokus 25 menit belajar PCD"). Isi payload.menit_tunda (durasi menit, default 25) & payload.judul (topik fokus).
-20. OBROLAN_BIASA: Sapaan, pertanyaan umum, atau obrolan santai yang tidak masuk kategori di atas.
+20. OBROLAN_BIASA: Sapaan, pertanyaan umum, protes/klarifikasi atas kesalahan bot (misal "ko pengeluaran?", "kok salah catat?"), atau obrolan santai yang tidak masuk kategori di atas. Jika pengguna protes salah catat transaksi, minta maaf singkat dan tawarkan koreksi cepat ("harusnya pemasukan", "harusnya pengeluaran", atau "hapus transaksi terakhir").
 
 Selalu berikan JSON yang valid dan akurat.`;
 }
@@ -2564,15 +3049,18 @@ export async function analyzeMessage({
     if (hasGemini) {
       geminiTried = true;
       try {
-        return await analyzeWithGemini({
-          promptText,
-          mediaBuffer: effectiveMediaBuffer,
-          mimeType: effectiveMimeType,
-          nowParts,
-          lastReminder,
-          chatHistory,
-          isFallback: false,
-        });
+        return applyFinanceSafetyGuard(
+          await analyzeWithGemini({
+            promptText,
+            mediaBuffer: effectiveMediaBuffer,
+            mimeType: effectiveMimeType,
+            nowParts,
+            lastReminder,
+            chatHistory,
+            isFallback: false,
+          }),
+          effectiveText
+        );
       } catch (err) {
         errors.push(`Gemini: ${err.message}`);
       }
@@ -2580,15 +3068,18 @@ export async function analyzeMessage({
     if (hasGroq) {
       const canUseGroqImage = isImage && effectiveMediaBuffer && effectiveMediaBuffer.length <= 2 * 1024 * 1024;
       try {
-        return await analyzeWithGroq({
-          promptText,
-          imageBuffer: canUseGroqImage ? effectiveMediaBuffer : null,
-          imageMimeType: canUseGroqImage ? effectiveMimeType : null,
-          nowParts,
-          lastReminder,
-          chatHistory,
-          isFallback: geminiTried,
-        });
+        return applyFinanceSafetyGuard(
+          await analyzeWithGroq({
+            promptText,
+            imageBuffer: canUseGroqImage ? effectiveMediaBuffer : null,
+            imageMimeType: canUseGroqImage ? effectiveMimeType : null,
+            nowParts,
+            lastReminder,
+            chatHistory,
+            isFallback: geminiTried,
+          }),
+          effectiveText
+        );
       } catch (err) {
         errors.push(`Groq: ${err.message}`);
       }
@@ -2602,13 +3093,16 @@ export async function analyzeMessage({
     if (canUseGroqHere) {
       groqTried = true;
       try {
-        return await analyzeWithGroq({
-          promptText,
-          nowParts,
-          lastReminder,
-          chatHistory,
-          isFallback: false,
-        });
+        return applyFinanceSafetyGuard(
+          await analyzeWithGroq({
+            promptText,
+            nowParts,
+            lastReminder,
+            chatHistory,
+            isFallback: false,
+          }),
+          effectiveText
+        );
       } catch (err) {
         errors.push(`Groq: ${err.message}`);
       }
@@ -2616,15 +3110,18 @@ export async function analyzeMessage({
 
     if (hasGemini) {
       try {
-        return await analyzeWithGemini({
-          promptText,
-          mediaBuffer: effectiveMediaBuffer,
-          mimeType: effectiveMimeType,
-          nowParts,
-          lastReminder,
-          chatHistory,
-          isFallback: groqTried,
-        });
+        return applyFinanceSafetyGuard(
+          await analyzeWithGemini({
+            promptText,
+            mediaBuffer: effectiveMediaBuffer,
+            mimeType: effectiveMimeType,
+            nowParts,
+            lastReminder,
+            chatHistory,
+            isFallback: groqTried,
+          }),
+          effectiveText
+        );
       } catch (err) {
         errors.push(`Gemini: ${err.message}`);
       }

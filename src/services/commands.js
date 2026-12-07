@@ -40,6 +40,7 @@ import {
   normalizeHari,
   normalizeJam,
   parseFlexibleBirthDate,
+  parseIndonesianNominal,
   shiftDateStr,
 } from '../utils/time.js';
 import { userRepo } from '../config/masterDb.js';
@@ -2233,8 +2234,11 @@ function buildHelpText() {
     '• `/n <Kategori> | <Judul> | <Ringkasan>` — Tambah catatan',
     '',
     '💸 *Keuangan*',
-    '• `/k <item> <nominal>, ...` — Catat pengeluaran',
-    '• `/pm <sumber> <nominal>, ...` — Catat pemasukan',
+    '• `+50k [ket]` / `-20k [ket]` — Catat cepat pemasukan (+) & pengeluaran (-)',
+    '• `/k [item] <nominal>, ...` — Catat pengeluaran',
+    '• `/pm [sumber] <nominal>, ...` — Catat pemasukan',
+    '• `/ut [pemasukan|pengeluaran|nominal]` — Koreksi/ubah transaksi terakhir (`/ut` lihat ID)',
+    '• `/ht [terakhir|#id|kata kunci]` — Hapus/batalkan transaksi keuangan',
     '• `/rk [hari|minggu|bulan]` — Rekap keuangan & saldo',
     '',
     '🔥 *Produktivitas & Pengingat Cepat*',
@@ -2833,8 +2837,8 @@ export async function handleSlashCommand({
       if (!args) {
         return {
           text: isIncome
-            ? 'Format: `/pm <sumber> <nominal>, ...`\nContoh: `/pm uang saku 500rb, freelance 1.5jt`'
-            : 'Format: `/k <item> <nominal>, ...`\nContoh: `/k makan siang 18rb, bensin 25rb, kopi 20k`',
+            ? 'Format: `/pm [sumber] <nominal>, ...`\nContoh: `/pm 50k` atau `/pm uang saku 500rb, freelance 1.5jt`'
+            : 'Format: `/k [item] <nominal>, ...`\nContoh: `/k 50k` atau `/k makan siang 18rb, bensin 25.000, kopi 20k`',
         };
       }
 
@@ -2845,15 +2849,36 @@ export async function handleSlashCommand({
       const parsedItems = [];
 
       for (const seg of segments) {
-        const m = seg.match(/^([a-zA-Z0-9\s&()\-/]+?)\s+(\d+(?:[.,]\d+)?)\s*(rb|ribu|k|jt|juta)?$/i);
-        if (!m) continue;
-        const item = m[1].trim();
-        const rawNum = Number(m[2].replace(',', '.'));
-        const unit = (m[3] || '').toLowerCase();
-        let mult = 1;
-        if (unit === 'rb' || unit === 'ribu' || unit === 'k') mult = 1000;
-        else if (unit === 'jt' || unit === 'juta') mult = 1000000;
-        const nominal = Math.round(rawNum * mult);
+        let item = '';
+        let nominal = 0;
+
+        // Pattern A: bare nominal ("/pm 50k", "/k 50.000", "/pm +Rp 50.000")
+        const bareNum = seg.match(/^[+-]?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i);
+        // Pattern B: nominal first then label ("/pm 50k uang saku", "/k 20k kopi")
+        const numFirst =
+          !bareNum &&
+          seg.match(
+            /^[+-]?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?\s+(?:dari\s+|untuk\s+|buat\s+)?([a-zA-Z0-9\s&()\-/]{2,45})$/i
+          );
+        // Pattern C: label first then nominal ("/k makan siang 18.000", "/pm uang saku 500rb")
+        const labelFirst =
+          !bareNum &&
+          !numFirst &&
+          seg.match(/^([a-zA-Z0-9\s&()\-/]+?)\s+[+-]?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i);
+
+        if (bareNum) {
+          item = isIncome ? 'Uang Masuk' : 'Pengeluaran';
+          nominal = parseIndonesianNominal(bareNum[1], bareNum[2]);
+        } else if (numFirst) {
+          nominal = parseIndonesianNominal(numFirst[1], numFirst[2]);
+          item = numFirst[3].trim();
+        } else if (labelFirst) {
+          item = labelFirst[1].trim();
+          nominal = parseIndonesianNominal(labelFirst[2], labelFirst[3]);
+        } else {
+          continue;
+        }
+
         if (!item || !Number.isFinite(nominal) || nominal <= 0) continue;
         parsedItems.push({
           item: item.charAt(0).toUpperCase() + item.slice(1),
@@ -2866,8 +2891,8 @@ export async function handleSlashCommand({
       if (!parsedItems.length) {
         return {
           text: isIncome
-            ? 'Nominal belum terbaca. Contoh: `/pm uang saku 500rb, cashback 25k`.'
-            : 'Nominal belum terbaca. Contoh: `/k makan siang 18rb, kopi 20k`.',
+            ? 'Nominal belum terbaca. Contoh: `/pm 50k` atau `/pm uang saku 500rb, cashback 25k`.'
+            : 'Nominal belum terbaca. Contoh: `/k 50k` atau `/k makan siang 18rb, kopi 20k`.',
         };
       }
 
@@ -2886,6 +2911,240 @@ export async function handleSlashCommand({
         text: isIncome
           ? `💰 *Pemasukan Tercatat (${nowParts.dateStr}):*\n${lines}\n\n*Total Masuk:* ${formatRupiah(total)}`
           : `💸 *Pengeluaran Tercatat (${nowParts.dateStr}):*\n${lines}\n\n*Total Keluar:* ${formatRupiah(total)}`,
+      };
+    }
+
+    case 'ut':
+    case 'ubahtransaksi':
+    case 'koreksi': {
+      const formatRecentFinance = () => {
+        const recent = pengeluaranRepo.list({}).slice(0, 5);
+        if (!recent.length) {
+          return '📊 Belum ada transaksi keuangan tercatat.';
+        }
+        const lines = recent.map((r, i) => {
+          const sign = r.tipe === 'PEMASUKAN' ? '+' : '-';
+          const icon = r.tipe === 'PEMASUKAN' ? '🟢' : '🔴';
+          return `${i + 1}. \`#${r.id}\` ${icon} *${r.item}* — *${sign}${formatRupiah(r.nominal)}* _(${r.kategori}, ${r.tanggal})_`;
+        });
+        return (
+          `✏️ *5 Transaksi Keuangan Terbaru:*\n\n${lines.join('\n')}\n\n` +
+          `*Cara koreksi cepat:*\n` +
+          `• \`/ut pemasukan\` — Ubah transaksi terakhir jadi Pemasukan\n` +
+          `• \`/ut pengeluaran\` — Ubah transaksi terakhir jadi Pengeluaran\n` +
+          `• \`/ut 75k\` — Ubah nominal transaksi terakhir\n` +
+          `• \`/ut #${recent[0].id} | pemasukan | Uang Saku | 50k\` — Ubah transaksi spesifik\n` +
+          `• \`/ht\` atau \`/ht #${recent[0].id}\` — Hapus transaksi`
+        );
+      };
+
+      if (!args) {
+        return { text: formatRecentFinance() };
+      }
+
+      const parseTypeWord = (s) => {
+        const low = String(s || '').trim().toLowerCase();
+        if (/^(?:pemasukan|income|masuk|(?:uang|duit)\s+masuk|\+)$/.test(low)) return 'PEMASUKAN';
+        if (/^(?:pengeluaran|expense|keluar|(?:uang|duit)\s+keluar|-)$/.test(low)) return 'PENGELUARAN';
+        return null;
+      };
+      const parseNomWord = (s) => {
+        const m = String(s || '')
+          .trim()
+          .match(/^[+-]?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i);
+        if (!m) return 0;
+        const n = parseIndonesianNominal(m[1], m[2]);
+        return n >= 100 && n <= 1_000_000_000 ? n : 0;
+      };
+
+      let targetQuery = 'terakhir';
+      const patch = {};
+
+      if (args.includes('|')) {
+        const segs = args
+          .split('|')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        let changeSegs = segs;
+        if (segs.length >= 2) {
+          const firstIsIdOrLatest = /^(?:#\d+|terakhir|barusan|tadi|terbaru|last|latest)$/i.test(segs[0]);
+          const firstIsType = Boolean(parseTypeWord(segs[0]));
+          const firstIsNom = parseNomWord(segs[0]) > 0;
+          if (firstIsIdOrLatest || (!firstIsType && !firstIsNom)) {
+            targetQuery = segs[0];
+            changeSegs = segs.slice(1);
+          }
+        }
+        for (const seg of changeSegs) {
+          const t = parseTypeWord(seg);
+          if (t && !patch.tipe) {
+            patch.tipe = t;
+            continue;
+          }
+          const n = parseNomWord(seg);
+          if (n > 0 && !patch.nominal) {
+            patch.nominal = n;
+            continue;
+          }
+          const d = normalizeDateStr(seg);
+          if (d && !patch.tanggal) {
+            patch.tanggal = d;
+            continue;
+          }
+          if (!patch.item) {
+            patch.item = seg.replace(/^(?:nama|item)\s+/i, '').trim();
+          }
+        }
+      } else {
+        let rest = args.trim();
+        const leadId = rest.match(/^(#\d+|terakhir|barusan|tadi)\s+([\s\S]+)$/i);
+        if (leadId) {
+          targetQuery = leadId[1].trim();
+          rest = leadId[2].trim();
+        }
+        const pureType = parseTypeWord(rest);
+        const pureNom = parseNomWord(rest);
+        if (pureType) {
+          patch.tipe = pureType;
+        } else if (pureNom > 0) {
+          patch.nominal = pureNom;
+        } else {
+          const nameLead = rest.match(/^(?:nama|item)\s+([\s\S]+)$/i);
+          if (nameLead) {
+            patch.item = nameLead[1].trim();
+          } else {
+            const typeThenRest = rest.match(
+              /^(pemasukan|income|masuk|pengeluaran|expense|keluar)\s+([\s\S]+)$/i
+            );
+            if (typeThenRest) {
+              patch.tipe = parseTypeWord(typeThenRest[1]);
+              const tail = typeThenRest[2].trim();
+              const tailNom = parseNomWord(tail);
+              if (tailNom > 0) {
+                patch.nominal = tailNom;
+              } else {
+                const labelNom = tail.match(
+                  /^([a-zA-Z0-9\s&()\-/]{2,45}?)\s+[+-]?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i
+                );
+                if (labelNom) {
+                  patch.item = labelNom[1].trim();
+                  patch.nominal = parseIndonesianNominal(labelNom[2], labelNom[3]);
+                } else {
+                  patch.item = tail;
+                }
+              }
+            } else {
+              const labelNom = rest.match(
+                /^([a-zA-Z0-9\s&()\-/]{2,45}?)\s+[+-]?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i
+              );
+              if (labelNom) {
+                patch.item = labelNom[1].trim();
+                patch.nominal = parseIndonesianNominal(labelNom[2], labelNom[3]);
+              }
+            }
+          }
+        }
+      }
+
+      if (!Object.keys(patch).length) {
+        return {
+          text:
+            'Perubahan belum terbaca.\n' +
+            'Contoh:\n' +
+            '• `/ut pemasukan` — ubah transaksi terakhir jadi Pemasukan\n' +
+            '• `/ut 75k` — ubah nominal transaksi terakhir\n' +
+            '• `/ut #id | pemasukan | Uang Saku | 50k`',
+        };
+      }
+
+      const target = pengeluaranRepo.findRecentByQuery(targetQuery)[0] || null;
+      if (!target) {
+        return {
+          text: `Transaksi *"${targetQuery}"* tidak ditemukan.\nKetik \`/ut\` untuk melihat daftar transaksi terbaru.`,
+        };
+      }
+
+      if (patch.item) {
+        patch.item = patch.item.charAt(0).toUpperCase() + patch.item.slice(1);
+      }
+
+      let updated;
+      try {
+        updated = pengeluaranRepo.update(target.id, patch);
+      } catch (err) {
+        return { text: `⚠️ ${err.message}` };
+      }
+
+      emitDataChange('pengeluaran', 'whatsapp');
+      if (updated.tipe === 'PENGELUARAN') {
+        checkBudgetThresholds(updated.tanggal.slice(0, 7)).catch(() => {});
+      }
+
+      const oldSign = target.tipe === 'PEMASUKAN' ? '+' : '-';
+      const newSign = updated.tipe === 'PEMASUKAN' ? '+' : '-';
+      const oldLabel = target.tipe === 'PEMASUKAN' ? 'Pemasukan' : 'Pengeluaran';
+      const newLabel = updated.tipe === 'PEMASUKAN' ? 'Pemasukan' : 'Pengeluaran';
+      const allTime = pengeluaranRepo.getAllTimeTotals();
+      const totalPrefix = allTime.balance > 0 ? '+' : allTime.balance < 0 ? '-' : '';
+      const totalSaldoStr = `${totalPrefix}${formatRupiah(Math.abs(allTime.balance))}`;
+
+      return {
+        text:
+          `✅ *Transaksi Keuangan Diperbarui (\`#${updated.id}\`)*\n` +
+          `• Sebelumnya: ${oldLabel} — ${target.item} (*${oldSign}${formatRupiah(target.nominal)}*, _${target.kategori}_)\n` +
+          `• Sekarang: *${newLabel}* — *${updated.item}* (*${newSign}${formatRupiah(updated.nominal)}*, _${updated.kategori}_)\n` +
+          `• Tanggal: ${updated.tanggal}\n\n` +
+          `💰 *Saldo Bersih Keseluruhan:* ${totalSaldoStr}`,
+      };
+    }
+
+    case 'ht':
+    case 'hapustransaksi':
+    case 'bataltransaksi': {
+      if (/^(?:list|daftar|lihat|cek)$/i.test(args)) {
+        const recent = pengeluaranRepo.list({}).slice(0, 5);
+        if (!recent.length) {
+          return { text: '📊 Belum ada transaksi keuangan tercatat.' };
+        }
+        const lines = recent.map((r, i) => {
+          const sign = r.tipe === 'PEMASUKAN' ? '+' : '-';
+          const icon = r.tipe === 'PEMASUKAN' ? '🟢' : '🔴';
+          return `${i + 1}. \`#${r.id}\` ${icon} *${r.item}* — *${sign}${formatRupiah(r.nominal)}* _(${r.kategori}, ${r.tanggal})_`;
+        });
+        return {
+          text: `🗑️ *5 Transaksi Keuangan Terbaru:*\n\n${lines.join('\n')}\n\n_Hapus dengan \`/ht #id\` atau \`/ht\` untuk menghapus yang paling baru._`,
+        };
+      }
+
+      let query = args || 'terakhir';
+      let filterTipe;
+      const tipePrefix = query.match(/^(pengeluaran|pemasukan)(?:\s+([\s\S]+))?$/i);
+      if (tipePrefix) {
+        filterTipe = tipePrefix[1].toUpperCase();
+        query = (tipePrefix[2] || 'terakhir').trim();
+      }
+
+      const target = pengeluaranRepo.findRecentByQuery(query, filterTipe ? { tipe: filterTipe } : {})[0] || null;
+      if (!target) {
+        return {
+          text: `Transaksi keuangan *"${args || 'terakhir'}"* tidak ditemukan.\nKetik \`/ht list\` untuk melihat daftar transaksi terbaru.`,
+        };
+      }
+
+      pengeluaranRepo.remove(target.id);
+      emitDataChange('pengeluaran', 'whatsapp');
+
+      const sign = target.tipe === 'PEMASUKAN' ? '+' : '-';
+      const label = target.tipe === 'PEMASUKAN' ? 'Pemasukan' : 'Pengeluaran';
+      const allTime = pengeluaranRepo.getAllTimeTotals();
+      const totalPrefix = allTime.balance > 0 ? '+' : allTime.balance < 0 ? '-' : '';
+      const totalSaldoStr = `${totalPrefix}${formatRupiah(Math.abs(allTime.balance))}`;
+
+      return {
+        text:
+          `🗑️ *Transaksi Keuangan Dihapus (\`#${target.id}\`)*\n` +
+          `• ${label}: *${target.item}* — *${sign}${formatRupiah(target.nominal)}* _(${target.kategori}, ${target.tanggal})_\n\n` +
+          `💰 *Saldo Bersih Keseluruhan:* ${totalSaldoStr}`,
       };
     }
 

@@ -20,6 +20,7 @@ import {
   normalizeHari,
   normalizeJam,
   parseFlexibleBirthDate,
+  parseIndonesianNominal,
   shiftDateStr,
 } from '../utils/time.js';
 
@@ -1635,6 +1636,137 @@ export const pengeluaranRepo = {
     const row = db.prepare('SELECT * FROM pengeluaran WHERE id = ?').get(Number(id));
     if (!row) return null;
     return { ...row, tipe: normalizeFinanceType(row.tipe) };
+  },
+
+  getLatest({ tipe } = {}) {
+    let row;
+    const cleanTipe = tipe ? String(tipe).toUpperCase() : '';
+    if (cleanTipe === 'PEMASUKAN') {
+      row = db.prepare("SELECT * FROM pengeluaran WHERE tipe = 'PEMASUKAN' ORDER BY id DESC LIMIT 1").get();
+    } else if (cleanTipe === 'PENGELUARAN') {
+      row = db
+        .prepare("SELECT * FROM pengeluaran WHERE (tipe IS NULL OR tipe != 'PEMASUKAN') ORDER BY id DESC LIMIT 1")
+        .get();
+    } else {
+      row = db.prepare('SELECT * FROM pengeluaran ORDER BY id DESC LIMIT 1').get();
+    }
+    if (!row) return null;
+    return { ...row, tipe: normalizeFinanceType(row.tipe) };
+  },
+
+  findRecentByQuery(query = '', { tipe } = {}) {
+    const raw = String(query || '').trim();
+    const cleanTipe =
+      tipe && ['PEMASUKAN', 'PENGELUARAN'].includes(String(tipe).toUpperCase())
+        ? String(tipe).toUpperCase()
+        : null;
+
+    if (!raw || /^(?:terakhir|barusan|tadi|terbaru|last|latest|itu|ini)$/i.test(raw)) {
+      const latest = this.getLatest(cleanTipe ? { tipe: cleanTipe } : {});
+      return latest ? [latest] : [];
+    }
+
+    const explicitIdMatch = raw.match(/^#(\d+)$/);
+    if (explicitIdMatch) {
+      const byId = this.getById(Number(explicitIdMatch[1]));
+      if (byId && (!cleanTipe || byId.tipe === cleanTipe)) return [byId];
+      return [];
+    }
+
+    const bareIdMatch = raw.match(/^(\d{1,4})$/);
+    if (bareIdMatch) {
+      const byId = this.getById(Number(bareIdMatch[1]));
+      if (byId && (!cleanTipe || byId.tipe === cleanTipe)) return [byId];
+    }
+
+    let recent = db
+      .prepare('SELECT * FROM pengeluaran ORDER BY id DESC LIMIT 50')
+      .all()
+      .map((row) => ({ ...row, tipe: normalizeFinanceType(row.tipe) }));
+    if (cleanTipe) {
+      recent = recent.filter((r) => r.tipe === cleanTipe);
+    }
+
+    const nomOnly = raw.match(/^[+-]?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i);
+    if (nomOnly) {
+      const targetNom = parseIndonesianNominal(nomOnly[1], nomOnly[2]);
+      if (targetNom > 0) {
+        const exactNom = recent.filter((r) => Number(r.nominal) === targetNom);
+        if (exactNom.length) return exactNom;
+      }
+    }
+
+    const low = raw.toLowerCase();
+    const direct = recent.filter((r) => {
+      const hay = `${r.item} ${r.kategori} ${r.nominal} ${r.tanggal} ${r.tipe}`.toLowerCase();
+      return hay.includes(low);
+    });
+    if (direct.length) return direct;
+
+    // Token-based match supporting mixed item + Indonesian nominal (e.g. "kopi 20k", "pengeluaran 50k")
+    const tokens = raw.split(/\s+/).filter(Boolean);
+    if (tokens.length > 1) {
+      return recent.filter((r) => {
+        const hay = `${r.item} ${r.kategori} ${r.nominal} ${r.tanggal} ${r.tipe}`.toLowerCase();
+        return tokens.every((tok) => {
+          const m = tok.match(/^[+-]?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i);
+          if (m) {
+            const n = parseIndonesianNominal(m[1], m[2]);
+            if (n > 0 && Number(r.nominal) === n) return true;
+          }
+          return hay.includes(tok.toLowerCase());
+        });
+      });
+    }
+    return [];
+  },
+
+  update(id, fields = {}) {
+    const existing = this.getById(id);
+    if (!existing) return null;
+
+    const nextTipe = fields.tipe !== undefined ? normalizeFinanceType(fields.tipe) : existing.tipe;
+    let nextItem = fields.item !== undefined ? String(fields.item || '').trim() : existing.item;
+    if (!nextItem) nextItem = nextTipe === 'PEMASUKAN' ? 'Uang Masuk' : 'Pengeluaran';
+
+    // When flipping between Pengeluaran <-> Pemasukan without custom item rename, swap generic label cleanly
+    if (fields.tipe !== undefined && fields.item === undefined) {
+      if (nextTipe === 'PEMASUKAN' && /^pengeluaran$/i.test(nextItem)) {
+        nextItem = 'Uang Masuk';
+      } else if (nextTipe === 'PENGELUARAN' && /^uang\s+masuk$|^pemasukan$/i.test(nextItem)) {
+        nextItem = 'Pengeluaran';
+      }
+    }
+
+    const nextNominal =
+      fields.nominal !== undefined && fields.nominal !== null && fields.nominal !== ''
+        ? Math.round(Number(fields.nominal))
+        : existing.nominal;
+    if (!Number.isFinite(nextNominal) || nextNominal <= 0) {
+      throw new Error('Nominal harus berupa angka positif.');
+    }
+
+    const nextTanggal =
+      fields.tanggal !== undefined && fields.tanggal
+        ? normalizeDateStr(fields.tanggal) || existing.tanggal
+        : existing.tanggal;
+
+    const itemChanged =
+      fields.item !== undefined && nextItem.toLowerCase() !== String(existing.item || '').toLowerCase();
+    const tipeChanged = fields.tipe !== undefined && nextTipe !== existing.tipe;
+    const rawKat =
+      fields.kategori !== undefined
+        ? fields.kategori
+        : tipeChanged || itemChanged
+          ? nextItem
+          : existing.kategori;
+    const nextKategori =
+      nextTipe === 'PEMASUKAN' ? normalizeIncomeCategory(rawKat || nextItem) : normalizeCategory(rawKat || nextItem);
+
+    db.prepare(
+      'UPDATE pengeluaran SET tanggal = ?, item = ?, nominal = ?, kategori = ?, tipe = ? WHERE id = ?'
+    ).run(nextTanggal, nextItem, nextNominal, nextKategori, nextTipe, Number(id));
+    return this.getById(id);
   },
 
   create({ tanggal, item, nominal, kategori = 'Lainnya', tipe = 'PENGELUARAN' }) {

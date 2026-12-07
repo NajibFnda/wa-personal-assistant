@@ -3327,4 +3327,229 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     // Clean up Budi
     contactRepo.remove(budi.id);
   });
+
+  it('22. Finance Shorthand (+/-), Thousand Dots, Protest-to-Recap Guard, and WA Transaction Edit/Undo (/ut, /ht)', async () => {
+    const { handleSlashCommand } = await import('../src/services/commands.js');
+    const { applyFinanceSafetyGuard, tryLocalFastIntent } = await import('../src/services/gemini.js');
+    const { pengeluaranRepo } = await import('../src/config/db.js');
+    const { parseIndonesianNominal } = await import('../src/utils/time.js');
+
+    const now = new Date('2026-12-07T07:05:00+07:00');
+
+    // Clean existing finance rows in test DB so balance checks are deterministic
+    for (const row of pengeluaranRepo.list({})) {
+      pengeluaranRepo.remove(row.id);
+    }
+
+    // 1. parseIndonesianNominal handles shorthand, decimal jt, and Indonesian thousand dots
+    assert.equal(parseIndonesianNominal('50', 'k'), 50000);
+    assert.equal(parseIndonesianNominal('50', 'rb'), 50000);
+    assert.equal(parseIndonesianNominal('1.5', 'jt'), 1500000);
+    assert.equal(parseIndonesianNominal('1,5', 'jt'), 1500000);
+    assert.equal(parseIndonesianNominal('50.000', ''), 50000);
+    assert.equal(parseIndonesianNominal('1.500.000', ''), 1500000);
+    assert.equal(parseIndonesianNominal('Rp 50.000', ''), 50000);
+    assert.equal(parseIndonesianNominal('50000', ''), 50000);
+
+    // 2. Signed "+" shorthand -> CATAT_PEMASUKAN (0ms fast-path)
+    const plusBare = tryLocalFastIntent({ text: '+50k', hasMedia: false, now });
+    assert.equal(plusBare?.intent, 'CATAT_PEMASUKAN');
+    assert.equal(plusBare?.payload?.expenses?.[0]?.nominal, 50000);
+    assert.equal(plusBare?.payload?.expenses?.[0]?.item, 'Uang Masuk');
+    const execPlusBare = await executeIntent({ result: plusBare, rawText: '+50k', now });
+    assert.match(execPlusBare.text, /Pemasukan Tercatat/i);
+    assert.match(execPlusBare.text, /\+Rp 50\.000/);
+
+    const plusLabel = tryLocalFastIntent({ text: '+50rb uang saku', hasMedia: false, now });
+    assert.equal(plusLabel?.intent, 'CATAT_PEMASUKAN');
+    assert.equal(plusLabel?.payload?.expenses?.[0]?.nominal, 50000);
+    assert.equal(plusLabel?.payload?.expenses?.[0]?.kategori, 'Uang Saku');
+
+    const plusDots = tryLocalFastIntent({ text: '+50.000', hasMedia: false, now });
+    assert.equal(plusDots?.intent, 'CATAT_PEMASUKAN');
+    assert.equal(plusDots?.payload?.expenses?.[0]?.nominal, 50000);
+
+    const plusRp = tryLocalFastIntent({ text: '+Rp 1.500.000 gaji', hasMedia: false, now });
+    assert.equal(plusRp?.intent, 'CATAT_PEMASUKAN');
+    assert.equal(plusRp?.payload?.expenses?.[0]?.nominal, 1500000);
+    assert.equal(plusRp?.payload?.expenses?.[0]?.kategori, 'Gaji & Freelance');
+
+    const plusMulti = tryLocalFastIntent({ text: '+50k, +25k cashback', hasMedia: false, now });
+    assert.equal(plusMulti?.intent, 'CATAT_PEMASUKAN');
+    assert.equal(plusMulti?.payload?.expenses?.length, 2);
+    assert.equal(plusMulti?.payload?.expenses?.[1]?.nominal, 25000);
+
+    // 3. Signed "-" shorthand -> CATAT_PENGELUARAN (0ms fast-path)
+    const minusBare = tryLocalFastIntent({ text: '-50k', hasMedia: false, now });
+    assert.equal(minusBare?.intent, 'CATAT_PENGELUARAN');
+    assert.equal(minusBare?.payload?.expenses?.[0]?.nominal, 50000);
+    assert.equal(minusBare?.payload?.expenses?.[0]?.item, 'Pengeluaran');
+
+    const minusKopi = tryLocalFastIntent({ text: '-20k kopi', hasMedia: false, now });
+    assert.equal(minusKopi?.intent, 'CATAT_PENGELUARAN');
+    assert.equal(minusKopi?.payload?.expenses?.[0]?.nominal, 20000);
+    assert.equal(minusKopi?.payload?.expenses?.[0]?.kategori, 'Makan & Minum');
+
+    const minusDots = tryLocalFastIntent({ text: '-18.000 makan siang', hasMedia: false, now });
+    assert.equal(minusDots?.intent, 'CATAT_PENGELUARAN');
+    assert.equal(minusDots?.payload?.expenses?.[0]?.nominal, 18000);
+
+    // 4. Thousand dots & tambah saldo in regular income/expense + REKAP_PENGELUARAN not hijacked by CARI_VAULT
+    const masukDot = tryLocalFastIntent({ text: 'masuk 50.000', hasMedia: false, now });
+    assert.equal(masukDot?.intent, 'CATAT_PEMASUKAN');
+    assert.equal(masukDot?.payload?.expenses?.[0]?.nominal, 50000);
+
+    const tambahSaldo = tryLocalFastIntent({ text: 'tambah saldo 75k', hasMedia: false, now });
+    assert.equal(tambahSaldo?.intent, 'CATAT_PEMASUKAN');
+    assert.equal(tambahSaldo?.payload?.expenses?.[0]?.nominal, 75000);
+
+    const kopiDot = tryLocalFastIntent({ text: 'kopi 25.000', hasMedia: false, now });
+    assert.equal(kopiDot?.intent, 'CATAT_PENGELUARAN');
+    assert.equal(kopiDot?.payload?.expenses?.[0]?.nominal, 25000);
+
+    assert.equal(tryLocalFastIntent({ text: 'cek pemasukan', hasMedia: false, now })?.intent, 'REKAP_PENGELUARAN');
+    assert.equal(tryLocalFastIntent({ text: 'cek saldo', hasMedia: false, now })?.intent, 'REKAP_PENGELUARAN');
+    assert.equal(tryLocalFastIntent({ text: 'lihat keuangan', hasMedia: false, now })?.intent, 'REKAP_PENGELUARAN');
+
+    // 5. Safety guards: phone numbers, slang +1/-1, year bullets, mixed signs MUST NOT trigger finance
+    assert.equal(tryLocalFastIntent({ text: '+6281234567890', hasMedia: false, now }), null);
+    assert.equal(tryLocalFastIntent({ text: '+1', hasMedia: false, now }), null);
+    assert.equal(tryLocalFastIntent({ text: '-1', hasMedia: false, now }), null);
+    assert.equal(tryLocalFastIntent({ text: '+1 setuju', hasMedia: false, now }), null);
+    assert.equal(tryLocalFastIntent({ text: '- Laporan praktikum 2026', hasMedia: false, now }), null);
+    assert.equal(tryLocalFastIntent({ text: '+50k, -20k', hasMedia: false, now }), null);
+
+    // 6. Protest / Clarification Guard ("ko pengeluaran?" MUST NOT trigger REKAP_PENGELUARAN!)
+    // Seed a mistaken expense as latest transaction (matching screenshot scenario)
+    const wrongExp = pengeluaranRepo.create({
+      tanggal: '2026-12-07',
+      item: 'Pengeluaran',
+      nominal: 50000,
+      kategori: 'Lainnya',
+      tipe: 'PENGELUARAN',
+    });
+
+    for (const protestPhrase of ['ko pengeluaran?', 'kok jadi pengeluaran?', 'kenapa pengeluaran?', 'loh kok bukan pemasukan?']) {
+      const res = tryLocalFastIntent({ text: protestPhrase, hasMedia: false, now });
+      assert.equal(res?.intent, 'OBROLAN_BIASA', `"${protestPhrase}" must be OBROLAN_BIASA, not recap`);
+      assert.match(res.reply_message, /harusnya pemasukan/i);
+      assert.match(res.reply_message, /\/ut pemasukan/i);
+    }
+
+    // Post-LLM safety guard catches hallucinated REKAP/CATAT even if a message reaches Groq/Gemini
+    const guardedProtest = applyFinanceSafetyGuard(
+      { intent: 'REKAP_PENGELUARAN', reply_message: 'Berikut rekap:', payload: {} },
+      'kok catatan tadi keliru ya?'
+    );
+    assert.equal(guardedProtest.intent, 'OBROLAN_BIASA');
+    assert.match(guardedProtest.reply_message, /harusnya pemasukan/i);
+
+    const guardedPlus = applyFinanceSafetyGuard(
+      {
+        intent: 'CATAT_PENGELUARAN',
+        reply_message: 'Pengeluaran 50.000 sudah dicatat.',
+        payload: { expenses: [{ item: 'Pengeluaran', nominal: 50000, kategori: 'Lainnya' }] },
+      },
+      '+50k'
+    );
+    assert.equal(guardedPlus.intent, 'CATAT_PEMASUKAN');
+    assert.equal(guardedPlus.payload.expenses[0].item, 'Uang Masuk');
+
+    const guardedMinus = applyFinanceSafetyGuard(
+      {
+        intent: 'CATAT_PEMASUKAN',
+        reply_message: 'Pemasukan 50.000 sudah dicatat.',
+        payload: { expenses: [{ item: 'Uang Masuk', nominal: 50000, kategori: 'Lainnya' }] },
+      },
+      '-50k'
+    );
+    assert.equal(guardedMinus.intent, 'CATAT_PENGELUARAN');
+    assert.equal(guardedMinus.payload.expenses[0].item, 'Pengeluaran');
+
+    // 7. Natural Language Correction (UBAH_KEUANGAN) & Undo/Delete (HAPUS_KEUANGAN)
+    // "harusnya pemasukan" flips latest mistaken expense to PEMASUKAN & swaps generic "Pengeluaran" -> "Uang Masuk"
+    const flipIntent = tryLocalFastIntent({ text: 'harusnya pemasukan', hasMedia: false, now });
+    assert.equal(flipIntent?.intent, 'UBAH_KEUANGAN');
+    assert.equal(flipIntent?.payload?.tipe_keuangan, 'PEMASUKAN');
+    const flipExec = await executeIntent({ result: flipIntent, rawText: 'harusnya pemasukan', now });
+    assert.match(flipExec.text, /Transaksi Keuangan Diperbarui/i);
+    assert.match(flipExec.text, /Pemasukan.*Uang Masuk.*\+Rp 50\.000/i);
+    const afterFlip = pengeluaranRepo.getById(wrongExp.id);
+    assert.equal(afterFlip.tipe, 'PEMASUKAN');
+    assert.equal(afterFlip.item, 'Uang Masuk');
+
+    // "ubah transaksi terakhir jadi 75k" MUST NOT be hijacked by UBAH_VAULT!
+    const editNomIntent = tryLocalFastIntent({ text: 'ubah transaksi terakhir jadi 75k', hasMedia: false, now });
+    assert.equal(editNomIntent?.intent, 'UBAH_KEUANGAN');
+    assert.equal(editNomIntent?.payload?.nominal, 75000);
+    await executeIntent({ result: editNomIntent, rawText: 'ubah transaksi terakhir jadi 75k', now });
+    assert.equal(pengeluaranRepo.getById(wrongExp.id).nominal, 75000);
+
+    // "ganti nama transaksi terakhir jadi uang saku"
+    const editNameIntent = tryLocalFastIntent({
+      text: 'ganti nama transaksi terakhir jadi uang saku',
+      hasMedia: false,
+      now,
+    });
+    assert.equal(editNameIntent?.intent, 'UBAH_KEUANGAN');
+    assert.equal(editNameIntent?.payload?.nama_baru, 'Uang saku');
+    await executeIntent({ result: editNameIntent, rawText: 'ganti nama transaksi terakhir jadi uang saku', now });
+    const afterRename = pengeluaranRepo.getById(wrongExp.id);
+    assert.equal(afterRename.item, 'Uang saku');
+    assert.equal(afterRename.kategori, 'Uang Saku');
+
+    // "ubah jadi pengeluaran" flips back without being hijacked by UBAH_VAULT
+    const flipBackIntent = tryLocalFastIntent({ text: 'ubah jadi pengeluaran', hasMedia: false, now });
+    assert.equal(flipBackIntent?.intent, 'UBAH_KEUANGAN');
+    assert.equal(flipBackIntent?.payload?.tipe_keuangan, 'PENGELUARAN');
+    await executeIntent({ result: flipBackIntent, rawText: 'ubah jadi pengeluaran', now });
+    assert.equal(pengeluaranRepo.getById(wrongExp.id).tipe, 'PENGELUARAN');
+
+    // "hapus transaksi terakhir" deletes wrongExp
+    const delLastIntent = tryLocalFastIntent({ text: 'hapus transaksi terakhir', hasMedia: false, now });
+    assert.equal(delLastIntent?.intent, 'HAPUS_KEUANGAN');
+    const delLastExec = await executeIntent({ result: delLastIntent, rawText: 'hapus transaksi terakhir', now });
+    assert.match(delLastExec.text, /Transaksi Keuangan Dihapus/i);
+    assert.equal(pengeluaranRepo.getById(wrongExp.id), null);
+
+    // 8. Slash Commands: /pm 50k, /k 50.000, /ut, /ht, /help
+    const slashPm = await handleSlashCommand({ text: '/pm 50k', now });
+    assert.match(slashPm.text, /Pemasukan Tercatat/i);
+    assert.match(slashPm.text, /\+Rp 50\.000/);
+
+    const slashK = await handleSlashCommand({ text: '/k 50.000', now });
+    assert.match(slashK.text, /Pengeluaran Tercatat/i);
+    assert.match(slashK.text, /-Rp 50\.000/);
+    const latestK = pengeluaranRepo.getLatest();
+    assert.equal(latestK.tipe, 'PENGELUARAN');
+    assert.equal(latestK.nominal, 50000);
+
+    const slashUtList = await handleSlashCommand({ text: '/ut', now });
+    assert.match(slashUtList.text, new RegExp(`#${latestK.id}`));
+
+    const slashUtFlip = await handleSlashCommand({ text: '/ut pemasukan', now });
+    assert.match(slashUtFlip.text, /Transaksi Keuangan Diperbarui/i);
+    assert.equal(pengeluaranRepo.getById(latestK.id).tipe, 'PEMASUKAN');
+    assert.equal(pengeluaranRepo.getById(latestK.id).item, 'Uang Masuk');
+
+    const slashUtPipe = await handleSlashCommand({
+      text: `/ut #${latestK.id} | pengeluaran | Bensin | 30.000`,
+      now,
+    });
+    assert.match(slashUtPipe.text, /Bensin/);
+    const afterPipe = pengeluaranRepo.getById(latestK.id);
+    assert.equal(afterPipe.tipe, 'PENGELUARAN');
+    assert.equal(afterPipe.item, 'Bensin');
+    assert.equal(afterPipe.nominal, 30000);
+    assert.equal(afterPipe.kategori, 'Transportasi');
+
+    const slashHt = await handleSlashCommand({ text: '/ht', now });
+    assert.match(slashHt.text, /Transaksi Keuangan Dihapus/i);
+    assert.equal(pengeluaranRepo.getById(latestK.id), null);
+
+    const helpText = await handleSlashCommand({ text: '/help', now });
+    assert.match(helpText.text, /\+50k/);
+    assert.match(helpText.text, /\/ut/);
+    assert.match(helpText.text, /\/ht/);
+  });
 });

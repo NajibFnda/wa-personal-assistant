@@ -46,6 +46,7 @@ import {
   normalizeDeadline,
   normalizeHari,
   normalizeJam,
+  parseIndonesianNominal,
   shiftDateStr,
 } from '../utils/time.js';
 import { checkBudgetThresholds } from './budget.js';
@@ -1338,6 +1339,129 @@ export async function executeIntent({
       if (expCatLines) parts.push(`\n*Rincian Pengeluaran:*\n${expCatLines}`);
 
       return { text: parts.join('\n') };
+    }
+
+    case 'UBAH_KEUANGAN': {
+      const query = String(payload.kata_kunci || 'terakhir').trim() || 'terakhir';
+      const filterTipe =
+        payload.filter_tipe && ['PEMASUKAN', 'PENGELUARAN'].includes(String(payload.filter_tipe).toUpperCase())
+          ? String(payload.filter_tipe).toUpperCase()
+          : undefined;
+      const matches = pengeluaranRepo.findRecentByQuery(query, filterTipe ? { tipe: filterTipe } : {});
+      const target = matches[0] || null;
+      if (!target) {
+        return {
+          text:
+            `Tidak menemukan transaksi keuangan yang cocok dengan *"${query}"*.\n` +
+            `_Ketik \`/ut\` untuk melihat 5 transaksi terbaru beserta ID-nya._`,
+        };
+      }
+
+      const patch = {};
+      if (
+        payload.tipe_keuangan &&
+        ['PEMASUKAN', 'PENGELUARAN'].includes(String(payload.tipe_keuangan).toUpperCase())
+      ) {
+        patch.tipe = String(payload.tipe_keuangan).toUpperCase();
+      }
+      const nextName = String(payload.nama_baru || payload.judul || '').trim();
+      if (nextName) {
+        patch.item = nextName;
+      }
+      if (payload.nominal !== undefined && payload.nominal !== null && payload.nominal !== '') {
+        let parsedNom = Number(payload.nominal);
+        if (!Number.isFinite(parsedNom) || parsedNom <= 0) {
+          const nm = String(payload.nominal)
+            .trim()
+            .match(/^[+-]?\s*(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(rb|ribu|k|jt|juta)?$/i);
+          parsedNom = nm ? parseIndonesianNominal(nm[1], nm[2]) : 0;
+        }
+        if (Number.isFinite(parsedNom) && parsedNom > 0) {
+          patch.nominal = Math.round(parsedNom);
+        }
+      }
+      if (payload.tanggal) {
+        const cleanTgl = normalizeDateStr(payload.tanggal);
+        if (cleanTgl) patch.tanggal = cleanTgl;
+      }
+      if (payload.kategori) {
+        patch.kategori = String(payload.kategori).trim();
+      }
+
+      if (!Object.keys(patch).length) {
+        const sign = target.tipe === 'PEMASUKAN' ? '+' : '-';
+        const flip = target.tipe === 'PEMASUKAN' ? 'pengeluaran' : 'pemasukan';
+        return {
+          text:
+            `✏️ *Transaksi Ditemukan (\`#${target.id}\`):*\n` +
+            `• ${target.item} — *${sign}${formatRupiah(target.nominal)}* _(${target.tipe === 'PEMASUKAN' ? 'Pemasukan' : 'Pengeluaran'} · ${target.kategori} · ${target.tanggal})_\n\n` +
+            `Sebutkan perubahannya, contoh:\n` +
+            `• *"harusnya ${flip}"* atau \`/ut ${flip}\`\n` +
+            `• *"ubah transaksi terakhir jadi 75k"* atau \`/ut #${target.id} | ${flip} | 75k\``,
+        };
+      }
+
+      let updated;
+      try {
+        updated = pengeluaranRepo.update(target.id, patch);
+      } catch (err) {
+        return { text: `⚠️ ${err.message}` };
+      }
+
+      emitDataChange('pengeluaran', 'whatsapp');
+      if (updated.tipe === 'PENGELUARAN') {
+        checkBudgetThresholds(updated.tanggal.slice(0, 7)).catch(() => {});
+      }
+
+      const oldSign = target.tipe === 'PEMASUKAN' ? '+' : '-';
+      const newSign = updated.tipe === 'PEMASUKAN' ? '+' : '-';
+      const oldLabel = target.tipe === 'PEMASUKAN' ? 'Pemasukan' : 'Pengeluaran';
+      const newLabel = updated.tipe === 'PEMASUKAN' ? 'Pemasukan' : 'Pengeluaran';
+      const allTime = pengeluaranRepo.getAllTimeTotals();
+      const totalPrefix = allTime.balance > 0 ? '+' : allTime.balance < 0 ? '-' : '';
+      const totalSaldoStr = `${totalPrefix}${formatRupiah(Math.abs(allTime.balance))}`;
+
+      return {
+        text:
+          `✅ *Transaksi Keuangan Diperbarui (\`#${updated.id}\`)*\n` +
+          `• Sebelumnya: ${oldLabel} — ${target.item} (*${oldSign}${formatRupiah(target.nominal)}*, _${target.kategori}_)\n` +
+          `• Sekarang: *${newLabel}* — *${updated.item}* (*${newSign}${formatRupiah(updated.nominal)}*, _${updated.kategori}_)\n` +
+          `• Tanggal: ${updated.tanggal}\n\n` +
+          `💰 *Saldo Bersih Keseluruhan:* ${totalSaldoStr}`,
+      };
+    }
+
+    case 'HAPUS_KEUANGAN': {
+      const query = String(payload.kata_kunci || 'terakhir').trim() || 'terakhir';
+      const filterTipe =
+        payload.tipe_keuangan && ['PEMASUKAN', 'PENGELUARAN'].includes(String(payload.tipe_keuangan).toUpperCase())
+          ? String(payload.tipe_keuangan).toUpperCase()
+          : undefined;
+      const matches = pengeluaranRepo.findRecentByQuery(query, filterTipe ? { tipe: filterTipe } : {});
+      const target = matches[0] || null;
+      if (!target) {
+        return {
+          text:
+            `Tidak menemukan transaksi keuangan yang cocok dengan *"${query}"*.\n` +
+            `_Ketik \`/ut\` untuk melihat 5 transaksi terbaru beserta ID-nya._`,
+        };
+      }
+
+      pengeluaranRepo.remove(target.id);
+      emitDataChange('pengeluaran', 'whatsapp');
+
+      const sign = target.tipe === 'PEMASUKAN' ? '+' : '-';
+      const label = target.tipe === 'PEMASUKAN' ? 'Pemasukan' : 'Pengeluaran';
+      const allTime = pengeluaranRepo.getAllTimeTotals();
+      const totalPrefix = allTime.balance > 0 ? '+' : allTime.balance < 0 ? '-' : '';
+      const totalSaldoStr = `${totalPrefix}${formatRupiah(Math.abs(allTime.balance))}`;
+
+      return {
+        text:
+          `🗑️ *Transaksi Keuangan Dihapus (\`#${target.id}\`)*\n` +
+          `• ${label}: *${target.item}* — *${sign}${formatRupiah(target.nominal)}* _(${target.kategori}, ${target.tanggal})_\n\n` +
+          `💰 *Saldo Bersih Keseluruhan:* ${totalSaldoStr}`,
+      };
     }
 
     case 'TAMBAH_REMINDER': {

@@ -451,6 +451,32 @@ export function formatRupiah(amount) {
 }
 
 /**
+ * Parse Indonesian shorthand/formatted nominal string into integer Rupiah.
+ * Supports: "50k", "50rb", "1.5jt", "1,5jt", "50.000", "1.500.000", "50000", "Rp 50.000".
+ */
+export function parseIndonesianNominal(numStr, unitStr = '') {
+  const raw = String(numStr || '').trim().replace(/^rp\.?\s*/i, '');
+  if (!raw) return 0;
+  const unit = String(unitStr || '').trim().toLowerCase();
+  let mult = 1;
+  if (unit === 'rb' || unit === 'ribu' || unit === 'k') mult = 1000;
+  else if (unit === 'jt' || unit === 'juta') mult = 1000000;
+
+  let cleaned = raw;
+  if (!unit && /^\d{1,3}(?:\.\d{3})+$/.test(cleaned)) {
+    cleaned = cleaned.replace(/\./g, '');
+  } else if (!unit && /^\d{1,3}(?:,\d{3})+$/.test(cleaned)) {
+    cleaned = cleaned.replace(/,/g, '');
+  } else {
+    cleaned = cleaned.replace(',', '.');
+  }
+
+  const parsed = Number(cleaned);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  return Math.round(parsed * mult);
+}
+
+/**
  * Format countdown string from WIB deadline string.
  */
 export function formatCountdown(deadlineStr, now = new Date()) {
