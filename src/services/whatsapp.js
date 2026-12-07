@@ -1479,78 +1479,149 @@ export async function executeIntent({
     }
 
     case 'SIMPAN_KONTAK': {
-      const namaAlias = String(payload.target_kontak || payload.judul || '').trim();
-      const namaLengkap = String(payload.nama_lengkap || '').trim();
-      const nomorCand = String(payload.nomor_wa || '').trim() ||
-        normalizeWaPhone(String(payload.kata_kunci || '')) ||
-        normalizeWaPhone(String(payload.isi_catatan || '')) ||
-        '';
-      const cleanNomor = nomorCand ? normalizeWaPhone(nomorCand) : '';
+      const rawBatch =
+        Array.isArray(payload.contacts) && payload.contacts.length > 0 ? payload.contacts : [payload];
+      const isMultiBatch = rawBatch.length > 1;
+      const looksLikeDocScan = /\b(kartu\s+keluarga|\bkk\b|ktp|daftar|tabel|semua\s+orang|beberapa\s+orang)\b/i.test(
+        String(rawText || '')
+      );
+      const shouldAttachAvatar = !isMultiBatch && !looksLikeDocScan && Boolean(mediaBuffer && mediaType === 'image');
 
-      const fields = {};
-      if (namaAlias) fields.nama = namaAlias;
-      if (namaLengkap) fields.nama_lengkap = namaLengkap;
-      if (!fields.nama && fields.nama_lengkap) fields.nama = fields.nama_lengkap;
-      if (cleanNomor) fields.nomor = cleanNomor;
-      if (payload.nik) fields.nik = String(payload.nik).trim();
-      if (payload.tanggal_lahir) fields.tanggal_lahir = String(payload.tanggal_lahir).trim();
-      if (payload.umur !== undefined && payload.umur !== null && payload.umur !== '') {
-        fields.umur = payload.umur;
-      }
-      if (payload.alamat) fields.alamat = String(payload.alamat).trim();
-      if (payload.relasi) fields.relasi = String(payload.relasi).trim();
-      const noteText = String(payload.isi_catatan || '').trim();
-      if (noteText && normalizeWaPhone(noteText) !== cleanNomor) {
-        fields.catatan = noteText;
-      }
+      const buildContactFields = (item, allowFallbackKeys = false) => {
+        const namaAlias = String(item?.target_kontak || item?.nama || item?.judul || '').trim();
+        const namaLengkap = String(item?.nama_lengkap || '').trim();
+        const nomorCand =
+          String(item?.nomor_wa || item?.nomor || '').trim() ||
+          (allowFallbackKeys
+            ? normalizeWaPhone(String(item?.kata_kunci || '')) ||
+              normalizeWaPhone(String(item?.isi_catatan || '')) ||
+              ''
+            : '');
+        const cleanNomor = nomorCand ? normalizeWaPhone(nomorCand) : '';
 
-      if (!fields.nama) {
+        const fields = {};
+        if (namaAlias) fields.nama = namaAlias;
+        if (namaLengkap) fields.nama_lengkap = namaLengkap;
+        if (!fields.nama && fields.nama_lengkap) fields.nama = fields.nama_lengkap;
+        if (cleanNomor) fields.nomor = cleanNomor;
+        if (item?.nik) fields.nik = String(item.nik).trim();
+        if (item?.tanggal_lahir) fields.tanggal_lahir = String(item.tanggal_lahir).trim();
+        if (item?.umur !== undefined && item?.umur !== null && item?.umur !== '') {
+          fields.umur = item.umur;
+        }
+        if (item?.alamat) fields.alamat = String(item.alamat).trim();
+        if (item?.relasi) fields.relasi = String(item.relasi).trim();
+        const noteText = String(item?.isi_catatan || item?.catatan || '').trim();
+        if (noteText && normalizeWaPhone(noteText) !== cleanNomor) {
+          fields.catatan = noteText;
+        }
+        return fields;
+      };
+
+      const validItems = rawBatch
+        .map((item) => buildContactFields(item, !isMultiBatch))
+        .filter((f) => Boolean(f.nama));
+
+      if (!validItems.length) {
         return {
           text:
             'Format simpan kontak belum lengkap.\n' +
             '• Simpan cepat WA: *"simpan kontak pacar 08123456789"*\n' +
-            '• Simpan data diri lengkap: *"simpan data diri Rina Putri, NIK 3201..., lahir 14 Mei 2003, alamat Bandung, WA 0812..."*',
+            '• Simpan data diri lengkap: *"simpan data diri Rina Putri, NIK 3201..., lahir 14 Mei 2003, alamat Bandung, WA 0812..."*\n' +
+            '• Simpan banyak orang sekaligus: kirim daftar bernomor / per baris atau foto Kartu Keluarga (KK).',
         };
       }
 
-      if (mediaBuffer && mediaType === 'image') {
-        fields.foto_path = saveMediaBuffer(
+      if (shouldAttachAvatar && validItems.length === 1) {
+        validItems[0].foto_path = saveMediaBuffer(
           getActiveUploadsDir('contacts'),
           'uploads/contacts',
           mediaBuffer,
           mimeType,
-          fileName || fields.nama
+          fileName || validItems[0].nama
         );
       }
 
-      let saved;
-      try {
-        const existingByPhone = cleanNomor ? contactRepo.findByNameOrNumber(cleanNomor, now) : null;
-        const existingByName = !existingByPhone
-          ? contactRepo
-              .list({}, now)
-              .find(
-                (c) =>
-                  c.nama.toLowerCase() === fields.nama.toLowerCase() ||
-                  (fields.nama_lengkap && c.nama_lengkap.toLowerCase() === fields.nama_lengkap.toLowerCase()) ||
-                  (c.nama_lengkap && c.nama_lengkap.toLowerCase() === fields.nama.toLowerCase())
-              )
-          : null;
-        const existing = existingByPhone || existingByName;
-        saved = existing ? contactRepo.update(existing.id, fields, now) : contactRepo.create(fields, now);
-      } catch (err) {
-        return { text: `⚠️ ${err.message}` };
+      const results = [];
+      const errors = [];
+      for (const fields of validItems) {
+        try {
+          const res = contactRepo.saveWithDedupe(fields, now);
+          results.push(res);
+        } catch (err) {
+          errors.push(`• ${fields.nama_lengkap || fields.nama}: ${err.message}`);
+        }
       }
 
-      emitDataChange('contacts', 'whatsapp');
-      emitDataChange('outbound', 'whatsapp');
-      emitDataChange('wishlist', 'whatsapp');
+      if (!results.length) {
+        return { text: `⚠️ Gagal menyimpan kontak:\n${errors.join('\n')}` };
+      }
 
-      const syncNote = saved.tanggal_lahir
-        ? `\n\n🎉 _Otomatis tersinkron ke Momen Spesial: *Ulang Tahun ${saved.display_name || saved.nama}* (Tahunan)._`
-        : '';
+      const changedCount = results.filter((r) => r.action !== 'unchanged').length;
+      if (changedCount > 0) {
+        emitDataChange('contacts', 'whatsapp');
+        emitDataChange('outbound', 'whatsapp');
+        emitDataChange('wishlist', 'whatsapp');
+      }
+
+      // Single contact response
+      if (results.length === 1 && !errors.length) {
+        const { contact: saved, action } = results[0];
+        const heading =
+          action === 'unchanged'
+            ? 'ℹ️ *Kontak Sudah Ada (Data Sama, Tidak Diduplikasi)*'
+            : action === 'updated'
+              ? '✏️ *Profil Kontak Diperbarui (Tanpa Duplikat)*'
+              : '✅ *Profil Kontak Tersimpan*';
+        const syncNote =
+          saved.tanggal_lahir && action !== 'unchanged'
+            ? `\n\n🎉 _Otomatis tersinkron ke Momen Spesial: *Ulang Tahun ${saved.display_name || saved.nama}* (Tahunan)._`
+            : saved.tanggal_lahir
+              ? `\n\n🎉 _Momen Spesial *Ulang Tahun ${saved.display_name || saved.nama}* sudah aktif._`
+              : '';
+        return {
+          text: `${formatContactCard(saved, { heading })}${syncNote}`,
+        };
+      }
+
+      // Multi-person batch summary response
+      const createdCount = results.filter((r) => r.action === 'created').length;
+      const updatedCount = results.filter((r) => r.action === 'updated').length;
+      const unchangedCount = results.filter((r) => r.action === 'unchanged').length;
+      const syncedBirthCount = results.filter((r) => r.contact.tanggal_lahir).length;
+
+      const summaryBits = [];
+      if (createdCount) summaryBits.push(`✅ Baru: *${createdCount}*`);
+      if (updatedCount) summaryBits.push(`✏️ Diperbarui: *${updatedCount}*`);
+      if (unchangedCount) summaryBits.push(`ℹ️ Sudah sama (skip duplikat): *${unchangedCount}*`);
+
+      const lines = results.map(({ contact: c, action }, idx) => {
+        const tag =
+          action === 'created' ? '[Baru]' : action === 'updated' ? '[Diperbarui]' : '[Sudah Ada]';
+        const meta = [];
+        if (c.nik) meta.push(`NIK \`${c.nik}\``);
+        if (c.tanggal_lahir) {
+          meta.push(`Lahir ${c.tanggal_lahir}${c.umur !== null && c.umur !== undefined ? ` (${c.umur} th)` : ''}`);
+        } else if (c.umur !== null && c.umur !== undefined) {
+          meta.push(`${c.umur} th`);
+        }
+        if (c.nomor) meta.push(`WA \`${c.nomor}\``);
+        if (c.relasi) meta.push(c.relasi);
+        const addrLine = c.alamat ? `\n    📍 ${c.alamat}` : '';
+        return `${idx + 1}. *${c.display_name || c.nama}* _${tag}_${meta.length ? `\n    ${meta.join(' · ')}` : ''}${addrLine}`;
+      });
+
+      const birthdayNote =
+        syncedBirthCount > 0
+          ? `\n\n🎉 _${syncedBirthCount} profil bertanggal lahir otomatis tersinkron ke Momen Spesial ("Ulang Tahun <Nama>")._`
+          : '';
+      const errBlock = errors.length ? `\n\n⚠️ *Sebagian gagal diproses (${errors.length}):*\n${errors.join('\n')}` : '';
+
       return {
-        text: `${formatContactCard(saved, { heading: '✅ *Profil Kontak Tersimpan*' })}${syncNote}`,
+        text:
+          `📇 *Hasil Simpan Profil Kontak (${results.length} Orang)*\n` +
+          `${summaryBits.join(' • ')}\n\n` +
+          `${lines.join('\n\n')}${birthdayNote}${errBlock}`,
       };
     }
 

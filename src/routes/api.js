@@ -1639,11 +1639,13 @@ router.post('/contacts', optionalContactPhotoUpload, (req, res) => {
     if (wantsVip && body.nomor) {
       checkSharedVipPhoneConflict(req.user?.id || getCurrentUserId(), body.nomor);
     }
-    const saved = contactRepo.upsert(body);
-    emitDataChange('contacts', 'api');
-    emitDataChange('outbound', 'api');
-    emitDataChange('wishlist', 'api');
-    res.status(201).json(saved);
+    const { contact, action } = contactRepo.saveWithDedupe(body);
+    if (action !== 'unchanged') {
+      emitDataChange('contacts', 'api');
+      emitDataChange('outbound', 'api');
+      emitDataChange('wishlist', 'api');
+    }
+    res.status(action === 'created' ? 201 : 200).json({ ...contact, dedupeAction: action });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }

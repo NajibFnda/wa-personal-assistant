@@ -3648,33 +3648,30 @@ export async function handleSlashCommand({
           );
         }
 
-        let saved;
+        let saveRes;
         try {
-          const byPhone = fields.nomor ? contactRepo.findByNameOrNumber(fields.nomor) : null;
-          const byExactName =
-            !byPhone
-              ? contactRepo
-                  .list({}, now)
-                  .find(
-                    (c) =>
-                      c.nama.toLowerCase() === fields.nama.toLowerCase() ||
-                      (fields.nama_lengkap && c.nama_lengkap.toLowerCase() === fields.nama_lengkap.toLowerCase())
-                  )
-              : null;
-          const existing = byPhone || byExactName;
-          saved = existing ? contactRepo.update(existing.id, fields, now) : contactRepo.create(fields, now);
+          saveRes = contactRepo.saveWithDedupe(fields, now);
         } catch (err) {
           return { text: `⚠️ ${err.message}` };
         }
 
-        emitDataChange('contacts', 'whatsapp');
-        emitDataChange('outbound', 'whatsapp');
-        emitDataChange('wishlist', 'whatsapp');
+        const { contact: saved, action } = saveRes;
+        if (action !== 'unchanged') {
+          emitDataChange('contacts', 'whatsapp');
+          emitDataChange('outbound', 'whatsapp');
+          emitDataChange('wishlist', 'whatsapp');
+        }
+        const heading =
+          action === 'unchanged'
+            ? 'ℹ️ *Kontak Sudah Ada (Data Sama, Tidak Diduplikasi)*'
+            : action === 'updated'
+              ? '✏️ *Profil Kontak Diperbarui (Tanpa Duplikat)*'
+              : '✅ *Profil Kontak Tersimpan*';
         const syncNote = saved.tanggal_lahir
           ? `\n\n🎉 _Otomatis masuk ke Momen Spesial: *Ulang Tahun ${saved.display_name || saved.nama}* (Tahunan)._`
           : '';
         return {
-          text: `${formatContactCard(saved, { heading: '✅ *Profil Kontak Tersimpan*' })}${syncNote}`,
+          text: `${formatContactCard(saved, { heading })}${syncNote}`,
         };
       }
 

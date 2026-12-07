@@ -3552,4 +3552,186 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     assert.match(helpText.text, /\/ut/);
     assert.match(helpText.text, /\/ht/);
   });
+
+  it('23. Multi-Person Contact Batch Save (Text, TTL, KK/Photo AI Array) & Strict Anti-Duplicate Deduplication (WA, /kontak, API)', async () => {
+    const { tryLocalFastIntent } = await import('../src/services/gemini.js');
+    const { handleSlashCommand } = await import('../src/services/commands.js');
+    const { contactRepo, wishlistRepo } = await import('../src/config/db.js');
+
+    const now = new Date('2026-12-07T08:20:00+07:00');
+    const baselineCount = contactRepo.list({}, now).length;
+
+    // 1. Multi-person numbered list via 0ms fast-path -> extracts & saves ALL 3 people + syncs all 3 birthdays
+    const numberedMsg = [
+      'simpan data diri:',
+      '1. Andi Pratama, NIK 3201110101000001, lahir 10 Januari 2000, alamat Jl. Merdeka No. 1 Bandung, WA 081211110001',
+      '2. Sinta Lestari, NIK 3201110202010002, TTL: Jakarta, 22 Februari 2001, alamat Jl. Melati No. 2 Jakarta',
+      '3. Bagas Wijaya, NIK 3201110303020003, lahir 03/03/2002, alamat Surabaya, relasi Teman',
+    ].join('\n');
+
+    const fastBatch = tryLocalFastIntent({ text: numberedMsg, hasMedia: false, now });
+    assert.equal(fastBatch?.intent, 'SIMPAN_KONTAK');
+    assert.equal(fastBatch?.payload?.contacts?.length, 3);
+    assert.equal(fastBatch.payload.contacts[1].tanggal_lahir, '2001-02-22');
+
+    const execBatch = await executeIntent({ result: fastBatch, rawText: numberedMsg, now });
+    assert.match(execBatch.text, /3 Orang/i);
+    assert.match(execBatch.text, /Baru:\s*\*3\*/);
+    assert.equal(contactRepo.list({}, now).length, baselineCount + 3);
+
+    const andi = contactRepo.findByNameOrNumber('3201110101000001', now);
+    const sinta = contactRepo.findByNameOrNumber('3201110202010002', now);
+    const bagas = contactRepo.findByNameOrNumber('3201110303020003', now);
+    assert.ok(andi && sinta && bagas);
+    assert.equal(sinta.tanggal_lahir, '2001-02-22');
+    for (const person of [andi, sinta, bagas]) {
+      const synced = wishlistRepo.list({ tipe: 'MOMEN' }).filter((m) => Number(m.contact_id) === Number(person.id));
+      assert.equal(synced.length, 1, `Expected exactly 1 synced birthday moment for ${person.nama}`);
+    }
+
+    // 2. Anti-duplicate: Resending the EXACT SAME 3 people (different case & date format) creates ZERO duplicates!
+    const exactRepeatMsg = [
+      'simpan data diri:',
+      'Nama: andi pratama',
+      'NIK: 3201110101000001',
+      'Tanggal Lahir: 10/01/2000',
+      'Alamat: jl. merdeka no. 1 bandung',
+      '',
+      'Nama: Sinta Lestari',
+      'NIK: 3201110202010002',
+      'TTL: Jakarta, 2001-02-22',
+      'Alamat: Jl. Melati No. 2 Jakarta',
+      '',
+      'Nama: Bagas Wijaya',
+      'NIK: 3201110303020003',
+      'Lahir: 3 Maret 2002',
+      'Alamat: Surabaya',
+    ].join('\n');
+
+    const fastRepeat = tryLocalFastIntent({ text: exactRepeatMsg, hasMedia: false, now });
+    assert.equal(fastRepeat?.intent, 'SIMPAN_KONTAK');
+    assert.equal(fastRepeat?.payload?.contacts?.length, 3);
+
+    const execRepeat = await executeIntent({ result: fastRepeat, rawText: exactRepeatMsg, now });
+    assert.match(execRepeat.text, /Sudah sama.*\*3\*/i);
+    assert.equal(contactRepo.list({}, now).length, baselineCount + 3, 'Must NOT duplicate existing identical contacts');
+    // Andi's existing WA phone number MUST be preserved even though omitted in the repeated message!
+    assert.equal(contactRepo.getById(andi.id, now).nomor, '6281211110001');
+
+    // 3. Repeated "Nama:" blocks WITHOUT blank lines + partial merge update on existing person + 1 brand new person
+    const noBlankMsg = [
+      'simpan data diri',
+      'Nama: Sinta Lestari',
+      'NIK: 3201110202010002',
+      'WA: 081222220002',
+      'Nama: Citra Dewi',
+      'NIK: 3201110404030004',
+      'Lahir: 14 April 2003',
+      'Alamat: Semarang',
+    ].join('\n');
+
+    const fastNoBlank = tryLocalFastIntent({ text: noBlankMsg, hasMedia: false, now });
+    assert.equal(fastNoBlank?.intent, 'SIMPAN_KONTAK');
+    assert.equal(fastNoBlank?.payload?.contacts?.length, 2);
+
+    const execNoBlank = await executeIntent({ result: fastNoBlank, rawText: noBlankMsg, now });
+    assert.match(execNoBlank.text, /Baru:\s*\*1\*/);
+    assert.match(execNoBlank.text, /Diperbarui:\s*\*1\*/);
+    assert.equal(contactRepo.list({}, now).length, baselineCount + 4);
+    const sintaUpdated = contactRepo.getById(sinta.id, now);
+    assert.equal(sintaUpdated.nomor, '6281222220002');
+    assert.equal(sintaUpdated.alamat, 'Jl. Melati No. 2 Jakarta', 'Existing address must be preserved on partial update');
+    const citra = contactRepo.findByNameOrNumber('3201110404030004', now);
+    assert.ok(citra);
+
+    // 4. Duplicate person inside the SAME batch (e.g. accidental double paste) + KK photo scan AI payload
+    const kkAiResult = {
+      intent: 'SIMPAN_KONTAK',
+      reply_message: 'Semua anggota keluarga dari KK sudah diekstrak!',
+      payload: {
+        contacts: [
+          {
+            nama_lengkap: 'Hendra Kusuma',
+            nik: '3201110505700005',
+            tanggal_lahir: '1970-05-05',
+            alamat: 'Jl. Kenanga No. 8, Depok',
+            relasi: 'Ayah',
+          },
+          {
+            nama_lengkap: 'Hendra Kusuma',
+            nik: '3201110505700005',
+            tanggal_lahir: '1970-05-05',
+            alamat: 'Jl. Kenanga No. 8, Depok',
+            relasi: 'Ayah',
+          },
+          {
+            nama_lengkap: 'Dewi Kusuma',
+            nik: '3201110606750006',
+            tanggal_lahir: '1975-06-06',
+            alamat: 'Jl. Kenanga No. 8, Depok',
+            relasi: 'Ibu',
+          },
+        ],
+      },
+    };
+    const execKk = await executeIntent({
+      result: kkAiResult,
+      rawText: 'simpan data diri dari foto kartu keluarga ini',
+      mediaBuffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      mediaType: 'image',
+      mimeType: 'image/png',
+      fileName: 'kk.png',
+      now,
+    });
+    assert.match(execKk.text, /Baru:\s*\*2\*/);
+    assert.match(execKk.text, /Sudah sama.*\*1\*/i);
+    assert.equal(contactRepo.list({}, now).length, baselineCount + 6);
+    const hendra = contactRepo.findByNameOrNumber('3201110505700005', now);
+    const dewi = contactRepo.findByNameOrNumber('3201110606750006', now);
+    assert.equal(hendra.foto_path, '', 'Multi-person KK scan must NOT be saved as individual avatar photo');
+    assert.equal(dewi.foto_path, '', 'Multi-person KK scan must NOT be saved as individual avatar photo');
+
+    // 5. Two distinct people with identical name but DIFFERENT NIK must NOT collide
+    const twinRes = contactRepo.saveWithDedupe(
+      { nama_lengkap: 'Andi Pratama', nik: '3201119999990099', tanggal_lahir: '1999-09-09', alamat: 'Medan' },
+      now
+    );
+    assert.equal(twinRes.action, 'created');
+    assert.notEqual(twinRes.contact.id, andi.id);
+
+    // 6. Web Dashboard POST /api/contacts deduplicates exact repeat (returns 200 + dedupeAction: 'unchanged')
+    const dupApiRes = await fetch(`${baseUrl}/api/contacts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        nama_lengkap: 'Citra Dewi',
+        nik: '3201110404030004',
+        tanggal_lahir: '2003-04-14',
+        alamat: 'Semarang',
+      }),
+    });
+    assert.equal(dupApiRes.status, 200);
+    const dupApiJson = await dupApiRes.json();
+    assert.equal(dupApiJson.id, citra.id);
+    assert.equal(dupApiJson.dedupeAction, 'unchanged');
+
+    // 7. Slash command /kontak + with identical data reports already exists without duplicating
+    const slashDup = await handleSlashCommand({
+      text: '/kontak + nama: Citra Dewi | nik: 3201110404030004 | lahir: 2003-04-14 | alamat: Semarang',
+      now,
+    });
+    assert.match(slashDup.text, /Sudah Ada/i);
+    assert.equal(contactRepo.list({}, now).length, baselineCount + 7);
+
+    // 8. Free-form multi-person text delegates to AI (returns null from fast-path instead of overwriting into 1 person!)
+    const messyMulti =
+      'simpan data diri keluargaku:\n1. Ayahku bernama Eko lahir 1968 di Solo\n2. Ibuku bernama Yuni lahir 1972 di Klaten';
+    assert.equal(tryLocalFastIntent({ text: messyMulti, hasMedia: false, now }), null);
+
+    // Cleanup contacts created in Test 23
+    for (const c of [andi, sinta, bagas, citra, hendra, dewi, twinRes.contact]) {
+      contactRepo.remove(c.id);
+    }
+    assert.equal(contactRepo.list({}, now).length, baselineCount);
+  });
 });

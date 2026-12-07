@@ -4665,7 +4665,13 @@ function bindFormsAndActions() {
       const syncMsg = saved?.tanggal_lahir
         ? ` Momen "Ulang Tahun ${saved.display_name || saved.nama}" otomatis tersinkron.`
         : '';
-      toast(`${id ? 'Profil kontak diperbarui.' : 'Profil kontak tersimpan.'}${syncMsg}`, 'success');
+      if (!id && saved?.dedupeAction === 'unchanged') {
+        toast('Kontak sudah ada dengan data yang sama (tidak diduplikasi).', 'info');
+      } else if (!id && saved?.dedupeAction === 'updated') {
+        toast(`Data kontak yang sudah ada berhasil diperbarui (tanpa duplikat).${syncMsg}`, 'success');
+      } else {
+        toast(`${id ? 'Profil kontak diperbarui.' : 'Profil kontak tersimpan.'}${syncMsg}`, 'success');
+      }
       loadContacts();
       loadOutbound();
       loadWishlist();

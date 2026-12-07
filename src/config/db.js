@@ -2936,26 +2936,178 @@ export const contactRepo = {
     return enriched;
   },
 
-  upsert(fields = {}, nowDate = new Date()) {
-    if (fields.id) {
-      const updated = this.update(fields.id, fields, nowDate);
-      if (updated) return updated;
+  findDuplicate(fields = {}, nowDate = new Date()) {
+    const normTxt = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const cleanNik = normalizeNik(fields.nik);
+    const cleanNomor = fields.nomor ? normalizeWaPhone(fields.nomor) : '';
+    const cleanBirth = fields.tanggal_lahir ? parseFlexibleBirthDate(fields.tanggal_lahir) : '';
+    const incomingNames = [...new Set([normTxt(fields.nama), normTxt(fields.nama_lengkap)].filter(Boolean))];
+
+    const allRows = db.prepare('SELECT * FROM target_contacts ORDER BY id ASC').all();
+
+    // 1. Strongest identifier: NIK (at least 6 digits)
+    if (cleanNik && cleanNik.length >= 6) {
+      const byNik = allRows.find((r) => {
+        const rNik = normalizeNik(r.nik);
+        return rNik && rNik === cleanNik;
+      });
+      if (byNik) return enrichContactRow(byNik, nowDate);
     }
 
+    // 2. WhatsApp phone number (unique per contact)
+    if (cleanNomor) {
+      const byPhone = allRows.find((r) => r.nomor && r.nomor === cleanNomor);
+      if (byPhone) {
+        const rNik = normalizeNik(byPhone.nik);
+        if (!(cleanNik && rNik && rNik !== cleanNik)) {
+          return enrichContactRow(byPhone, nowDate);
+        }
+      }
+    }
+
+    // 3. Exact case-insensitive name / full-name match (unless conflicting NIK or DOB proves different people)
+    if (incomingNames.length) {
+      const byName = allRows.find((r) => {
+        const rNames = [normTxt(r.nama), normTxt(r.nama_lengkap)].filter(Boolean);
+        if (!incomingNames.some((n) => rNames.includes(n))) return false;
+        const rNik = normalizeNik(r.nik);
+        if (cleanNik && rNik && rNik !== cleanNik) return false;
+        const rBirth = String(r.tanggal_lahir || '').trim();
+        if (cleanBirth && rBirth && rBirth !== cleanBirth) return false;
+        return true;
+      });
+      if (byName) return enrichContactRow(byName, nowDate);
+    }
+
+    return null;
+  },
+
+  saveWithDedupe(fields = {}, nowDate = new Date()) {
+    const normTxt = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+    if (fields.id) {
+      const updated = this.update(fields.id, fields, nowDate);
+      if (updated) return { contact: updated, action: 'updated' };
+    }
+
+    const rawNama = String(fields.nama ?? '').trim();
+    const rawNamaLengkap = String(fields.nama_lengkap ?? '').trim();
+    const cleanNama = rawNama || rawNamaLengkap;
+    if (!cleanNama) throw new Error('Nama atau nama lengkap kontak wajib diisi.');
+
     const rawNomor = String(fields.nomor ?? '').trim();
+    let cleanNomor = '';
     if (rawNomor) {
-      const cleanNomor = normalizeWaPhone(rawNomor);
+      cleanNomor = normalizeWaPhone(rawNomor);
       if (!cleanNomor) {
         throw new Error('Nomor WhatsApp tidak valid (gunakan format 08... atau 628...).');
       }
-      const existingByPhone = db.prepare('SELECT * FROM target_contacts WHERE nomor = ?').get(cleanNomor);
-      if (existingByPhone) {
-        const patch = { ...fields, nomor: cleanNomor };
-        return this.update(existingByPhone.id, patch, nowDate);
+    }
+
+    const rawBirth = String(fields.tanggal_lahir ?? '').trim();
+    let cleanBirth = '';
+    if (rawBirth) {
+      const parsedBirth = parseFlexibleBirthDate(rawBirth);
+      if (!parsedBirth) {
+        throw new Error('Format tanggal lahir tidak valid (gunakan YYYY-MM-DD atau DD/MM/YYYY).');
+      }
+      cleanBirth = parsedBirth;
+    }
+
+    const existing = this.findDuplicate(
+      {
+        ...fields,
+        nama: cleanNama,
+        nama_lengkap: rawNamaLengkap,
+        nomor: cleanNomor || undefined,
+        tanggal_lahir: cleanBirth || undefined,
+      },
+      nowDate
+    );
+
+    if (!existing) {
+      const created = this.create(fields, nowDate);
+      return { contact: created, action: 'created' };
+    }
+
+    const patch = {};
+    if (rawNamaLengkap && normTxt(rawNamaLengkap) !== normTxt(existing.nama_lengkap)) {
+      patch.nama_lengkap = rawNamaLengkap;
+    }
+
+    // Preserve distinct short alias when incoming batch only mirrors existing nama_lengkap
+    const incomingAliasDistinct =
+      rawNama &&
+      normTxt(rawNama) !== normTxt(existing.nama) &&
+      !(
+        existing.nama_lengkap &&
+        normTxt(rawNama) === normTxt(existing.nama_lengkap) &&
+        (!rawNamaLengkap || normTxt(rawNama) === normTxt(rawNamaLengkap))
+      );
+    if (incomingAliasDistinct) {
+      patch.nama = rawNama;
+    }
+
+    if (cleanNomor && cleanNomor !== String(existing.nomor || '')) {
+      patch.nomor = cleanNomor;
+    }
+
+    const cleanNik = normalizeNik(fields.nik);
+    if (cleanNik && cleanNik !== normalizeNik(existing.nik)) {
+      patch.nik = cleanNik;
+    }
+
+    if (cleanBirth && cleanBirth !== String(existing.tanggal_lahir || '')) {
+      patch.tanggal_lahir = cleanBirth;
+    }
+
+    if (!cleanBirth && !existing.tanggal_lahir && fields.umur !== undefined && fields.umur !== null && fields.umur !== '') {
+      const parsedUmur = parseOptionalUmur(fields.umur);
+      if (parsedUmur !== null && parsedUmur !== existing.umur) {
+        patch.umur = parsedUmur;
       }
     }
 
-    return this.create(fields, nowDate);
+    const cleanAlamat = String(fields.alamat ?? '').trim();
+    if (cleanAlamat && normTxt(cleanAlamat) !== normTxt(existing.alamat)) {
+      patch.alamat = cleanAlamat;
+    }
+
+    const cleanRelasi = String(fields.relasi ?? '').trim();
+    if (cleanRelasi && normTxt(cleanRelasi) !== normTxt(existing.relasi)) {
+      patch.relasi = cleanRelasi;
+    }
+
+    const cleanCatatan = String(fields.catatan ?? '').trim();
+    if (cleanCatatan && normTxt(cleanCatatan) !== normTxt(existing.catatan)) {
+      patch.catatan = cleanCatatan;
+    }
+
+    const cleanFoto = String(fields.foto_path ?? '').trim();
+    if (cleanFoto && cleanFoto !== String(existing.foto_path || '')) {
+      patch.foto_path = cleanFoto;
+    }
+
+    if (fields.can_use_bot !== undefined && fields.can_use_bot !== null && fields.can_use_bot !== '') {
+      const wantVip =
+        fields.can_use_bot === true || String(fields.can_use_bot) === 'true' || Number(fields.can_use_bot) === 1 ? 1 : 0;
+      const effectiveNomor = patch.nomor || existing.nomor;
+      const effectiveVip = effectiveNomor ? wantVip : 0;
+      if (effectiveVip !== (existing.can_use_bot ? 1 : 0)) {
+        patch.can_use_bot = effectiveVip;
+      }
+    }
+
+    if (Object.keys(patch).length === 0) {
+      return { contact: existing, action: 'unchanged' };
+    }
+
+    const updated = this.update(existing.id, patch, nowDate);
+    return { contact: updated, action: 'updated' };
+  },
+
+  upsert(fields = {}, nowDate = new Date()) {
+    return this.saveWithDedupe(fields, nowDate).contact;
   },
 
   setVipAccess(idOrQuery, enabled) {
