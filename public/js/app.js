@@ -1462,11 +1462,13 @@ function renderOverview(data) {
         <div>
           <div class="fw-600">${escapeHtml(j.nama)}</div>
           <div class="text-xs muted">${j.is_rutin ? `Rutin setiap ${escapeHtml(j.hari)}` : `Sekali jalan (${escapeHtml(j.tanggal)})`}</div>
+          ${renderScheduleLinkChip(j.link)}
         </div>
         <span class="pill pill-blue mono">${escapeHtml(j.jam)} WIB</span>
       </div>`
         )
         .join('');
+      renderIcons();
     }
   }
 
@@ -1595,6 +1597,22 @@ async function loadJadwal() {
   }
 }
 
+function renderScheduleLinkChip(rawUrl) {
+  const href = String(rawUrl || '').trim();
+  if (!/^https?:\/\//i.test(href)) return '';
+  let label = 'Buka Link Kelas';
+  try {
+    const host = new URL(href).hostname.replace(/^www\./, '').toLowerCase();
+    if (host.includes('meet.google.com')) label = 'Google Meet';
+    else if (host.includes('zoom.us')) label = 'Zoom Meeting';
+    else if (host.includes('teams.microsoft.com') || host.includes('teams.live.com')) label = 'MS Teams';
+    else if (host.includes('classroom.google.com')) label = 'Classroom';
+  } catch {
+    return '';
+  }
+  return `<div class="jadwal-link-row"><a class="jadwal-link-chip" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(href)}"><i data-lucide="video" class="icon-13" aria-hidden="true"></i><span>${escapeHtml(label)}</span><i data-lucide="external-link" class="icon-12" aria-hidden="true"></i></a></div>`;
+}
+
 function renderJadwal() {
   const tbody = $('#jadwal-tbody');
   const empty = $('#jadwal-empty');
@@ -1616,6 +1634,7 @@ function renderJadwal() {
             ? `<div class="text-xs muted" style="margin-top:3px;">Presensi • Ulang tiap ${Number(j.repeat_interval_min) || 20}m sampai balas OK${Number(j.ring_loud) === 1 ? ' • Dering Keras' : ''}</div>`
             : `<div class="text-xs muted" style="margin-top:3px;">Alarm Biasa • 1x pengingat${Number(j.ring_loud) === 1 ? ' • Dering Keras' : ''}</div>`
         }
+        ${renderScheduleLinkChip(j.link)}
       </td>
       <td><span class="pill ${j.is_rutin ? 'pill-blue' : 'pill-cyan'}">${j.is_rutin ? 'Rutin' : 'Sekali Jalan'}</span></td>
       <td>${j.is_rutin ? escapeHtml(j.hari || '-') : `${escapeHtml(j.hari || '')}, ${escapeHtml(j.tanggal || '-')}`}</td>
@@ -1667,6 +1686,7 @@ function renderJadwal() {
       $('#jadwal-hari').value = item.hari || 'Senin';
       $('#jadwal-tanggal').value = item.tanggal || getTodayWibStr();
       $('#jadwal-jam').value = item.jam;
+      if ($('#jadwal-link')) $('#jadwal-link').value = item.link || '';
       if ($('#jadwal-repeat-ok')) $('#jadwal-repeat-ok').checked = Number(item.repeat_until_ok) === 1;
       if ($('#jadwal-repeat-interval')) $('#jadwal-repeat-interval').value = Number(item.repeat_interval_min) || 20;
       if ($('#jadwal-ring-loud')) $('#jadwal-ring-loud').checked = Number(item.ring_loud) === 1;
@@ -4521,6 +4541,7 @@ function bindFormsAndActions() {
     $('#form-jadwal').reset();
     $('#jadwal-id').value = '';
     $('#jadwal-tanggal').value = getTodayWibStr();
+    if ($('#jadwal-link')) $('#jadwal-link').value = '';
     if ($('#jadwal-repeat-ok')) $('#jadwal-repeat-ok').checked = true;
     if ($('#jadwal-repeat-interval')) $('#jadwal-repeat-interval').value = 20;
     if ($('#jadwal-ring-loud')) $('#jadwal-ring-loud').checked = false;
@@ -4538,6 +4559,7 @@ function bindFormsAndActions() {
       hari: isRutin ? $('#jadwal-hari').value : null,
       tanggal: isRutin ? null : $('#jadwal-tanggal').value,
       jam: $('#jadwal-jam').value,
+      link: ($('#jadwal-link')?.value || '').trim(),
       repeat_until_ok: $('#jadwal-repeat-ok')?.checked ? 1 : 0,
       repeat_interval_min: Number($('#jadwal-repeat-interval')?.value) || 20,
       ring_loud: $('#jadwal-ring-loud')?.checked ? 1 : 0,

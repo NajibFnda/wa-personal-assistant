@@ -290,6 +290,7 @@ function initializeUserDatabase(conn) {
   ensureColumn('jadwal', 'repeat_until_ok', 'INTEGER DEFAULT 1');
   ensureColumn('jadwal', 'repeat_interval_min', 'INTEGER DEFAULT 20');
   ensureColumn('jadwal', 'ring_loud', 'INTEGER DEFAULT 0');
+  ensureColumn('jadwal', 'link', "TEXT DEFAULT ''");
   ensureColumn('quick_reminders', 'ring_loud', 'INTEGER DEFAULT 0');
   ensureColumn('presensi_pending', 'ring_loud', 'INTEGER DEFAULT 0');
   ensureColumn('outbound_alarms', 'media_path', "TEXT DEFAULT ''");
@@ -795,6 +796,40 @@ export function inferIsPresensi({ nama = '', is_rutin = 0, rawText = '' } = {}) 
   return true;
 }
 
+export function normalizeScheduleLink(input, { strict = false } = {}) {
+  let raw = String(input ?? '').trim();
+  if (!raw) return '';
+  raw = raw.replace(/^<+|>+$/g, '').replace(/[),.;]+$/, '').trim();
+  if (!raw) return '';
+  if (!/^https?:\/\//i.test(raw) && /^(?:meet\.google\.com|[\w-]+\.zoom\.us|zoom\.us|teams\.microsoft\.com|teams\.live\.com|us\d+web\.zoom\.us|bit\.ly|s\.id|forms\.gle|classroom\.google\.com)\//i.test(raw)) {
+    raw = `https://${raw}`;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      if (strict) throw new Error('Link kelas harus diawali http:// atau https://.');
+      return '';
+    }
+    return parsed.href.slice(0, 500);
+  } catch {
+    if (strict) throw new Error('Format link kelas tidak valid (gunakan URL https://...).');
+    return '';
+  }
+}
+
+const SCHEDULE_URL_IN_TEXT_RE =
+  /(https?:\/\/[^\s<>]+|\b(?:meet\.google\.com|(?:[a-z0-9-]+\.)?zoom\.us|teams\.microsoft\.com|teams\.live\.com|classroom\.google\.com|forms\.gle|bit\.ly|s\.id)\/[^\s<>]+)/i;
+
+export function extractScheduleUrl(text) {
+  const raw = String(text || '');
+  const m = raw.match(SCHEDULE_URL_IN_TEXT_RE);
+  if (!m) return null;
+  const matched = m[0];
+  const url = normalizeScheduleLink(matched);
+  if (!url) return null;
+  return { url, matched };
+}
+
 export const jadwalRepo = {
   list({ aktif, is_rutin } = {}) {
     const conditions = [];
@@ -835,11 +870,13 @@ export const jadwalRepo = {
     repeat_until_ok,
     repeat_interval_min = 20,
     ring_loud = 0,
+    link = '',
   }) {
     const cleanNama = String(nama || '').trim();
     const cleanJam = normalizeJam(jam);
     if (!cleanNama) throw new Error('Nama jadwal wajib diisi.');
     if (!cleanJam) throw new Error('Format jam tidak valid (gunakan HH:MM).');
+    const cleanLink = link ? normalizeScheduleLink(link, { strict: true }) : '';
 
     const rutinFlag = is_rutin === false || Number(is_rutin) === 0 ? 0 : 1;
     const isDailyHari = /^\s*(?:setiap\s+hari|tiap\s+hari|harian|daily)\s*$/i.test(String(hari || ''));
@@ -872,9 +909,9 @@ export const jadwalRepo = {
 
     const result = db
       .prepare(
-        'INSERT INTO jadwal (nama, hari, tanggal, jam, is_rutin, aktif, repeat_until_ok, repeat_interval_min, ring_loud) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        'INSERT INTO jadwal (nama, hari, tanggal, jam, is_rutin, aktif, repeat_until_ok, repeat_interval_min, ring_loud, link) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
       )
-      .run(cleanNama, cleanHari, cleanTanggal, cleanJam, rutinFlag, aktifFlag, repeatFlag, intervalMin, ringFlag);
+      .run(cleanNama, cleanHari, cleanTanggal, cleanJam, rutinFlag, aktifFlag, repeatFlag, intervalMin, ringFlag, cleanLink);
     return this.getById(result.lastInsertRowid);
   },
 
@@ -941,9 +978,16 @@ export const jadwalRepo = {
       hari = getHariFromDateStr(tanggal);
     }
 
+    const link =
+      fields.link !== undefined
+        ? fields.link
+          ? normalizeScheduleLink(fields.link, { strict: true })
+          : ''
+        : String(existing.link || '');
+
     db.prepare(
-      'UPDATE jadwal SET nama = ?, hari = ?, tanggal = ?, jam = ?, is_rutin = ?, aktif = ?, repeat_until_ok = ?, repeat_interval_min = ?, ring_loud = ? WHERE id = ?'
-    ).run(nama, hari, tanggal, jam, is_rutin, aktif, repeat_until_ok, repeat_interval_min, ring_loud, Number(id));
+      'UPDATE jadwal SET nama = ?, hari = ?, tanggal = ?, jam = ?, is_rutin = ?, aktif = ?, repeat_until_ok = ?, repeat_interval_min = ?, ring_loud = ?, link = ? WHERE id = ?'
+    ).run(nama, hari, tanggal, jam, is_rutin, aktif, repeat_until_ok, repeat_interval_min, ring_loud, link, Number(id));
     return this.getById(id);
   },
 

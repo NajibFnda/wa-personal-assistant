@@ -126,6 +126,7 @@ svg.lucide {
   flex-shrink: 0;
   vertical-align: middle;
 }
+.icon-12 { width: 12px; height: 12px; }
 .icon-13 { width: 13px; height: 13px; }
 .icon-14 { width: 14px; height: 14px; }
 .icon-15 { width: 15px; height: 15px; }
@@ -3651,6 +3652,61 @@ html[data-theme='dark'] .cp-sync-note {
 html[data-theme='dark'] .momen-source-tag {
   background: rgba(10, 132, 255, 0.20);
   color: #6cb4ff;
+}
+
+.jadwal-link-row {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.jadwal-link-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  background: #eef5fe;
+  border: 1px solid rgba(0, 113, 227, 0.24);
+  color: #005bb5;
+  font-size: 0.76rem;
+  font-weight: 600;
+  line-height: 1.25;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.jadwal-link-chip:hover {
+  background: #dfeeff;
+  border-color: rgba(0, 113, 227, 0.42);
+  color: #004a99;
+}
+
+.jadwal-link-chip:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+html[data-theme='dark'] .jadwal-link-chip {
+  background: #1a2b3d;
+  border-color: rgba(10, 132, 255, 0.36);
+  color: #7cc0ff;
+}
+
+html[data-theme='dark'] .jadwal-link-chip:hover {
+  background: #223850;
+  border-color: rgba(10, 132, 255, 0.56);
+  color: #9dd1ff;
+}
+
+@media (max-width: 768px) {
+  .jadwal-link-chip {
+    min-height: 36px;
+    padding: 6px 12px;
+    font-size: 0.8rem;
+  }
 }
 
 @media (hover: hover) {

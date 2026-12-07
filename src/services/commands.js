@@ -4,6 +4,7 @@ import {
   auditRepo,
   catatanRepo,
   contactRepo,
+  extractScheduleUrl,
   focusRepo,
   getActiveUploadsDir,
   habitRepo,
@@ -15,6 +16,7 @@ import {
   normalizeIncomeCategory,
   normalizeOutboundMode,
   normalizeRecurrence,
+  normalizeScheduleLink,
   normalizeWaPhone,
   outboundAlarmRepo,
   outboundPendingRepo,
@@ -320,6 +322,74 @@ function tokenizeDeleteKeyword(str) {
   const rawTokens = cleaned.split(/\s+/).filter(Boolean);
   const meaningful = rawTokens.filter((t) => !ALARM_DELETE_STOPWORDS.has(t));
   return meaningful;
+}
+
+const JADWAL_PREFIX_WORDS = new Set(['presensi', 'absen', 'absensi', 'kuliah', 'kelas', 'matkul', 'mata', 'praktikum', 'jadwal', 'alarm']);
+const JADWAL_ACRONYM_SKIP_WORDS = new Set(['dan', 'di', 'ke', 'dari', 'pada', 'untuk', 'yang', 'atau', 'of', 'and', 'for', 'in', 'to']);
+
+function getJadwalAcronyms(nama) {
+  const words = normalizeSearchStr(nama)
+    .split(/\s+/)
+    .filter((w) => /^[a-z0-9]+$/.test(w));
+  const out = new Set();
+  if (words.length >= 2) {
+    out.add(words.map((w) => w[0]).join(''));
+    const noConn = words.filter((w) => !JADWAL_ACRONYM_SKIP_WORDS.has(w));
+    if (noConn.length >= 2) out.add(noConn.map((w) => w[0]).join(''));
+  }
+  const stripped = [...words];
+  while (stripped.length > 1 && JADWAL_PREFIX_WORDS.has(stripped[0])) {
+    stripped.shift();
+  }
+  if (stripped.length >= 2) {
+    out.add(stripped.map((w) => w[0]).join(''));
+    const noConn = stripped.filter((w) => !JADWAL_ACRONYM_SKIP_WORDS.has(w));
+    if (noConn.length >= 2) out.add(noConn.map((w) => w[0]).join(''));
+  }
+  return out;
+}
+
+function matchesSingleJadwalPhrase(jadwal, tokens) {
+  if (!tokens.length) return true;
+  const specificTokens = tokens.filter((t) => !JADWAL_PREFIX_WORDS.has(t));
+  const activeTokens = specificTokens.length > 0 ? specificTokens : tokens;
+  const hay = normalizeSearchStr(`${jadwal.nama} ${jadwal.hari || ''} ${jadwal.tanggal || ''} ${jadwal.jam}`);
+  const hayWords = hay.split(/\s+/).filter(Boolean);
+  const acronyms = getJadwalAcronyms(jadwal.nama);
+
+  if (activeTokens.every((t) => hay.includes(t) || (t.length >= 2 && acronyms.has(t)))) {
+    return true;
+  }
+
+  // Reverse acronym match: query is full course name ("Manajemen Proyek Teknologi Informasi"), schedule is "MPTI"
+  if (activeTokens.length >= 2) {
+    const queryAcronym = activeTokens.map((w) => w[0]).join('');
+    const queryAcronymNoConn = activeTokens
+      .filter((w) => !JADWAL_ACRONYM_SKIP_WORDS.has(w))
+      .map((w) => w[0])
+      .join('');
+    if (
+      (queryAcronym.length >= 2 && hayWords.includes(queryAcronym)) ||
+      (queryAcronymNoConn.length >= 2 && hayWords.includes(queryAcronymNoConn))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesJadwalQueryTokens(jadwal, rawQueryText, fallbackTokens = []) {
+  const raw = String(rawQueryText || '').trim();
+  if (raw && /\b(?:atau|or)\b/i.test(raw)) {
+    const alts = raw
+      .split(/\s+\b(?:atau|or)\b\s+/i)
+      .map((part) => tokenizeDeleteKeyword(part))
+      .filter((toks) => toks.length > 0);
+    if (alts.length > 0) {
+      return alts.some((toks) => matchesSingleJadwalPhrase(jadwal, toks));
+    }
+  }
+  return matchesSingleJadwalPhrase(jadwal, fallbackTokens);
 }
 
 function resolveDeleteContactFilter(rawTarget) {
@@ -681,8 +751,7 @@ export function deleteOwnerAlarms({
           if (!sameDate && !rutinSameDay) continue;
         }
         if (keywordTokens.length > 0) {
-          const hay = normalizeSearchStr(`${j.nama} ${j.hari || ''} ${j.tanggal || ''} ${j.jam}`);
-          if (!keywordTokens.every((t) => hay.includes(t))) continue;
+          if (!matchesJadwalQueryTokens(j, workingQuery, keywordTokens)) continue;
         }
         matchedJadwal.push(j);
       }
@@ -1137,20 +1206,27 @@ function parseEditChangeSpec(rawSpec, { now = new Date(), itemType = 'JADWAL' } 
     newRingLoud: null,
     newRepeatUntilOk: null,
     newIntervalMin: null,
+    newLink: null,
+    clearLink: false,
     shiftMinutes: null,
     relativeTriggerAt: null,
   };
   if (!spec) return parsed;
 
-  // Support secondary pipe inside change spec (e.g. "/uk #1 | 06:30 | Bangun sayang!")
+  // Support secondary pipe inside change spec (e.g. "/uk #1 | 06:30 | Bangun sayang!" or "/uj #1 | 08:30 | https://meet.google.com/...")
   let pipedExtraName = null;
   if (spec.includes('|')) {
     const [left, right] = parsePipe(spec);
     spec = left;
     if (right) {
       const rightInt = right.match(/^(?:interval\s+)?(\d{1,3})\s*(?:menit|mnt|m)?$/i);
+      const rightUrl = itemType === 'JADWAL' ? extractScheduleUrl(right) : null;
       if (itemType === 'OUTBOUND' && rightInt && Number(rightInt[1]) >= 2 && Number(rightInt[1]) <= 180) {
         parsed.newIntervalMin = Number(rightInt[1]);
+      } else if (rightUrl && right.replace(rightUrl.matched, '').replace(/\b(?:link|url|zoom|meet|gmeet|kelas)\b/gi, '').trim() === '') {
+        parsed.newLink = rightUrl.url;
+      } else if (itemType === 'JADWAL' && /^(?:hapus|buang|kosongkan|tanpa|hilangkan)\s+(?:link|url|zoom|meet|gmeet)(?:\s+kelas)?$/i.test(right.trim())) {
+        parsed.clearLink = true;
       } else {
         pipedExtraName = stripOuterQuotes(right);
       }
@@ -1181,6 +1257,28 @@ function parseEditChangeSpec(rawSpec, { now = new Date(), itemType = 'JADWAL' } 
   }
 
   let working = spec;
+
+  // 0. Schedule class/meeting link ("https://meet.google.com/...", "link zoom https://...", "hapus link")
+  if (itemType === 'JADWAL') {
+    const clearLinkMatch = working.match(
+      /\b(?:hapus|buang|kosongkan|tanpa|hilangkan)\s+(?:link|url|tautan|zoom|meet|gmeet|google\s+meet)(?:\s+(?:kelas|meeting|nya))?\b/i
+    );
+    if (clearLinkMatch) {
+      parsed.clearLink = true;
+      working = working.replace(clearLinkMatch[0], ' ').replace(/\s+/g, ' ').trim();
+    }
+    const foundUrl = extractScheduleUrl(working);
+    if (foundUrl) {
+      parsed.newLink = foundUrl.url;
+      parsed.clearLink = false;
+      working = working
+        .replace(foundUrl.matched, ' ')
+        .replace(/\b(?:link|url|tautan|zoom|meet|gmeet|google\s+meet)(?:\s+(?:kelas|meeting|zoom|meet|gmeet|nya))?\s*(?::|=|ke|jadi|menjadi)?\s*$/i, ' ')
+        .replace(/^(?:link|url|tautan|zoom|meet|gmeet|google\s+meet)(?:\s+(?:kelas|meeting|zoom|meet|gmeet|nya))?\s*(?::|=|ke|jadi|menjadi)?\s+/i, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+  }
 
   // 1. Relative time shift ("mundur 30 menit", "maju 15 menit", "diundur 1 jam", "geser +20m")
   const shiftMatch = working.match(
@@ -1423,6 +1521,29 @@ function splitEditCommandArgs(rawArgs, scope = 'JADWAL') {
     return { query: ringSplit[1].trim(), changeSpec: ringSplit[2].trim() };
   }
 
+  // 7. Trailing URL or link clear ("/uj MPTI https://meet.google.com/...", "/uj MPTI hapus link")
+  if (scope === 'JADWAL' || scope === 'ALL') {
+    const clearLinkSplit = text.match(
+      /^([\s\S]+?)\s+((?:hapus|buang|kosongkan|tanpa|hilangkan)\s+(?:link|url|tautan|zoom|meet|gmeet|google\s+meet)(?:\s+(?:kelas|meeting|nya))?)$/i
+    );
+    if (clearLinkSplit) {
+      return { query: clearLinkSplit[1].trim(), changeSpec: clearLinkSplit[2].trim() };
+    }
+    const foundUrl = extractScheduleUrl(text);
+    if (foundUrl) {
+      const idx = text.indexOf(foundUrl.matched);
+      if (idx > 0) {
+        const leftPart = text
+          .slice(0, idx)
+          .replace(/\b(?:link|url|tautan|zoom|meet|gmeet|google\s+meet)(?:\s+(?:kelas|meeting|zoom|meet|gmeet))?\s*(?::|=)?\s*$/i, '')
+          .trim();
+        if (leftPart) {
+          return { query: leftPart, changeSpec: text.slice(idx).trim() };
+        }
+      }
+    }
+  }
+
   return { query: text, changeSpec: '' };
 }
 
@@ -1438,6 +1559,8 @@ function hasAnyEditChange(c) {
       c.newRingLoud !== null ||
       c.newRepeatUntilOk !== null ||
       c.newIntervalMin !== null ||
+      c.newLink !== null ||
+      c.clearLink ||
       c.shiftMinutes !== null ||
       c.relativeTriggerAt
   );
@@ -1514,6 +1637,11 @@ function applySingleAlarmEdit(type, item, changes, { nowParts, now }) {
           : 0;
     const nextInterval =
       changes.newIntervalMin !== null ? changes.newIntervalMin : Number(item.repeat_interval_min) || 20;
+    const nextLink = changes.clearLink
+      ? ''
+      : changes.newLink !== null
+        ? normalizeScheduleLink(changes.newLink, { strict: true })
+        : String(item.link || '');
 
     const updated = jadwalRepo.update(item.id, {
       nama: nextNama,
@@ -1525,6 +1653,7 @@ function applySingleAlarmEdit(type, item, changes, { nowParts, now }) {
       repeat_until_ok: nextRepeat,
       repeat_interval_min: nextInterval,
       ring_loud: nextRingLoud,
+      link: nextLink,
     });
 
     const scheduleChanged =
@@ -1537,13 +1666,19 @@ function applySingleAlarmEdit(type, item, changes, { nowParts, now }) {
       : 0;
     emitDataChange('jadwal', 'whatsapp');
 
+    const linkLine = updated.link
+      ? `\n  🔗 Link Kelas: ${updated.link}`
+      : changes.clearLink
+        ? `\n  🔗 Link Kelas: _(dihapus)_`
+        : '';
+
     return {
       updated,
       stoppedPending,
       line:
         `• [Jadwal] \`#${updated.id}\` *${updated.nama}*\n` +
         `  Sebelum: ${beforeSummary}\n` +
-        `  Sesudah: ${updated.nama} — ${formatJadwalDetail(updated)}`,
+        `  Sesudah: ${updated.nama} — ${formatJadwalDetail(updated)}${linkLine}`,
     };
   }
 
@@ -1707,6 +1842,8 @@ export function editOwnerAlarms({
   newRepeatUntilOk = null,
   newIntervalMin = null,
   newRingLoud = null,
+  newLink = null,
+  clearLink = false,
   shiftMinutes = null,
   allowFallbackAll = false,
   now = new Date(),
@@ -1753,6 +1890,11 @@ export function editOwnerAlarms({
         newIntervalMin !== undefined && newIntervalMin !== null && Number.isFinite(Number(newIntervalMin))
           ? Number(newIntervalMin)
           : fromSpec.newIntervalMin,
+      newLink:
+        newLink !== undefined && newLink !== null && String(newLink).trim()
+          ? normalizeScheduleLink(String(newLink).trim()) || fromSpec.newLink
+          : fromSpec.newLink,
+      clearLink: Boolean(clearLink) || fromSpec.clearLink,
       shiftMinutes:
         shiftMinutes !== undefined && shiftMinutes !== null && Number.isFinite(Number(shiftMinutes)) && Number(shiftMinutes) !== 0
           ? Number(shiftMinutes)
@@ -1942,6 +2084,8 @@ export function editOwnerAlarms({
         newRepeatUntilOk,
         newIntervalMin,
         newRingLoud,
+        newLink,
+        clearLink,
         shiftMinutes,
         now,
       });
@@ -1994,8 +2138,8 @@ export function editOwnerAlarms({
           if (!sameDate && !rutinSameDay) continue;
         }
         if (overrideTokens.length > 0) {
-          const hay = normalizeSearchStr(`${j.nama} ${j.hari || ''} ${j.tanggal || ''} ${j.jam}`);
-          if (!overrideTokens.every((t) => hay.includes(t))) continue;
+          const queryForJadwal = overrideTokens === keywordTokens ? workingQuery : queryBeforeHari;
+          if (!matchesJadwalQueryTokens(j, queryForJadwal, overrideTokens)) continue;
         }
         matchedJadwal.push(j);
       }
@@ -2199,8 +2343,8 @@ function buildHelpText() {
     '',
     '📅 *Jadwal, Presensi & Snooze*',
     '• `/j` — Lihat jadwal hari ini',
-    '• `/j <hari/YYYY-MM-DD> <HH:MM> <nama> [ring]`',
-    '• `/uj <#id/nama> | <hari/tgl/jam/nama baru>` — Ubah jadwal/alarm pribadi (`/ej`, `/ua`)',
+    '• `/j <hari/YYYY-MM-DD> <HH:MM> <nama> [| <link Zoom/Meet>] [ring]`',
+    '• `/uj <#id/nama> | <hari/tgl/jam/nama/link baru>` — Ubah jadwal/pasang link kelas (`/ej`, `/ua`)',
     '• `/hj [kata kunci / jam / #id / semua]` — Hapus jadwal/alarm pribadi',
     '• `/ha [kata kunci / jam / #id / semua]` — Hapus alarm (semua jenis)',
     '• `/ok` _(atau balas `ok`)_ — Hentikan pengingat presensi berulang (tiap 20m)',
@@ -2606,7 +2750,9 @@ export async function handleSlashCommand({
           };
         }
         const lines = today.map(
-          (j, i) => `${i + 1}. \`#${j.id}\` *${j.jam} WIB* — ${j.nama} _(${j.is_rutin ? 'Rutin' : 'Sekali'})_`
+          (j, i) =>
+            `${i + 1}. \`#${j.id}\` *${j.jam} WIB* — ${j.nama} _(${j.is_rutin ? 'Rutin' : 'Sekali'})_` +
+            (j.link ? `\n   🔗 ${j.link}` : '')
         );
         return {
           text: `📅 *Jadwal Hari Ini (${nowParts.hari}, ${nowParts.dateStr}):*\n\n${lines.join('\n')}\n\n_Ubah: \`/uj #id | <hari/jam baru>\` • Hapus: \`/hj #id\` atau \`/hj <nama/jam>\`._`,
@@ -2635,7 +2781,7 @@ export async function handleSlashCommand({
 
       const dayOrDate = jMatch[1];
       const jam = normalizeJam(jMatch[2]);
-      const nama = jMatch[3].trim();
+      const rawTail = jMatch[3].trim();
       if (!jam) {
         return { text: 'Format jam tidak valid. Gunakan format 24 jam seperti `07:50` atau `14:00`.' };
       }
@@ -2646,13 +2792,36 @@ export async function handleSlashCommand({
         return { text: `Hari/tanggal *"${dayOrDate}"* tidak dikenali. Gunakan Senin–Minggu atau \`YYYY-MM-DD\`.` };
       }
 
+      let namaPart = rawTail;
+      let linkVal = '';
+      if (rawTail.includes('|')) {
+        const [left, right] = parsePipe(rawTail);
+        const pipedUrl = extractScheduleUrl(right);
+        if (pipedUrl) {
+          namaPart = left.trim();
+          linkVal = pipedUrl.url;
+        }
+      }
+      if (!linkVal) {
+        const inlineUrl = extractScheduleUrl(namaPart);
+        if (inlineUrl) {
+          linkVal = inlineUrl.url;
+          namaPart = namaPart
+            .replace(inlineUrl.matched, ' ')
+            .replace(/\b(?:link|url|zoom|meet|gmeet|google\s+meet)\s*(?::|=)?\s*$/i, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+        }
+      }
+
       const isRutinFlag = asDate ? 0 : 1;
-      const ringFlag = inferRingLoud(nama) === true;
-      const cleanNama = nama
-        .replace(/(?:pakai|pake|dengan)\s+(?:ring|dering(?:\s+keras)?|alarm\s+keras)\b/gi, ' ')
-        .replace(/\b(?:ring|dering(?:\s+keras)?)\s*$/i, '')
-        .replace(/\s+/g, ' ')
-        .trim() || nama;
+      const ringFlag = inferRingLoud(namaPart) === true;
+      const cleanNama =
+        namaPart
+          .replace(/(?:pakai|pake|dengan)\s+(?:ring|dering(?:\s+keras)?|alarm\s+keras)\b/gi, ' ')
+          .replace(/\b(?:ring|dering(?:\s+keras)?)\s*$/i, '')
+          .replace(/\s+/g, ' ')
+          .trim() || namaPart;
       const isPresensi = inferIsPresensi({ nama: cleanNama, is_rutin: isRutinFlag });
       const rec = jadwalRepo.create({
         nama: cleanNama,
@@ -2663,16 +2832,18 @@ export async function handleSlashCommand({
         aktif: 1,
         repeat_until_ok: isPresensi ? 1 : 0,
         ring_loud: ringFlag ? 1 : 0,
+        link: linkVal,
       });
       emitDataChange('jadwal', 'whatsapp');
       const ringNote = rec.ring_loud ? ' • Dering Keras [RING]' : '';
       const modeText = rec.repeat_until_ok
         ? `Presensi • ulang tiap ${Number(rec.repeat_interval_min) || 20}m sampai balas "ok"${ringNote}`
         : `Alarm Biasa • 1x pengingat${ringNote}`;
+      const linkLine = rec.link ? `\n• 🔗 Link Kelas: ${rec.link}` : '';
       return {
         text: rec.is_rutin
-          ? `📅 *Jadwal Rutin Tersimpan:*\n• *${rec.nama}*\n• Setiap ${rec.hari} pukul ${rec.jam} WIB\n• Mode: _${modeText}_`
-          : `📅 *Jadwal Sekali Jalan Tersimpan:*\n• *${rec.nama}*\n• ${rec.hari}, ${rec.tanggal} pukul ${rec.jam} WIB\n• Mode: _${modeText}_`,
+          ? `📅 *Jadwal Rutin Tersimpan:*\n• *${rec.nama}*\n• Setiap ${rec.hari} pukul ${rec.jam} WIB\n• Mode: _${modeText}_${linkLine}`
+          : `📅 *Jadwal Sekali Jalan Tersimpan:*\n• *${rec.nama}*\n• ${rec.hari}, ${rec.tanggal} pukul ${rec.jam} WIB\n• Mode: _${modeText}_${linkLine}`,
       };
     }
 

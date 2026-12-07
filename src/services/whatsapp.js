@@ -707,6 +707,7 @@ export async function executeIntent({
               ? item.ring_loud
               : Boolean(payload.ring_loud);
 
+        const itemLink = String(item.link || payload.link || '').trim();
         const rec = jadwalRepo.create({
           nama: itemNama,
           hari: resolvedHari,
@@ -716,6 +717,7 @@ export async function executeIntent({
           aktif: 1,
           repeat_until_ok: isPresensi ? 1 : 0,
           ring_loud: ringLoud ? 1 : 0,
+          link: itemLink,
         });
         created.push(rec);
       }
@@ -732,9 +734,10 @@ export async function executeIntent({
           const modeNote = j.repeat_until_ok
             ? ` _(Presensi • ulang tiap ${Number(j.repeat_interval_min) || 20}m sampai balas "ok"${ringTagNote})_`
             : ` _(Alarm Biasa • 1x pengingat${ringTagNote})_`;
+          const linkNote = j.link ? `\n  🔗 ${j.link}` : '';
           return j.is_rutin
-            ? `• *${j.nama}* — Rutin tiap ${j.hari} pukul ${j.jam} WIB${modeNote}`
-            : `• *${j.nama}* — ${j.hari}, ${j.tanggal} pukul ${j.jam} WIB${modeNote}`;
+            ? `• *${j.nama}* — Rutin tiap ${j.hari} pukul ${j.jam} WIB${modeNote}${linkNote}`
+            : `• *${j.nama}* — ${j.hari}, ${j.tanggal} pukul ${j.jam} WIB${modeNote}${linkNote}`;
         })
         .join('\n');
 
@@ -903,11 +906,12 @@ export async function executeIntent({
         };
       }
 
-      const lines = filtered.map((j, i) =>
-        j.is_rutin
-          ? `${i + 1}. \`#${j.id}\` *${j.nama}* — Tiap ${j.hari} pukul ${j.jam} WIB`
-          : `${i + 1}. \`#${j.id}\` *${j.nama}* — ${j.hari}, ${j.tanggal} pukul ${j.jam} WIB`
-      );
+      const lines = filtered.map((j, i) => {
+        const linkNote = j.link ? `\n   🔗 ${j.link}` : '';
+        return j.is_rutin
+          ? `${i + 1}. \`#${j.id}\` *${j.nama}* — Tiap ${j.hari} pukul ${j.jam} WIB${linkNote}`
+          : `${i + 1}. \`#${j.id}\` *${j.nama}* — ${j.hari}, ${j.tanggal} pukul ${j.jam} WIB${linkNote}`;
+      });
       return {
         text: `📅 *${headerLabel} (${filtered.length}):*\n\n${lines.join('\n')}\n\n_Ubah: \`/uj #id | <hari/jam baru>\` • Hapus: \`/hj #id\` atau ketik "ubah/hapus jadwal <nama/jam>"._`,
       };
@@ -937,6 +941,8 @@ export async function executeIntent({
               : null,
         newIntervalMin: payload.interval_menit !== undefined ? payload.interval_menit : null,
         newRingLoud: payload.ring_loud !== undefined ? payload.ring_loud : null,
+        newLink: payload.link_baru || payload.link || null,
+        clearLink: Boolean(payload.hapus_link),
         shiftMinutes: payload.geser_menit !== undefined ? payload.geser_menit : null,
         allowFallbackAll: scopeRaw === 'JADWAL',
         now,
@@ -1705,6 +1711,14 @@ export async function executeIntent({
 
     case 'KIRIM_ALARM_ORANG': {
       const rawTarget = String(payload.target_kontak || payload.kata_kunci || '').trim();
+      if (/^(?:aku|saya|gw|gue|diriku|diri\s+sendiri|sendiri|sini|me|myself)$/i.test(rawTarget)) {
+        return {
+          text:
+            `Untuk pengingat atau link kelas ke dirimu sendiri, tidak perlu disimpan sebagai kontak.\n` +
+            `• Pasang link kelas ke jadwal: \`/uj <nama matkul> | <link Zoom/Meet>\`\n` +
+            `• Tambah jadwal pribadi: \`/j <hari> <HH:MM> <nama> | <link>\``,
+        };
+      }
       const resolved = resolveOutboundTarget(rawTarget);
       if (!resolved) {
         return {

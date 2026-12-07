@@ -66,9 +66,10 @@ export async function checkSchedules(now = new Date()) {
     );
 
     const title = shouldRepeat ? `⏰ Presensi: ${item.nama}` : `⏰ Alarm: ${item.nama}`;
+    const linkLine = item.link ? `\n🔗 Link Kelas: ${item.link}` : '';
     const body = shouldRepeat
-      ? `Waktunya presensi *${item.nama}*!\n🕐 ${item.jam} WIB (${tipeLabel})\n\n🔁 _Akan diingatkan berulang tiap *${interval} menit* sampai kamu balas *"ok"*._`
-      : `Waktunya *${item.nama}*!\n🕐 ${item.jam} WIB (${tipeLabel})\n\n_Pengingat alarm biasa (1x). Balas "tunda 10 menit" untuk snooze._`;
+      ? `Waktunya presensi *${item.nama}*!\n🕐 ${item.jam} WIB (${tipeLabel})${linkLine}\n\n🔁 _Akan diingatkan berulang tiap *${interval} menit* sampai kamu balas *"ok"*._`
+      : `Waktunya *${item.nama}*!\n🕐 ${item.jam} WIB (${tipeLabel})${linkLine}\n\n_Pengingat alarm biasa (1x). Balas "tunda 10 menit" untuk snooze._`;
 
     await sendDualNotification(title, body, '/#jadwal', {
       recordForSnooze: true,
@@ -139,8 +140,10 @@ export async function checkPendingPresensi(now = new Date()) {
     const nextTarget = addMinutesWib(interval, now);
     presensiPendingRepo.bumpRepeat(row.id, nextTarget.dateTimeStr, nextCount);
 
+    const linkedJadwal = row.jadwal_id ? jadwalRepo.getById(row.jadwal_id) : null;
+    const linkLine = linkedJadwal?.link ? `\n🔗 Link Kelas: ${linkedJadwal.link}` : '';
     const body =
-      `Kamu belum konfirmasi presensi *${row.nama}* (jadwal ${row.jam_awal} WIB)!\n` +
+      `Kamu belum konfirmasi presensi *${row.nama}* (jadwal ${row.jam_awal} WIB)!${linkLine}\n` +
       `🔁 Pengingat ulang ke-${nextCount} (setiap ${interval} menit).\n\n` +
       `_Balas *"ok"* jika sudah presensi untuk menghentikan pengingat._`;
 
@@ -369,7 +372,9 @@ export async function runMorningBriefing(now = new Date()) {
 
   const todaySchedules = jadwalRepo.getTodaySchedules(parts.hari, parts.dateStr);
   const jadwalSection = todaySchedules.length
-    ? todaySchedules.map((j) => `• ${j.jam} WIB — *${j.nama}*`).join('\n')
+    ? todaySchedules
+        .map((j) => `• ${j.jam} WIB — *${j.nama}*${j.link ? `\n  🔗 ${j.link}` : ''}`)
+        .join('\n')
     : '• Tidak ada jadwal kuliah/presensi hari ini.';
 
   const activeTasks = tugasRepo.list({ selesai: 0 });

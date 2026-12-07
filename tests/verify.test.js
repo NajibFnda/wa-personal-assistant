@@ -3893,4 +3893,141 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     }
     assert.equal(contactRepo.list({}, now).length, baselineCount);
   });
+
+  it('24. Schedule class/meeting link (Zoom/Meet): API XSS guard, acronym matching, self-pronoun guard, WA commands & auto-sending in reminders/briefing', async () => {
+    const { tryLocalFastIntent } = await import('../src/services/gemini.js');
+    const { handleSlashCommand } = await import('../src/services/commands.js');
+    const { checkPendingPresensi } = await import('../src/services/scheduler.js');
+    const { presensiPendingRepo } = await import('../src/config/db.js');
+
+    const now = new Date('2026-12-07T08:00:00+07:00'); // Senin, 2026-12-07 08:00 WIB
+
+    // 1. REST API: create with valid Google Meet link (bare domain auto-prefixed) & reject javascript: XSS link
+    const badRes = await fetch(`${baseUrl}/api/jadwal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        nama: 'Kelas XSS',
+        hari: 'Senin',
+        jam: '08:00',
+        is_rutin: 1,
+        link: 'javascript:alert(1)',
+      }),
+    });
+    assert.equal(badRes.status, 400, 'Invalid/XSS schedule link must be rejected with HTTP 400');
+
+    const createRes = await fetch(`${baseUrl}/api/jadwal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        nama: 'Manajemen Proyek Teknologi Informasi',
+        hari: 'Senin',
+        jam: '08:00',
+        is_rutin: 1,
+        repeat_until_ok: 1,
+        link: '',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const mptiSched = await createRes.json();
+    assert.equal(mptiSched.link, '');
+
+    // 2. Exact user screenshot phrasing -> 0ms UBAH_JADWAL (NEVER KIRIM_ALARM_ORANG) & attaches link via acronym/atau match
+    const screenshotMsg =
+      'tiap matkul MPTI atau Manajemen Proyek Teknologi Informasi, kirim link https://meet.google.com/abc-defg-hij ke aku';
+    const fastAttach = tryLocalFastIntent({ text: screenshotMsg, hasMedia: false, now });
+    assert.equal(fastAttach?.intent, 'UBAH_JADWAL', 'Must route to UBAH_JADWAL, never KIRIM_ALARM_ORANG');
+    assert.equal(fastAttach.payload.link_baru, 'https://meet.google.com/abc-defg-hij');
+
+    const attachExec = await executeIntent({ result: fastAttach, rawText: screenshotMsg, now });
+    assert.match(attachExec.text, /Manajemen Proyek Teknologi Informasi/);
+    assert.match(attachExec.text, /https:\/\/meet\.google\.com\/abc-defg-hij/);
+    assert.equal(jadwalRepo.getById(mptiSched.id).link, 'https://meet.google.com/abc-defg-hij');
+
+    // Acronym-only update ("pasang link zoom untuk kelas MPTI") also matches full name!
+    const acronymOnlyMsg = 'pasang link zoom.us/j/123456789 untuk matkul MPTI';
+    const fastAcronym = tryLocalFastIntent({ text: acronymOnlyMsg, hasMedia: false, now });
+    assert.equal(fastAcronym?.intent, 'UBAH_JADWAL');
+    assert.equal(fastAcronym.payload.link_baru, 'https://zoom.us/j/123456789');
+    await executeIntent({ result: fastAcronym, rawText: acronymOnlyMsg, now });
+    assert.equal(jadwalRepo.getById(mptiSched.id).link, 'https://zoom.us/j/123456789');
+
+    // Restore Meet link via PUT /api/jadwal/:id
+    const putRes = await fetch(`${baseUrl}/api/jadwal/${mptiSched.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ link: 'meet.google.com/abc-defg-hij' }),
+    });
+    assert.equal(putRes.status, 200);
+    const updatedMpti = await putRes.json();
+    assert.equal(updatedMpti.link, 'https://meet.google.com/abc-defg-hij');
+
+    // 3. Self-pronoun guard: "aku" must NEVER trigger KIRIM_ALARM_ORANG or "Kontak 'aku' belum terdaftar"
+    const selfAlarmFast = tryLocalFastIntent({ text: 'kirim alarm ke aku jam 07:00 bangun pagi', hasMedia: false, now });
+    assert.notEqual(selfAlarmFast?.intent, 'KIRIM_ALARM_ORANG');
+    const selfOutboundGuard = await executeIntent({
+      result: {
+        intent: 'KIRIM_ALARM_ORANG',
+        reply_message: 'ok',
+        payload: { target_kontak: 'aku', isi_catatan: 'tes', mode_jadwal: 'SEKARANG' },
+      },
+      rawText: 'kirim ke aku',
+      now,
+    });
+    assert.doesNotMatch(selfOutboundGuard.text, /belum terdaftar/i);
+    assert.match(selfOutboundGuard.text, /dirimu sendiri/i);
+
+    // 4. Scheduler notifications (checkSchedules, repeating checkPendingPresensi, runMorningBriefing) all include the class link!
+    const beforeLen = sentWaMessages.length;
+    await checkSchedules(now);
+    const schedSent = sentWaMessages.slice(beforeLen).join('\n');
+    assert.match(schedSent, /Manajemen Proyek Teknologi Informasi/);
+    assert.match(schedSent, /https:\/\/meet\.google\.com\/abc-defg-hij/);
+
+    // Repeating presensi 20 minutes later still sends the link!
+    const pendingRows = presensiPendingRepo.listActive().filter((p) => p.jadwal_id === mptiSched.id);
+    assert.ok(pendingRows.length >= 1, 'Presensi schedule must enqueue repeating reminder');
+    const beforeRepeatLen = sentWaMessages.length;
+    await checkPendingPresensi(new Date('2026-12-07T08:20:00+07:00'));
+    const repeatSent = sentWaMessages.slice(beforeRepeatLen).join('\n');
+    assert.match(repeatSent, /https:\/\/meet\.google\.com\/abc-defg-hij/);
+    presensiPendingRepo.acknowledgeByJadwalId(mptiSched.id, '2026-12-07 08:21');
+
+    // Morning briefing includes the link too!
+    const beforeBriefLen = sentWaMessages.length;
+    await runMorningBriefing(new Date('2026-12-07T06:00:00+07:00'), { force: true });
+    const briefSent = sentWaMessages.slice(beforeBriefLen).join('\n');
+    assert.match(briefSent, /Manajemen Proyek Teknologi Informasi/);
+    assert.match(briefSent, /https:\/\/meet\.google\.com\/abc-defg-hij/);
+
+    // 5. Slash commands /j (with | link), /j (list displays link), /uj (clear link), and natural TAMBAH_JADWAL with inline URL
+    const slashAdd = await handleSlashCommand({
+      text: '/j senin 09:30 Kriptografi | https://zoom.us/j/99887766',
+      now,
+    });
+    assert.match(slashAdd.text, /Kriptografi/);
+    assert.match(slashAdd.text, /https:\/\/zoom\.us\/j\/99887766/);
+
+    const slashList = await handleSlashCommand({ text: '/j', now });
+    assert.match(slashList.text, /https:\/\/zoom\.us\/j\/99887766/);
+
+    const slashClear = await handleSlashCommand({ text: '/uj Kriptografi | hapus link', now });
+    assert.match(slashClear.text, /dihapus/i);
+    const kriptoRec = jadwalRepo.list().find((j) => j.nama === 'Kriptografi');
+    assert.equal(kriptoRec.link, '');
+
+    const naturalAddMsg = 'tiap rabu jam 10:00 kelas Sistem Operasi https://meet.google.com/xyz-1234-abc';
+    const fastNaturalAdd = tryLocalFastIntent({ text: naturalAddMsg, hasMedia: false, now });
+    assert.equal(fastNaturalAdd?.intent, 'TAMBAH_JADWAL');
+    assert.equal(fastNaturalAdd.payload.link, 'https://meet.google.com/xyz-1234-abc');
+    const naturalExec = await executeIntent({ result: fastNaturalAdd, rawText: naturalAddMsg, now });
+    assert.match(naturalExec.text, /Sistem Operasi/i);
+    assert.match(naturalExec.text, /https:\/\/meet\.google\.com\/xyz-1234-abc/);
+
+    // Cleanup schedules created in Test 24
+    const soRec = jadwalRepo.list().find((j) => /Sistem Operasi/i.test(j.nama));
+    for (const row of [mptiSched, kriptoRec, soRec].filter(Boolean)) {
+      jadwalRepo.remove(row.id);
+    }
+  });
 });
