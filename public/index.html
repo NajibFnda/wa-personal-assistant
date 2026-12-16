@@ -192,11 +192,11 @@
             <span>Tugas</span>
             <span class="nav-count count-warn" id="badge-tugas">0</span>
           </button>
-          <button class="pill-nav-item" data-tab="memori" type="button">
+          <button class="pill-nav-item hidden" data-tab="memori" data-owner-only="true" type="button">
             <i data-lucide="heart" class="icon-15" aria-hidden="true"></i>
             <span>Memori &amp; Momen</span>
           </button>
-          <button class="pill-nav-item" data-tab="kontak" type="button">
+          <button class="pill-nav-item hidden" data-tab="kontak" data-owner-only="true" type="button">
             <i data-lucide="users" class="icon-15" aria-hidden="true"></i>
             <span>Kontak</span>
             <span class="nav-count" id="badge-kontak">0</span>
@@ -291,7 +291,7 @@
               <span class="kpi-icon-badge accent-purple"><i data-lucide="database" class="icon-16"></i></span>
             </div>
             <div class="kpi-value mono" id="kpi-total-records">0</div>
-            <div class="kpi-sub" id="kpi-vault-sub">Memori, Wishlist, dan Vault</div>
+            <div class="kpi-sub" id="kpi-vault-sub">Catatan dan Quick Vault</div>
           </article>
         </div>
 
@@ -317,7 +317,7 @@
             <div class="card-header">
               <div class="card-title-group">
                 <span class="title-icon accent-amber"><i data-lucide="flame" class="icon-18"></i></span>
-                <h3>Tugas Terdekat &amp; Momen</h3>
+                <h3 id="overview-urgent-title">Tugas Terdekat</h3>
               </div>
               <button class="btn btn-ghost btn-sm" type="button" data-goto="tugas">
                 <span>Kelola</span>
@@ -688,7 +688,7 @@
                 <i data-lucide="image-plus" class="icon-14"></i>
                 <span>Generate Gambar AI</span>
               </button>
-              <button id="btn-open-contacts-modal" class="btn btn-secondary btn-sm" type="button">
+              <button id="btn-open-contacts-modal" class="btn btn-secondary btn-sm hidden" data-owner-only="true" type="button">
                 <i data-lucide="users" class="icon-14"></i>
                 <span>Kelola Kontak</span>
               </button>
@@ -811,7 +811,7 @@
       </section>
 
       <!-- ==================== TAB 4: BRANKAS MEMORI & WISHLIST ==================== -->
-      <section id="tab-memori" class="tab-panel">
+      <section id="tab-memori" class="tab-panel hidden" data-owner-only="true">
         <div class="section-header">
           <div>
             <h1>Brankas Memori &amp; Wishlist</h1>
@@ -1143,7 +1143,7 @@
         </div>
       </section>
       <!-- ==================== TAB KONTAK & PROFIL ==================== -->
-      <section id="tab-kontak" class="tab-panel">
+      <section id="tab-kontak" class="tab-panel hidden" data-owner-only="true">
         <div class="section-header">
           <div>
             <h1>Kontak &amp; Profil</h1>
@@ -1220,11 +1220,11 @@
         <i data-lucide="check-square" class="icon-18" aria-hidden="true"></i>
         <span>Tugas</span>
       </button>
-      <button class="dock-item" data-tab="memori" type="button">
+      <button class="dock-item hidden" data-tab="memori" data-owner-only="true" type="button">
         <i data-lucide="heart" class="icon-18" aria-hidden="true"></i>
         <span>Memori</span>
       </button>
-      <button class="dock-item" data-tab="kontak" type="button">
+      <button class="dock-item hidden" data-tab="kontak" data-owner-only="true" type="button">
         <i data-lucide="users" class="icon-18" aria-hidden="true"></i>
         <span>Kontak</span>
       </button>
@@ -1379,7 +1379,7 @@
       </div>
       <form id="form-outbound" class="stack-md">
         <input type="hidden" id="outbound-id" />
-        <label class="field">
+        <label class="field hidden" data-owner-only="true">
           <span>Pilih Kontak Tersimpan (Opsional)</span>
           <select id="outbound-contact-select">
             <option value="">-- Ketik nomor manual di bawah --</option>
@@ -1643,9 +1643,9 @@
         <div class="settings-box">
           <div class="settings-box-title">
             <i data-lucide="send" class="icon-15"></i>
-            <span>Kirim Langsung ke Kontak WA (Opsional)</span>
+            <span>Kirim Langsung ke WhatsApp (Opsional)</span>
           </div>
-          <label class="field">
+          <label class="field hidden" data-owner-only="true">
             <span>Pilih Kontak Tujuan</span>
             <select id="imggen-contact-select">
               <option value="">-- Tidak dikirim (pratinjau saja) --</option>
@@ -1839,7 +1839,7 @@
         </button>
       </div>
       <form id="form-notif-settings" class="stack-md">
-        <div class="settings-box">
+        <div class="settings-box hidden" data-owner-only="true">
           <div class="settings-box-title">
             <i data-lucide="sparkles" class="icon-15"></i>
             <span>Notifikasi Momen Spesial (Default)</span>
@@ -1860,7 +1860,7 @@
             </label>
             <label class="field">
               <span>Jam Muncul Notif Momen (WIB)</span>
-              <input id="settings-moment-time" type="time" required />
+              <input id="settings-moment-time" type="time" />
             </label>
           </div>
         </div>
@@ -1872,7 +1872,7 @@
                 <i data-lucide="sun" class="icon-15"></i>
                 <span>Morning Briefing Harian</span>
               </div>
-              <div class="text-xs muted">Kirim ringkasan jadwal, tugas &amp; momen setiap hari</div>
+              <div class="text-xs muted" id="settings-briefing-desc">Kirim ringkasan jadwal &amp; tugas setiap hari</div>
             </div>
             <label class="switch">
               <input id="settings-briefing-enabled" type="checkbox" checked />

@@ -267,6 +267,36 @@ function startClock() {
 
 /* ==================== NAVIGATION & SLIDING PILL INDICATOR ==================== */
 const TAB_ORDER = ['overview', 'jadwal', 'tugas', 'memori', 'kontak', 'catatan', 'vault', 'keuangan'];
+const OWNER_ONLY_TABS = new Set(['memori', 'kontak']);
+
+function isOwnerAdmin() {
+  return Boolean(state.authenticated && state.currentUser && state.currentUser.role === 'ADMIN');
+}
+
+function applyOwnerFeatureVisibility() {
+  const show = isOwnerAdmin();
+  $$('[data-owner-only="true"]').forEach((el) => {
+    el.classList.toggle('hidden', !show);
+  });
+  const urgentTitle = $('#overview-urgent-title');
+  if (urgentTitle) {
+    urgentTitle.textContent = show ? 'Tugas Terdekat & Momen' : 'Tugas Terdekat';
+  }
+  const briefingDesc = $('#settings-briefing-desc');
+  if (briefingDesc) {
+    briefingDesc.textContent = show
+      ? 'Kirim ringkasan jadwal, tugas & momen setiap hari'
+      : 'Kirim ringkasan jadwal & tugas setiap hari';
+  }
+  const momentTimeInput = $('#settings-moment-time');
+  if (momentTimeInput) {
+    momentTimeInput.required = show;
+  }
+  if (!show && OWNER_ONLY_TABS.has(state.activeTab)) {
+    switchTab('overview');
+  }
+  requestAnimationFrame(() => updateNavSliders(false));
+}
 
 function moveSlider(sliderEl, activeBtn, animate = true) {
   if (!sliderEl || !activeBtn) return;
@@ -304,7 +334,10 @@ function updateNavSliders(animate = true) {
 }
 
 function switchTab(tabName) {
-  const target = TAB_ORDER.includes(tabName) ? tabName : 'overview';
+  let target = TAB_ORDER.includes(tabName) ? tabName : 'overview';
+  if (OWNER_ONLY_TABS.has(target) && !isOwnerAdmin()) {
+    target = 'overview';
+  }
   const prevIdx = TAB_ORDER.indexOf(state.activeTab);
   const nextIdx = TAB_ORDER.indexOf(target);
   const directionClass =
@@ -351,10 +384,14 @@ function switchTab(tabName) {
   if (target === 'tugas') loadTugas();
   if (target === 'catatan') loadCatatan();
   if (target === 'memori') {
-    loadMemori();
-    loadWishlist();
+    if (isOwnerAdmin()) {
+      loadMemori();
+      loadWishlist();
+    }
   }
-  if (target === 'kontak') loadContacts();
+  if (target === 'kontak') {
+    if (isOwnerAdmin()) loadContacts();
+  }
   if (target === 'vault') loadVault();
   if (target === 'keuangan') loadPengeluaran();
 }
@@ -525,7 +562,7 @@ function renderGuestEmptyState() {
   if ($('#kpi-expense')) $('#kpi-expense').textContent = 'Rp 0';
   if ($('#kpi-expense-today')) $('#kpi-expense-today').textContent = 'Masuk: Rp 0 - Keluar: Rp 0';
   if ($('#kpi-total-records')) $('#kpi-total-records').textContent = '0';
-  if ($('#kpi-vault-sub')) $('#kpi-vault-sub').textContent = '0 memori - 0 catatan - 0 vault';
+  if ($('#kpi-vault-sub')) $('#kpi-vault-sub').textContent = '0 catatan - 0 vault';
 
   if ($('#ov-fin-income')) $('#ov-fin-income').textContent = 'Rp 0';
   if ($('#ov-fin-expense')) $('#ov-fin-expense').textContent = 'Rp 0';
@@ -568,7 +605,7 @@ function renderGuestEmptyState() {
     $('#overview-schedules').innerHTML = '<div class="muted text-sm">Mode Tamu: tidak ada data jadwal yang ditampilkan.</div>';
   }
   if ($('#overview-urgent')) {
-    $('#overview-urgent').innerHTML = '<div class="muted text-sm">Mode Tamu: daftar tugas dan momen terkunci.</div>';
+    $('#overview-urgent').innerHTML = '<div class="muted text-sm">Mode Tamu: daftar tugas terkunci.</div>';
   }
   if ($('#overview-automation-sub')) {
     $('#overview-automation-sub').textContent = 'Pengaturan otomatisasi hanya tersedia untuk pemilik';
@@ -688,10 +725,11 @@ function enterGuestMode() {
   $('#btn-account-settings')?.classList.add('hidden');
   $('#btn-admin-panel')?.classList.add('hidden');
 
+  applyOwnerFeatureVisibility();
   renderGuestEmptyState();
 
   const initialHash = window.location.hash.replace('#', '');
-  if (initialHash && TAB_ORDER.includes(initialHash)) {
+  if (initialHash && TAB_ORDER.includes(initialHash) && !OWNER_ONLY_TABS.has(initialHash)) {
     switchTab(initialHash);
   } else {
     switchTab('overview');
@@ -717,6 +755,7 @@ function exitGuestModeUi() {
   if (adminBtn) {
     adminBtn.classList.toggle('hidden', state.currentUser?.role !== 'ADMIN');
   }
+  applyOwnerFeatureVisibility();
 }
 
 async function checkAuthAndBoot() {
@@ -1339,7 +1378,9 @@ function renderOverview(data) {
   $('#kpi-expense').textContent = formatSignedRupiah(totalMoney);
   $('#kpi-expense-today').textContent = `Bulan ini: Masuk ${formatRupiah(overview.monthIncomeTotal || 0)} • Keluar ${formatRupiah(overview.monthExpenseTotal || 0)}`;
   $('#kpi-total-records').textContent = stats.total_records;
-  $('#kpi-vault-sub').textContent = `${stats.memori_pacar} memori • ${stats.catatan_kuliah || 0} catatan • ${stats.vault} vault`;
+  $('#kpi-vault-sub').textContent = isOwnerAdmin()
+    ? `${stats.memori_pacar} memori • ${stats.catatan_kuliah || 0} catatan • ${stats.vault} vault`
+    : `${stats.catatan_kuliah || 0} catatan • ${stats.vault} vault`;
 
   // Overview Finance Summary Card
   const ovInc = Number(overview.monthIncomeTotal) || 0;
@@ -1461,7 +1502,7 @@ function renderOverview(data) {
       <div class="mini-item">
         <div>
           <div class="fw-600">${escapeHtml(j.nama)}</div>
-          <div class="text-xs muted">${j.is_rutin ? `Rutin setiap ${escapeHtml(j.hari)}` : `Sekali jalan (${escapeHtml(j.tanggal)})`}</div>
+          <div class="text-xs muted">${j.is_rutin ? (j.hari === 'Setiap Hari' ? 'Rutin setiap hari' : `Rutin setiap ${escapeHtml(j.hari)}`) : `Sekali jalan (${escapeHtml(j.tanggal)})`}</div>
           ${renderScheduleLinkChip(j.link)}
         </div>
         <span class="pill pill-blue mono">${escapeHtml(j.jam)} WIB</span>
@@ -1472,12 +1513,13 @@ function renderOverview(data) {
     }
   }
 
-  // Urgent tasks & moments
-  if (hasSnapshotChanged('overview-urgent', [overview.upcomingMoments.slice(0, 2), overview.urgentTasks])) {
+  // Urgent tasks (& moments for owner/admin only)
+  const visibleMoments = isOwnerAdmin() ? (overview.upcomingMoments || []).slice(0, 2) : [];
+  if (hasSnapshotChanged('overview-urgent', [visibleMoments, overview.urgentTasks])) {
     const urgentWrap = $('#overview-urgent');
     const itemsHtml = [];
 
-    for (const m of overview.upcomingMoments.slice(0, 2)) {
+    for (const m of visibleMoments) {
       itemsHtml.push(`
       <div class="mini-item">
         <div>
@@ -1507,7 +1549,7 @@ function renderOverview(data) {
 
     urgentWrap.innerHTML = itemsHtml.length
       ? itemsHtml.join('')
-      : `<div class="muted text-sm">Aman. Tidak ada tugas mendesak atau momen terdekat.</div>`;
+      : `<div class="muted text-sm">${isOwnerAdmin() ? 'Aman. Tidak ada tugas mendesak atau momen terdekat.' : 'Aman. Tidak ada tugas mendesak.'}</div>`;
   }
 
   renderPendingPresensiBanner(overview.pendingPresensi || []);
@@ -2149,7 +2191,8 @@ async function copyContactField(value, label) {
 }
 
 async function loadContacts() {
-  if (isGuestMode()) {
+  if (isGuestMode() || !isOwnerAdmin()) {
+    state.outboundContacts = [];
     renderContactsPage();
     return;
   }
@@ -2642,6 +2685,7 @@ function renderTugas() {
 
 /* ==================== TAB 4: MEMORI & WISHLIST ==================== */
 async function loadMemori() {
+  if (!isOwnerAdmin()) return;
   try {
     const params = new URLSearchParams();
     const q = $('#memori-search-q')?.value.trim();
@@ -2737,6 +2781,7 @@ function renderMemori() {
 }
 
 async function loadWishlist() {
+  if (!isOwnerAdmin()) return;
   try {
     state.wishlistList = await api('/api/wishlist');
     renderWishlist();
@@ -3880,6 +3925,7 @@ async function runSpotlightSearch(q) {
       return;
     }
 
+    const allowOwner = isOwnerAdmin();
     const groups = [
       {
         title: 'Tugas & Deadline',
@@ -3893,27 +3939,31 @@ async function runSpotlightSearch(q) {
         icon: 'calendar-clock',
         items: (res.jadwal || []).map((j) => ({ label: j.nama, meta: `${j.hari || j.tanggal} • ${j.jam} WIB` })),
       },
-      {
-        title: 'Brankas Memori',
-        tab: 'memori',
-        icon: 'heart',
-        items: (res.memori || []).map((m) => ({ label: m.isi.slice(0, 72), meta: `${m.hari}, ${m.tanggal}` })),
-      },
-      {
-        title: 'Wishlist & Momen',
-        tab: 'memori',
-        icon: 'gift',
-        items: (res.wishlist || []).map((w) => ({ label: w.judul, meta: `${w.tipe}${w.tanggal ? ` • ${w.tanggal}` : ''}` })),
-      },
-      {
-        title: 'Kontak & Profil',
-        tab: 'kontak',
-        icon: 'users',
-        items: (res.contacts || []).map((c) => ({
-          label: c.display_name || c.nama,
-          meta: [c.nomor, c.nik ? `NIK ${c.nik}` : '', c.tanggal_lahir ? `Lahir ${c.tanggal_lahir}` : ''].filter(Boolean).join(' • ') || 'Profil Kontak',
-        })),
-      },
+      ...(allowOwner
+        ? [
+            {
+              title: 'Brankas Memori',
+              tab: 'memori',
+              icon: 'heart',
+              items: (res.memori || []).map((m) => ({ label: m.isi.slice(0, 72), meta: `${m.hari}, ${m.tanggal}` })),
+            },
+            {
+              title: 'Wishlist & Momen',
+              tab: 'memori',
+              icon: 'gift',
+              items: (res.wishlist || []).map((w) => ({ label: w.judul, meta: `${w.tipe}${w.tanggal ? ` • ${w.tanggal}` : ''}` })),
+            },
+            {
+              title: 'Kontak & Profil',
+              tab: 'kontak',
+              icon: 'users',
+              items: (res.contacts || []).map((c) => ({
+                label: c.display_name || c.nama,
+                meta: [c.nomor, c.nik ? `NIK ${c.nik}` : '', c.tanggal_lahir ? `Lahir ${c.tanggal_lahir}` : ''].filter(Boolean).join(' • ') || 'Profil Kontak',
+              })),
+            },
+          ]
+        : []),
       {
         title: 'Quick Vault',
         tab: 'vault',
@@ -4582,16 +4632,18 @@ function bindFormsAndActions() {
 
   // Outbound Alarms & Contacts modals
   $('#btn-open-contacts-modal')?.addEventListener('click', () => {
+    if (!isOwnerAdmin()) return;
     loadOutbound();
     openModal('modal-contacts');
   });
 
   $('#btn-goto-contacts-tab')?.addEventListener('click', () => {
     closeModal('modal-contacts');
-    switchTab('kontak');
+    if (isOwnerAdmin()) switchTab('kontak');
   });
 
   $('#btn-open-contact-profile-modal')?.addEventListener('click', () => {
+    if (!isOwnerAdmin()) return;
     openContactProfileModal(null);
   });
 
@@ -5838,19 +5890,25 @@ function connectLiveEvents() {
       } else if (mod === 'outbound') {
         loadOutbound();
       } else if (mod === 'contacts') {
-        loadContacts();
+        if (isOwnerAdmin()) {
+          loadContacts();
+          loadWishlist();
+        }
         loadOutbound();
-        loadWishlist();
       } else if (mod === 'tugas') {
         loadTugas();
         loadCalendarInfo();
       } else if (mod === 'catatan') loadCatatan();
       else if (mod === 'telemetry') loadTelemetry();
-      else if (mod === 'memori') loadMemori();
-      else if (mod === 'wishlist') loadWishlist();
-      else if (mod === 'vault') loadVault();
+      else if (mod === 'memori') {
+        if (isOwnerAdmin()) loadMemori();
+      } else if (mod === 'wishlist') {
+        if (isOwnerAdmin()) loadWishlist();
+      } else if (mod === 'vault') loadVault();
       else if (mod === 'pengeluaran') loadPengeluaran();
-      else if (mod === 'settings') loadWishlist();
+      else if (mod === 'settings') {
+        if (isOwnerAdmin()) loadWishlist();
+      }
       else if (mod === 'habits') loadHabits();
       else if (mod === 'focus') loadFocus();
       else if (mod === 'reminder') loadReminders();
@@ -5895,9 +5953,9 @@ async function refreshActiveTab() {
   } else if (state.activeTab === 'catatan') {
     jobs.push(loadCatatan());
   } else if (state.activeTab === 'memori') {
-    jobs.push(loadMemori(), loadWishlist());
+    if (isOwnerAdmin()) jobs.push(loadMemori(), loadWishlist());
   } else if (state.activeTab === 'kontak') {
-    jobs.push(loadContacts());
+    if (isOwnerAdmin()) jobs.push(loadContacts());
   } else if (state.activeTab === 'vault') {
     jobs.push(loadVault());
   } else if (state.activeTab === 'keuangan') {
@@ -5909,7 +5967,7 @@ async function refreshActiveTab() {
 /* ==================== BOOTSTRAP ==================== */
 async function refreshAll() {
   state.renderCache = {};
-  await Promise.all([
+  const jobs = [
     loadStatus(),
     loadTelemetry(),
     loadHabits(),
@@ -5917,15 +5975,16 @@ async function refreshAll() {
     loadFocus(),
     loadJadwal(),
     loadOutbound(),
-    loadContacts(),
     loadCalendarInfo(),
     loadTugas(),
     loadCatatan(),
-    loadMemori(),
-    loadWishlist(),
     loadVault(),
     loadPengeluaran(),
-  ]);
+  ];
+  if (isOwnerAdmin()) {
+    jobs.push(loadContacts(), loadMemori(), loadWishlist());
+  }
+  await Promise.all(jobs);
 }
 
 async function bootDashboard() {

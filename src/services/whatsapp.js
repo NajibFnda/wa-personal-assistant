@@ -638,6 +638,25 @@ function isImageFilePath(filePath) {
  * Execute the classified intent against SQLite and build outgoing WhatsApp message(s).
  * Separated cleanly so it can be called from Baileys listener AND automated tests.
  */
+const OWNER_ONLY_WA_INTENTS = new Set([
+  'SIMPAN_MEMORI',
+  'CARI_MEMORI',
+  'TAMBAH_WISHLIST_MOMEN',
+  'CEK_WISHLIST_MOMEN',
+  'REKOMENDASI_PACAR',
+  'IDE_PACAR',
+  'SIMPAN_KONTAK',
+  'CARI_KONTAK',
+  'HAPUS_KONTAK',
+]);
+
+function isCurrentUserOwnerAdmin() {
+  const uid = getCurrentUserId();
+  if (uid === 1) return true;
+  const u = userRepo.getById(uid);
+  return Boolean(u && u.role === 'ADMIN');
+}
+
 export async function executeIntent({
   result,
   rawText = '',
@@ -649,6 +668,10 @@ export async function executeIntent({
 }) {
   const { intent, reply_message, payload = {} } = result;
   const nowParts = getWibParts(now);
+
+  if (OWNER_ONLY_WA_INTENTS.has(intent) && !isCurrentUserOwnerAdmin()) {
+    return { text: 'Maaf, fitur ini tidak tersedia pada akunmu.' };
+  }
 
   switch (intent) {
     case 'TAMBAH_JADWAL': {
@@ -1722,9 +1745,9 @@ export async function executeIntent({
       const resolved = resolveOutboundTarget(rawTarget);
       if (!resolved) {
         return {
-          text:
-            `Kontak *"${rawTarget || '-'}"* belum terdaftar dan bukan nomor WA valid.\n` +
-            `Simpan dulu dengan \`/kontak ${rawTarget || 'pacar'} 0812xxxxxxxx\` atau sebutkan langsung nomor HP-nya!`,
+          text: isCurrentUserOwnerAdmin()
+            ? `Kontak *"${rawTarget || '-'}"* belum terdaftar dan bukan nomor WA valid.\nSimpan dulu dengan \`/kontak ${rawTarget || 'pacar'} 0812xxxxxxxx\` atau sebutkan langsung nomor HP-nya!`
+            : `Tujuan *"${rawTarget || '-'}"* bukan nomor WA valid.\nSebutkan langsung nomor WhatsApp tujuan (contoh: \`0812xxxxxxxx\`).`,
         };
       }
 
@@ -1859,7 +1882,9 @@ export async function executeIntent({
         resolvedTarget = resolveOutboundTarget(rawTarget);
         if (!resolvedTarget) {
           return {
-            text: `Kontak *"${rawTarget}"* belum terdaftar. Simpan dulu dengan \`/kontak ${rawTarget} 0812xxxxxxxx\` atau sebutkan langsung nomor WA-nya.`,
+            text: isCurrentUserOwnerAdmin()
+              ? `Kontak *"${rawTarget}"* belum terdaftar. Simpan dulu dengan \`/kontak ${rawTarget} 0812xxxxxxxx\` atau sebutkan langsung nomor WA-nya.`
+              : `Tujuan *"${rawTarget}"* bukan nomor WA valid. Sebutkan langsung nomor WhatsApp-nya (contoh: \`0812xxxxxxxx\`).`,
           };
         }
       }

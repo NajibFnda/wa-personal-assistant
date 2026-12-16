@@ -2317,22 +2317,36 @@ export function editOwnerAlarms({
   };
 }
 
+const OWNER_ONLY_WA_COMMANDS = new Set(['p', 'cp', 'w', 'm', 'ide', 'rekappacar', 'kontak', 'hapuskontak']);
+
+function isCurrentUserOwnerAdmin() {
+  const uid = getCurrentUserId();
+  if (uid === 1) return true;
+  const u = userRepo.getById(uid);
+  return Boolean(u && u.role === 'ADMIN');
+}
+
 function buildHelpText() {
+  const isOwner = isCurrentUserOwnerAdmin();
   return [
     '⚡ *Daftar Perintah Cepat (0ms Instan)*',
     '',
-    '💝 *Memori Pacar*',
-    '• `/p <cerita>` _(bisa + foto)_',
-    '• `/p <cerita> | <deskripsi>`',
-    '• `/p <YYYY-MM-DD> <cerita>`',
-    '• `/cp <kata kunci / tanggal>`',
-    '',
-    '🎁 *Wishlist & Momen Spesial*',
-    '• `/w` — Lihat semua wishlist',
-    '• `/w <judul> | <deskripsi>` — Tambah wishlist',
-    '• `/m` — Lihat semua momen spesial',
-    '• `/m <YYYY-MM-DD> <judul> [bulanan|tahunan|sekali]`',
-    '',
+    ...(isOwner
+      ? [
+          '💝 *Memori Pacar*',
+          '• `/p <cerita>` _(bisa + foto)_',
+          '• `/p <cerita> | <deskripsi>`',
+          '• `/p <YYYY-MM-DD> <cerita>`',
+          '• `/cp <kata kunci / tanggal>`',
+          '',
+          '🎁 *Wishlist & Momen Spesial*',
+          '• `/w` — Lihat semua wishlist',
+          '• `/w <judul> | <deskripsi>` — Tambah wishlist',
+          '• `/m` — Lihat semua momen spesial',
+          '• `/m <YYYY-MM-DD> <judul> [bulanan|tahunan|sekali]`',
+          '',
+        ]
+      : []),
     '🗂️ *Quick Vault*',
     '• `/v` — Lihat semua isi Vault',
     '• `/v <kata kunci>` — Ambil item Vault',
@@ -2352,20 +2366,36 @@ function buildHelpText() {
     '• `/ring [detik]` — Tes dering keras HP (`ntfy` Urgent + `[ALARM-RING]`)',
     '• `/ntfy` — Lihat topik rahasia & cara pasang aplikasi `ntfy`',
     '',
-    '📤 *Kontak Profil, Alarm Nomor Lain & VIP Bot*',
-    '• `/kontak` — Lihat daftar kontak & profil tersimpan',
-    '• `/kontak <nama>` atau `/kontak cari <kata kunci>` — Lihat data diri lengkap (+ foto profil)',
-    '• `/kontak <nama> <nomor>` — Simpan cepat kontak WA',
-    '• `/kontak + nama: ... | nik: ... | lahir: YYYY-MM-DD | alamat: ... | hp: ...` _(bisa + foto)_',
-    '• `/hapuskontak <nama/nomor>` — Hapus profil kontak',
-    '• `/vip` atau `/vip <kontak/no> <on|off>` — Atur izin Mode Pacar VIP Terbatas',
+    isOwner ? '📤 *Kontak Profil, Alarm Nomor Lain & VIP Bot*' : '📤 *Alarm Nomor Lain, Gambar AI & VIP Bot*',
+    ...(isOwner
+      ? [
+          '• `/kontak` — Lihat daftar kontak & profil tersimpan',
+          '• `/kontak <nama>` atau `/kontak cari <kata kunci>` — Lihat data diri lengkap (+ foto profil)',
+          '• `/kontak <nama> <nomor>` — Simpan cepat kontak WA',
+          '• `/kontak + nama: ... | nik: ... | lahir: YYYY-MM-DD | alamat: ... | hp: ...` _(bisa + foto)_',
+          '• `/hapuskontak <nama/nomor>` — Hapus profil kontak',
+        ]
+      : []),
+    isOwner
+      ? '• `/vip` atau `/vip <kontak/no> <on|off>` — Atur izin Mode Pacar VIP Terbatas'
+      : '• `/vip` atau `/vip <nomor> <on|off>` — Atur izin Mode Tamu VIP Terbatas',
     '• `/kirim` — Lihat daftar alarm ke nomor lain & antrean aktif',
-    '• `/kirim <kontak/no> <sekarang|harian|hari|YYYY-MM-DD> [HH:MM] | <pesan> [| interval_m]` _(bisa lampirkan foto)_',
-    '• `/uk <#id/kontak> | <harian/hari/jam> [| <pesan baru>]` — Ubah jadwal alarm ke nomor lain',
-    '• `/hk [kontak / pesan / #id / semua]` — Hapus jadwal alarm ke nomor lain',
-    '• `/stopkirim [kontak/no]` — Hentikan pengingat berulang ke nomor lain',
+    isOwner
+      ? '• `/kirim <kontak/no> <sekarang|harian|hari|YYYY-MM-DD> [HH:MM] | <pesan> [| interval_m]` _(bisa lampirkan foto)_'
+      : '• `/kirim <nomor> <sekarang|harian|hari|YYYY-MM-DD> [HH:MM] | <pesan> [| interval_m]` _(bisa lampirkan foto)_',
+    isOwner
+      ? '• `/uk <#id/kontak> | <harian/hari/jam> [| <pesan baru>]` — Ubah jadwal alarm ke nomor lain'
+      : '• `/uk <#id/nomor> | <harian/hari/jam> [| <pesan baru>]` — Ubah jadwal alarm ke nomor lain',
+    isOwner
+      ? '• `/hk [kontak / pesan / #id / semua]` — Hapus jadwal alarm ke nomor lain'
+      : '• `/hk [nomor / pesan / #id / semua]` — Hapus jadwal alarm ke nomor lain',
+    isOwner
+      ? '• `/stopkirim [kontak/no]` — Hentikan pengingat berulang ke nomor lain'
+      : '• `/stopkirim [nomor]` — Hentikan pengingat berulang ke nomor lain',
     '• `/gambar <deskripsi>` — Generate gambar AI gratis',
-    '• `/gambar ke <kontak/no> | <deskripsi> [| pesan]` — Generate gambar AI & kirim ke orang lain',
+    isOwner
+      ? '• `/gambar ke <kontak/no> | <deskripsi> [| pesan]` — Generate gambar AI & kirim ke orang lain'
+      : '• `/gambar ke <nomor> | <deskripsi> [| pesan]` — Generate gambar AI & kirim ke nomor lain',
     '',
     '📝 *Tugas & Deadline*',
     '• `/t` — Lihat semua tugas aktif',
@@ -2392,12 +2422,16 @@ function buildHelpText() {
     '• `/h <kata kunci>` — Centang habit hari ini',
     '• `/fokus [menit] [topik]` — Mulai Pomodoro (`/fokus stop`)',
     '',
-    '💝 *AI Asisten Pacar*',
-    '• `/ide [kado|date]` — Ide kado/date personal dari Memori & Wishlist',
-    '• `/rekappacar` — Rangkuman memori pacar 30 hari terakhir',
-    '',
+    ...(isOwner
+      ? [
+          '💝 *AI Asisten Pacar*',
+          '• `/ide [kado|date]` — Ide kado/date personal dari Memori & Wishlist',
+          '• `/rekappacar` — Rangkuman memori pacar 30 hari terakhir',
+          '',
+        ]
+      : []),
     '🛠️ *Utilitas*',
-    ...(getCurrentUserId() === 1
+    ...(isOwner
       ? ['• `/acc [username]` / `/tolak <username>` — Setujui/tolak izin pakai Bot WA Utama (Admin)']
       : []),
     '• `/log` — Lihat riwayat login & keamanan web',
@@ -2428,6 +2462,10 @@ export async function handleSlashCommand({
   const cmd = match[1].toLowerCase();
   const args = (match[2] || '').trim();
   const nowParts = getWibParts(now);
+
+  if (OWNER_ONLY_WA_COMMANDS.has(cmd) && !isCurrentUserOwnerAdmin()) {
+    return { text: 'Maaf, fitur ini tidak tersedia pada akunmu.' };
+  }
 
   switch (cmd) {
     /* ==================== HELP / MENU ==================== */
@@ -3941,7 +3979,9 @@ export async function handleSlashCommand({
       const resolvedNum = existingContact?.nomor ? existingContact.nomor : normalizeWaPhone(targetQuery);
       if (!existingContact && !resolvedNum) {
         return {
-          text: `Kontak *"${targetQuery}"* belum ditemukan. Simpan dulu dengan \`/kontak ${targetQuery} 0812xxxxxxxx\`.`,
+          text: isCurrentUserOwnerAdmin()
+            ? `Kontak *"${targetQuery}"* belum ditemukan. Simpan dulu dengan \`/kontak ${targetQuery} 0812xxxxxxxx\`.`
+            : `Nomor *"${targetQuery}"* tidak valid. Gunakan nomor WhatsApp langsung, contoh: \`/vip 0812xxxxxxxx on\`.`,
         };
       }
       if (enable && !resolvedNum) {

@@ -3028,9 +3028,10 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
         const hijackAdminOwner = await handleSlashCommand({ text: `/vip ${process.env.NOMOR_UTAMA} on`, now });
         assert.match(hijackAdminOwner.text, /terdaftar sebagai akun Admin/i);
 
-        // Valid VIP & outbound alarm for Friend
-        await handleSlashCommand({ text: `/kontak pacarteman ${friendVipPhone}`, now });
-        const vipOn = await handleSlashCommand({ text: '/vip pacarteman on', now });
+        // Owner-only guard: Friend cannot use /kontak, but can still enable VIP directly via phone number
+        const blockedKontak = await handleSlashCommand({ text: `/kontak pacarteman ${friendVipPhone}`, now });
+        assert.match(blockedKontak.text, /tidak tersedia pada akunmu/i);
+        const vipOn = await handleSlashCommand({ text: `/vip ${friendVipPhone} on`, now });
         assert.match(vipOn.text, /Akses Bot VIP Diaktifkan/);
 
         const outAdded = outboundAlarmRepo.create({
@@ -4028,6 +4029,175 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
     const soRec = jadwalRepo.list().find((j) => /Sistem Operasi/i.test(j.nama));
     for (const row of [mptiSched, kriptoRec, soRec].filter(Boolean)) {
       jadwalRepo.remove(row.id);
+    }
+  });
+
+  it('25. Owner/Admin-Only Restriction for Memori & Momen and Kontak (HTML Zero-Flash, REST API 403/401, Uploads, Filtered Status/Search/Outbound, WA Commands/Intents & Scheduler)', async () => {
+    const { inviteRepo, userRepo, getUserUploadsDir } = await import('../src/config/masterDb.js');
+    const { runWithUserContext } = await import('../src/config/userContext.js');
+    const { handleSlashCommand } = await import('../src/services/commands.js');
+    const { contactRepo, wishlistRepo } = await import('../src/config/db.js');
+
+    const savedPin = process.env.WEB_PIN;
+    const savedInvite = process.env.REQUIRE_INVITE_CODE;
+    const now = new Date('2026-12-16T08:00:00+07:00');
+    let normalUserId = null;
+
+    try {
+      process.env.WEB_PIN = '667788';
+      process.env.REQUIRE_INVITE_CODE = 'true';
+
+      // 1. HTML zero-flash check: Memori & Kontak desktop/mobile nav buttons and tab panels start hidden & marked data-owner-only="true"
+      const html = fs.readFileSync(path.join(process.cwd(), 'public/index.html'), 'utf8');
+      assert.match(html, /class="pill-nav-item hidden" data-tab="memori" data-owner-only="true"/);
+      assert.match(html, /class="pill-nav-item hidden" data-tab="kontak" data-owner-only="true"/);
+      assert.match(html, /id="tab-memori" class="tab-panel hidden" data-owner-only="true"/);
+      assert.match(html, /id="tab-kontak" class="tab-panel hidden" data-owner-only="true"/);
+      assert.match(html, /class="dock-item hidden" data-tab="memori" data-owner-only="true"/);
+      assert.match(html, /class="dock-item hidden" data-tab="kontak" data-owner-only="true"/);
+
+      // 2. Guest (unauthenticated) receives 401 on Memori, Wishlist, Contacts, and private uploads
+      for (const ep of ['/api/memori', '/api/wishlist', '/api/contacts', '/uploads/memori/test.jpg', '/uploads/contacts/test.jpg']) {
+        const res = await fetch(`${baseUrl}${ep}`);
+        assert.equal(res.status, 401, `Guest must receive 401 on ${ep}`);
+      }
+
+      // 3. Create Admin session & a non-Admin user account
+      const adminAuth = await fetch(`${baseUrl}/api/auth/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: '667788' }),
+      });
+      assert.equal(adminAuth.status, 200);
+      const adminCookie = (adminAuth.headers.getSetCookie?.() || [adminAuth.headers.get('set-cookie')])
+        .map((c) => String(c || '').split(';')[0])
+        .filter(Boolean)
+        .join('; ');
+
+      const inv = inviteRepo.create({ createdBy: 1, maxUses: 1, note: 'Test 25 Owner-Only' });
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: 'userbiasa25',
+          display_name: 'User Biasa',
+          password: 'PasswordUser25!',
+          nomor_utama: '6285123450025',
+          invite_code: inv.code,
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const regData = await regRes.json();
+      normalUserId = regData.user.id;
+      assert.equal(regData.user.role, 'USER');
+      const userCookie = String(regRes.headers.get('set-cookie') || '').split(';')[0];
+
+      // Seed direct DB rows & upload files inside non-Admin user dir to prove API/upload guards reject even own rows
+      runWithUserContext(normalUserId, () => {
+        memoriRepo.create({ tanggal: '2026-12-16', hari: 'Rabu', isi: 'Memori Uji Non-Admin' });
+        wishlistRepo.create({ tipe: 'MOMEN', judul: 'Momen Uji Non-Admin', tanggal: '2026-12-18', ulang: 'TAHUNAN' });
+        contactRepo.upsert({ nama: 'Kontak Uji Non-Admin', nomor: '6285199990025' });
+      });
+      fs.mkdirSync(path.join(getUserUploadsDir(normalUserId), 'memori'), { recursive: true });
+      fs.mkdirSync(path.join(getUserUploadsDir(normalUserId), 'contacts'), { recursive: true });
+      fs.writeFileSync(path.join(getUserUploadsDir(normalUserId), 'memori', 'priv.jpg'), Buffer.from([0xff, 0xd8, 0xff]));
+      fs.writeFileSync(path.join(getUserUploadsDir(normalUserId), 'contacts', 'priv.jpg'), Buffer.from([0xff, 0xd8, 0xff]));
+
+      // 4. Non-Admin receives 403 Forbidden on ALL Memori, Wishlist/Momen, Pacar AI, Contacts endpoints & private uploads
+      const forbiddenChecks = [
+        ['GET', '/api/memori'],
+        ['POST', '/api/memori'],
+        ['GET', '/api/wishlist'],
+        ['POST', '/api/wishlist'],
+        ['POST', '/api/memori/ai-ideas'],
+        ['POST', '/api/memori/monthly-recap'],
+        ['POST', '/api/pacar/rekomendasi'],
+        ['GET', '/api/contacts'],
+        ['POST', '/api/contacts'],
+        ['GET', '/uploads/memori/priv.jpg'],
+        ['GET', '/uploads/contacts/priv.jpg'],
+      ];
+      for (const [method, ep] of forbiddenChecks) {
+        const res = await fetch(`${baseUrl}${ep}`, {
+          method,
+          headers: { Cookie: userCookie, 'Content-Type': 'application/json' },
+          ...(method === 'POST' ? { body: JSON.stringify({}) } : {}),
+        });
+        assert.equal(res.status, 403, `Non-Admin must get 403 on ${method} ${ep}`);
+      }
+
+      // 5. Combined endpoints (/api/status, /api/search, /api/outbound) hide Memori/Momen/Contacts for non-Admin
+      const uStatus = await fetch(`${baseUrl}/api/status`, { headers: { Cookie: userCookie } }).then((r) => r.json());
+      assert.deepEqual(uStatus.overview.upcomingMoments, []);
+      assert.equal(uStatus.stats.memori_pacar, 0);
+      assert.equal(uStatus.stats.momen_wishlist, 0);
+      assert.equal(uStatus.stats.contacts, 0);
+
+      const uSearch = await fetch(`${baseUrl}/api/search?q=Uji`, { headers: { Cookie: userCookie } }).then((r) => r.json());
+      assert.deepEqual(uSearch.memori, []);
+      assert.deepEqual(uSearch.wishlist, []);
+      assert.deepEqual(uSearch.contacts, []);
+
+      const uOutbound = await fetch(`${baseUrl}/api/outbound`, { headers: { Cookie: userCookie } }).then((r) => r.json());
+      assert.deepEqual(uOutbound.contacts, []);
+
+      // 6. WhatsApp Slash Commands, /help, AI Intents & Scheduler blocked/omitted for non-Admin
+      await runWithUserContext(normalUserId, async () => {
+        for (const cmd of ['/p cerita tes', '/cp tes', '/w', '/m', '/ide kado', '/rekappacar', '/kontak', '/hapuskontak tes']) {
+          const out = await handleSlashCommand({ text: cmd, now });
+          assert.match(out.text, /tidak tersedia pada akunmu/i, `Non-Admin WA command ${cmd} must be blocked`);
+        }
+
+        const helpOut = await handleSlashCommand({ text: '/help', now });
+        assert.doesNotMatch(helpOut.text, /Memori Pacar|Wishlist & Momen|\/kontak|\/hapuskontak|\/rekappacar/);
+        assert.match(helpOut.text, /Jadwal, Presensi|Tugas & Deadline|Keuangan/);
+
+        for (const intent of [
+          'SIMPAN_MEMORI',
+          'CARI_MEMORI',
+          'TAMBAH_WISHLIST_MOMEN',
+          'CEK_WISHLIST_MOMEN',
+          'REKOMENDASI_PACAR',
+          'IDE_PACAR',
+          'SIMPAN_KONTAK',
+          'CARI_KONTAK',
+          'HAPUS_KONTAK',
+        ]) {
+          const res = await executeIntent({
+            result: { intent, reply_message: 'ok', payload: { kata_kunci: 'tes', isi_catatan: 'tes' } },
+            rawText: 'tes',
+            now,
+          });
+          assert.match(res.text, /tidak tersedia pada akunmu/i, `Non-Admin WA intent ${intent} must be blocked`);
+        }
+
+        const momentsTriggered = await checkSpecialMoments(now, { ignoreHourGate: true });
+        assert.equal(momentsTriggered, 0, 'checkSpecialMoments must skip non-Admin accounts');
+
+        const briefing = await runMorningBriefing(now, { force: true });
+        assert.doesNotMatch(briefing.body, /Momen Spesial/i, 'Non-Admin Morning Briefing must omit Momen Spesial');
+      });
+
+      // 7. Admin (#1) still has FULL access to API, WA commands, /help, and Morning Briefing
+      const adminMemRes = await fetch(`${baseUrl}/api/memori`, { headers: { Cookie: adminCookie } });
+      assert.equal(adminMemRes.status, 200);
+      const adminContRes = await fetch(`${baseUrl}/api/contacts`, { headers: { Cookie: adminCookie } });
+      assert.equal(adminContRes.status, 200);
+      const adminHelp = await runWithUserContext(1, () => handleSlashCommand({ text: '/help', now }));
+      assert.match(adminHelp.text, /Memori Pacar/);
+      assert.match(adminHelp.text, /\/kontak/);
+    } finally {
+      if (normalUserId) {
+        try {
+          userRepo.deleteUser(normalUserId);
+        } catch {
+          // ignore
+        }
+      }
+      if (savedPin === undefined) delete process.env.WEB_PIN;
+      else process.env.WEB_PIN = savedPin;
+      if (savedInvite === undefined) delete process.env.REQUIRE_INVITE_CODE;
+      else process.env.REQUIRE_INVITE_CODE = savedInvite;
     }
   });
 });

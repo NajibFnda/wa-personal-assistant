@@ -38,6 +38,9 @@ export function createApp() {
     } catch {
       return res.status(400).end();
     }
+    if (req.user?.role !== 'ADMIN' && /^(?:memori|contacts)(?:\/|$)/i.test(decodedRel)) {
+      return res.status(403).json({ error: 'Akses khusus Admin.' });
+    }
     const targetPath = path.resolve(userUploadsRoot, decodedRel);
     if (!targetPath.startsWith(userUploadsRoot + path.sep)) {
       return res.status(403).end();

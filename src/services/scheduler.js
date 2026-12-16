@@ -37,6 +37,13 @@ import { sendDocumentToOwner } from './whatsapp.js';
 const firedScheduleKeys = new Set();
 let minuteTask = null;
 
+function isCurrentUserOwnerAdmin() {
+  const uid = getCurrentUserId();
+  if (uid === 1) return true;
+  const u = userRepo.getById(uid);
+  return Boolean(u && u.role === 'ADMIN');
+}
+
 /**
  * Modul 1: Check due routine & one-shot schedules for the current WIB minute.
  */
@@ -220,6 +227,7 @@ export async function checkTaskDeadlines(now = new Date()) {
  * Modul 3: Special Moment reminders using per-item or global notification days & WIB time.
  */
 export async function checkSpecialMoments(now = new Date(), { ignoreHourGate = false } = {}) {
+  if (!isCurrentUserOwnerAdmin()) return 0;
   const parts = getWibParts(now);
   const upcoming = wishlistRepo.getUpcomingMoments(365, now);
   let triggered = 0;
@@ -391,18 +399,23 @@ export async function runMorningBriefing(now = new Date()) {
         .join('\n')
     : '• Aman! Tidak ada deadline tugas hari ini atau besok.';
 
-  const moments = wishlistRepo.getUpcomingMoments(7, now);
-  const momenSection = moments.length
-    ? moments
-        .map(
-          (m) =>
-            `• *${m.judul}* (${m.next_date}) — *${m.days_until === 0 ? 'HARI INI!' : `H-${m.days_until}`}*`
-        )
-        .join('\n')
-    : '• Tidak ada momen spesial dalam 7 hari ke depan.';
-
+  const isOwner = isCurrentUserOwnerAdmin();
   const title = `☀️ Morning Briefing — ${parts.displayDate}`;
-  const body = `1️⃣ *Jadwal & Presensi Hari Ini:*\n${jadwalSection}\n\n2️⃣ *Tugas Deadline Hari Ini / Besok:*\n${tugasSection}\n\n3️⃣ *Momen Spesial (7 Hari Ke Depan):*\n${momenSection}\n\nSemangat menjalani hari ini! 🚀`;
+  let body;
+  if (isOwner) {
+    const moments = wishlistRepo.getUpcomingMoments(7, now);
+    const momenSection = moments.length
+      ? moments
+          .map(
+            (m) =>
+              `• *${m.judul}* (${m.next_date}) — *${m.days_until === 0 ? 'HARI INI!' : `H-${m.days_until}`}*`
+          )
+          .join('\n')
+      : '• Tidak ada momen spesial dalam 7 hari ke depan.';
+    body = `1️⃣ *Jadwal & Presensi Hari Ini:*\n${jadwalSection}\n\n2️⃣ *Tugas Deadline Hari Ini / Besok:*\n${tugasSection}\n\n3️⃣ *Momen Spesial (7 Hari Ke Depan):*\n${momenSection}\n\nSemangat menjalani hari ini! 🚀`;
+  } else {
+    body = `1️⃣ *Jadwal & Presensi Hari Ini:*\n${jadwalSection}\n\n2️⃣ *Tugas Deadline Hari Ini / Besok:*\n${tugasSection}\n\nSemangat menjalani hari ini! 🚀`;
+  }
 
   const res = await sendDualNotification(title, body, '/', {
     recordForSnooze: false,
@@ -423,16 +436,21 @@ export async function runWeeklyBackup(now = new Date()) {
   await createConsistentBackup(tempPath);
   const stats = getDatabaseStats();
 
-  const caption =
-    `💾 *Auto-Backup Database Mingguan*\n` +
-    `📅 Tanggal: ${parts.display}\n` +
-    `📊 Total Record: *${stats.total_records}*\n` +
-    `• Jadwal: ${stats.jadwal}\n` +
-    `• Tugas: ${stats.tugas}\n` +
-    `• Memori Pacar: ${stats.memori_pacar}\n` +
-    `• Wishlist & Momen: ${stats.momen_wishlist}\n` +
-    `• Quick Vault: ${stats.vault}\n` +
-    `• Pengeluaran: ${stats.pengeluaran}`;
+  const isOwner = isCurrentUserOwnerAdmin();
+  const visibleTotal = isOwner
+    ? stats.total_records
+    : stats.jadwal + stats.tugas + stats.vault + stats.catatan_kuliah + stats.pengeluaran;
+  const captionLines = [
+    `💾 *Auto-Backup Database Mingguan*`,
+    `📅 Tanggal: ${parts.display}`,
+    `📊 Total Record: *${visibleTotal}*`,
+    `• Jadwal: ${stats.jadwal}`,
+    `• Tugas: ${stats.tugas}`,
+    ...(isOwner ? [`• Memori Pacar: ${stats.memori_pacar}`, `• Wishlist & Momen: ${stats.momen_wishlist}`] : []),
+    `• Quick Vault: ${stats.vault}`,
+    `• Pengeluaran: ${stats.pengeluaran}`,
+  ];
+  const caption = captionLines.join('\n');
 
   try {
     await sendDocumentToOwner(tempPath, fileName, caption, 'application/x-sqlite3');

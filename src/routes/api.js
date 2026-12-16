@@ -207,8 +207,12 @@ export function requirePinMiddleware(req, res, next) {
   return res.status(401).json({ error: 'Login atau PIN diperlukan untuk mengakses dashboard.' });
 }
 
+function isAdminUser(req) {
+  return Boolean(req.user && req.user.role === 'ADMIN');
+}
+
 function requireAdminMiddleware(req, res, next) {
-  if (!req.user || req.user.role !== 'ADMIN') {
+  if (!isAdminUser(req)) {
     return res.status(403).json({ error: 'Akses khusus Admin.' });
   }
   return next();
@@ -519,16 +523,27 @@ function getUploadedContactPhotoPath(req) {
 }
 
 /* ==================== STATUS & OVERVIEW ==================== */
-router.get('/status', (_req, res) => {
+router.get('/status', (req, res) => {
   const now = new Date();
   const parts = getWibParts(now);
-  const stats = getDatabaseStats();
+  const ownerAdmin = isAdminUser(req);
+  const rawStats = getDatabaseStats();
+  const stats = ownerAdmin
+    ? rawStats
+    : {
+        ...rawStats,
+        memori_pacar: 0,
+        momen_wishlist: 0,
+        contacts: 0,
+        total_records:
+          rawStats.jadwal + rawStats.tugas + rawStats.vault + rawStats.catatan_kuliah + rawStats.pengeluaran,
+      };
   const todaySchedules = jadwalRepo.getTodaySchedules(parts.hari, parts.dateStr);
   const activeTasks = tugasRepo.list({ selesai: 0 }).map((t) => ({
     ...t,
     countdown: formatCountdown(t.deadline, now),
   }));
-  const upcomingMoments = wishlistRepo.getUpcomingMoments(30, now);
+  const upcomingMoments = ownerAdmin ? wishlistRepo.getUpcomingMoments(30, now) : [];
   const todayExpense = pengeluaranRepo.getSummary({
     tanggal_mulai: parts.dateStr,
     tanggal_akhir: parts.dateStr,
@@ -973,8 +988,8 @@ router.delete('/tugas/:id', (req, res) => {
   return res.json({ ok: true });
 });
 
-/* ==================== MODUL 3A: MEMORI PACAR ==================== */
-router.get('/memori', (req, res) => {
+/* ==================== MODUL 3A: MEMORI PACAR (OWNER/ADMIN ONLY) ==================== */
+router.get('/memori', requireAdminMiddleware, (req, res) => {
   const rows = memoriRepo.list({
     tanggal: req.query.tanggal,
     tanggal_mulai: req.query.tanggal_mulai,
@@ -985,7 +1000,7 @@ router.get('/memori', (req, res) => {
   res.json(rows);
 });
 
-router.post('/memori', uploadMemori.single('media'), (req, res) => {
+router.post('/memori', requireAdminMiddleware, uploadMemori.single('media'), (req, res) => {
   try {
     const mediaPath = req.file ? `uploads/memori/${req.file.filename}` : null;
     const created = memoriRepo.create({
@@ -1022,22 +1037,22 @@ function handleMemoriUpdate(req, res) {
   }
 }
 
-router.put('/memori/:id', uploadMemori.single('media'), handleMemoriUpdate);
-router.patch('/memori/:id', uploadMemori.single('media'), handleMemoriUpdate);
+router.put('/memori/:id', requireAdminMiddleware, uploadMemori.single('media'), handleMemoriUpdate);
+router.patch('/memori/:id', requireAdminMiddleware, uploadMemori.single('media'), handleMemoriUpdate);
 
-router.delete('/memori/:id', (req, res) => {
+router.delete('/memori/:id', requireAdminMiddleware, (req, res) => {
   const deleted = memoriRepo.remove(req.params.id);
   if (!deleted) return res.status(404).json({ error: 'Catatan memori tidak ditemukan.' });
   emitDataChange('memori', 'api');
   return res.json({ ok: true });
 });
 
-/* ==================== MODUL 3B: WISHLIST & MOMEN ==================== */
-router.get('/wishlist', (req, res) => {
+/* ==================== MODUL 3B: WISHLIST & MOMEN (OWNER/ADMIN ONLY) ==================== */
+router.get('/wishlist', requireAdminMiddleware, (req, res) => {
   res.json(wishlistRepo.list({ tipe: req.query.tipe }));
 });
 
-router.post('/wishlist', (req, res) => {
+router.post('/wishlist', requireAdminMiddleware, (req, res) => {
   try {
     const created = wishlistRepo.create(req.body || {});
     emitDataChange('wishlist', 'api');
@@ -1058,10 +1073,10 @@ function handleWishlistUpdate(req, res) {
   }
 }
 
-router.patch('/wishlist/:id', handleWishlistUpdate);
-router.put('/wishlist/:id', handleWishlistUpdate);
+router.patch('/wishlist/:id', requireAdminMiddleware, handleWishlistUpdate);
+router.put('/wishlist/:id', requireAdminMiddleware, handleWishlistUpdate);
 
-router.delete('/wishlist/:id', (req, res) => {
+router.delete('/wishlist/:id', requireAdminMiddleware, (req, res) => {
   const deleted = wishlistRepo.remove(req.params.id);
   if (!deleted) return res.status(404).json({ error: 'Item tidak ditemukan.' });
   emitDataChange('wishlist', 'api');
@@ -1340,7 +1355,25 @@ router.put('/budgets', (req, res) => {
 router.get('/search', (req, res) => {
   const q = String(req.query.q || '').trim();
   const limit = Number(req.query.limit) || 6;
-  res.json(globalSearch(q, limit));
+  const raw = globalSearch(q, limit);
+  if (isAdminUser(req)) {
+    return res.json(raw);
+  }
+  const filtered = {
+    ...raw,
+    memori: [],
+    wishlist: [],
+    contacts: [],
+  };
+  filtered.total =
+    filtered.jadwal.length +
+    filtered.tugas.length +
+    filtered.vault.length +
+    filtered.keuangan.length +
+    filtered.habits.length +
+    filtered.reminders.length +
+    filtered.catatan.length;
+  return res.json(filtered);
 });
 
 /* ==================== QUICK REMINDERS (/r) ==================== */
@@ -1438,8 +1471,8 @@ router.post('/focus/stop', (_req, res) => {
   res.json({ ok: true, active: null, stats: focusRepo.getTodayStats() });
 });
 
-/* ==================== AI PARTNER GIFT/DATE IDEAS & MONTHLY RECAP ==================== */
-router.post('/memori/ai-ideas', async (req, res) => {
+/* ==================== AI PARTNER GIFT/DATE IDEAS & MONTHLY RECAP (OWNER/ADMIN ONLY) ==================== */
+router.post('/memori/ai-ideas', requireAdminMiddleware, async (req, res) => {
   try {
     const prompt = String(req.body?.prompt || 'Berikan rekomendasi ide kado dan ide date untuk pacar saya').trim();
     const memories = memoriRepo.list({ limit: 25 });
@@ -1452,7 +1485,7 @@ router.post('/memori/ai-ideas', async (req, res) => {
   }
 });
 
-router.post('/memori/monthly-recap', async (_req, res) => {
+router.post('/memori/monthly-recap', requireAdminMiddleware, async (_req, res) => {
   try {
     const parts = getWibParts();
     const sinceDate = shiftDateStr(parts.dateStr, -30);
@@ -1574,8 +1607,8 @@ router.post('/telemetry/test-ai', async (_req, res) => {
   }
 });
 
-/* ==================== FITUR 3: SMART DATE & GIFT PLANNER ==================== */
-router.post('/pacar/rekomendasi', async (req, res) => {
+/* ==================== FITUR 3: SMART DATE & GIFT PLANNER (OWNER/ADMIN ONLY) ==================== */
+router.post('/pacar/rekomendasi', requireAdminMiddleware, async (req, res) => {
   try {
     const modeRaw = String(req.body?.mode || 'auto').toLowerCase();
     const mode = ['date', 'gift', 'auto'].includes(modeRaw) ? modeRaw : 'auto';
@@ -1614,8 +1647,8 @@ router.post('/pacar/rekomendasi', async (req, res) => {
   }
 });
 
-/* ==================== OUTBOUND ALARMS & CONTACTS (PROFIL KONTAK & KIRIM KE NOMOR LAIN) ==================== */
-router.get('/contacts', (req, res) => {
+/* ==================== OUTBOUND ALARMS & CONTACTS (CONTACTS: OWNER/ADMIN ONLY) ==================== */
+router.get('/contacts', requireAdminMiddleware, (req, res) => {
   res.json(
     contactRepo.list({
       q: req.query.q,
@@ -1624,13 +1657,13 @@ router.get('/contacts', (req, res) => {
   );
 });
 
-router.get('/contacts/:id', (req, res) => {
+router.get('/contacts/:id', requireAdminMiddleware, (req, res) => {
   const item = contactRepo.getById(req.params.id);
   if (!item) return res.status(404).json({ error: 'Kontak tidak ditemukan.' });
   return res.json(item);
 });
 
-router.post('/contacts', optionalContactPhotoUpload, (req, res) => {
+router.post('/contacts', requireAdminMiddleware, optionalContactPhotoUpload, (req, res) => {
   try {
     const body = { ...(req.body || {}) };
     const uploadedFoto = getUploadedContactPhotoPath(req);
@@ -1682,10 +1715,10 @@ function handleContactUpdate(req, res) {
   }
 }
 
-router.put('/contacts/:id', optionalContactPhotoUpload, handleContactUpdate);
-router.patch('/contacts/:id', optionalContactPhotoUpload, handleContactUpdate);
+router.put('/contacts/:id', requireAdminMiddleware, optionalContactPhotoUpload, handleContactUpdate);
+router.patch('/contacts/:id', requireAdminMiddleware, optionalContactPhotoUpload, handleContactUpdate);
 
-router.delete('/contacts/:id', (req, res) => {
+router.delete('/contacts/:id', requireAdminMiddleware, (req, res) => {
   const deleted = contactRepo.remove(req.params.id);
   if (!deleted) return res.status(404).json({ error: 'Kontak tidak ditemukan.' });
   emitDataChange('contacts', 'api');
@@ -1694,11 +1727,11 @@ router.delete('/contacts/:id', (req, res) => {
   return res.json({ ok: true });
 });
 
-router.get('/outbound', (_req, res) => {
+router.get('/outbound', (req, res) => {
   res.json({
     alarms: outboundAlarmRepo.list(),
     pending: outboundPendingRepo.listActive(),
-    contacts: contactRepo.list(),
+    contacts: isAdminUser(req) ? contactRepo.list() : [],
   });
 });
 
