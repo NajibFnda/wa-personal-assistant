@@ -37,7 +37,10 @@ import {
 import { getUserAuthDir, userRepo } from '../config/masterDb.js';
 import { getCurrentUserId, runWithUserContext } from '../config/userContext.js';
 import {
+  HARI_ID,
   addMinutesWib,
+  extractFlexibleJamFromText,
+  extractPreReminderOffsetsFromText,
   formatCountdown,
   formatRupiah,
   getHariFromDateStr,
@@ -47,7 +50,9 @@ import {
   normalizeHari,
   normalizeJam,
   parseIndonesianNominal,
+  parsePreReminderOffsets,
   shiftDateStr,
+  subtractMinutesWib,
 } from '../utils/time.js';
 import { checkBudgetThresholds } from './budget.js';
 import {
@@ -657,6 +662,103 @@ function isCurrentUserOwnerAdmin() {
   return Boolean(u && u.role === 'ADMIN');
 }
 
+function resolveUpcomingDateForHari(hari, now = new Date(), targetJam = null) {
+  const parts = getWibParts(now);
+  const normHari = normalizeHari(hari);
+  const todayIdx = HARI_ID.indexOf(parts.hari);
+  const targetIdx = HARI_ID.indexOf(normHari);
+  if (todayIdx === -1 || targetIdx === -1) return parts.dateStr;
+  let delta = (targetIdx - todayIdx + 7) % 7;
+  if (delta === 0 && targetJam && targetJam <= parts.timeStr) {
+    delta = 7;
+  }
+  return shiftDateStr(parts.dateStr, delta);
+}
+
+function stripPreReminderText(rawText, extractedOffsets = []) {
+  let clean = String(rawText || '');
+  for (const off of extractedOffsets) {
+    if (off?.matched) clean = clean.replace(off.matched, ' ');
+  }
+  return clean
+    .replace(/\bh\s*[-–]\s*\d{1,3}(?:\s*(?:minggu|mgg|hari|jam|menit|mnt|w|d|h|j|m)\b)?/gi, ' ')
+    .replace(/\b(?:\d{1,3}|se)\s*(?:minggu|mgg|hari|jam|menit|mnt)\s+(?:sebelum(?:nya)?|sblm)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function scheduleCustomPreReminders({
+  title,
+  targetDateStr,
+  targetJam = '08:00',
+  offsets = [],
+  ringLoud = false,
+  now = new Date(),
+}) {
+  const cleanDate = normalizeDateStr(targetDateStr);
+  const cleanJam = normalizeJam(targetJam) || '08:00';
+  if (!cleanDate || !Array.isArray(offsets) || !offsets.length) {
+    return { created: [], skippedPast: [] };
+  }
+
+  const targetHari = getHariFromDateStr(cleanDate);
+  const baseDateTime = `${cleanDate} ${cleanJam}`;
+  const seenTriggers = new Set();
+  const created = [];
+  const skippedPast = [];
+
+  for (const off of offsets) {
+    if (!off || !Number.isFinite(off.minutes) || off.minutes <= 0) continue;
+    const trig = subtractMinutesWib(baseDateTime, off.minutes);
+    if (!trig) continue;
+    if (seenTriggers.has(trig.dateTimeStr)) continue;
+    seenTriggers.add(trig.dateTimeStr);
+
+    if (trig.epochMs <= now.getTime()) {
+      skippedPast.push({
+        label: off.label,
+        minutes: off.minutes,
+        trigger_at: trig.dateTimeStr,
+        hari: trig.hari,
+      });
+      continue;
+    }
+
+    const pesan = `[Pengingat ${off.label}] ${title} (target: ${targetHari}, ${cleanDate} ${cleanJam} WIB)`;
+    const rec = reminderRepo.create({
+      pesan,
+      trigger_at: trig.dateTimeStr,
+      ring_loud: ringLoud ? 1 : 0,
+    });
+    created.push({
+      label: off.label,
+      minutes: off.minutes,
+      hari: trig.hari,
+      rec,
+    });
+  }
+
+  if (created.length > 0) {
+    emitDataChange('reminder', 'whatsapp');
+  }
+  return { created, skippedPast };
+}
+
+function formatPreReminderBlock(preResult) {
+  if (!preResult) return '';
+  const { created = [], skippedPast = [] } = preResult;
+  const parts = [];
+  if (created.length > 0) {
+    const lines = created.map((c) => `• *${c.label}* — ${c.hari}, ${c.rec.trigger_at} WIB`);
+    parts.push(`🔔 *Pengingat Mundur Terjadwal (${created.length}):*\n${lines.join('\n')}`);
+  }
+  if (skippedPast.length > 0) {
+    const pastList = skippedPast.map((s) => `${s.label} (${s.hari}, ${s.trigger_at} WIB)`).join(', ');
+    parts.push(`_Catatan: ${pastList} sudah terlewat dari waktu sekarang sehingga tidak dijadwalkan._`);
+  }
+  return parts.length ? `\n\n${parts.join('\n')}` : '';
+}
+
 export async function executeIntent({
   result,
   rawText = '',
@@ -687,26 +789,64 @@ export async function executeIntent({
                 is_rutin: payload.is_rutin,
                 is_presensi: payload.is_presensi,
                 ring_loud: payload.ring_loud,
+                link: payload.link,
+                pengingat_sebelum: payload.pengingat_sebelum,
               },
             ];
 
       const created = [];
+      const allPreCreated = [];
+      const allPreSkipped = [];
       const rawStr = String(rawText || '');
-      const fallbackJamMatch = rawStr.match(/\b(?:jam|pukul|pkl)\s*(\d{1,2}[:.]\d{2})\b/i) ||
-        rawStr.match(/\b(\d{1,2}[:.]\d{2})\b/);
-      const fallbackHariMatch = rawStr.match(/\b(senin|selasa|rabu|kamis|jum'?at|sabtu|minggu|ahad)\b/i);
-      const fallbackIsRutin = /\b(tiap|setiap|rutin)\b/i.test(rawStr);
+      const textPreOffsets = extractPreReminderOffsetsFromText(rawStr);
+      const payloadPreOffsets = parsePreReminderOffsets(payload.pengingat_sebelum);
+      const sharedPreOffsets = parsePreReminderOffsets([
+        ...payloadPreOffsets.map((o) => o.label),
+        ...textPreOffsets.map((o) => o.label),
+      ]);
+      const rawStrNoPre = stripPreReminderText(rawStr, textPreOffsets);
+      const fallbackHariMatch = rawStrNoPre.match(/\b(senin|selasa|rabu|kamis|jum'?at|sabtu|minggu|ahad)\b/i);
+      const fallbackJamRes =
+        items.length === 1
+          ? extractFlexibleJamFromText(rawStrNoPre, {
+              now,
+              hasDateHint: Boolean(payload.tanggal || payload.hari || fallbackHariMatch),
+            })
+          : null;
+      const fallbackIsRutin = /\b(tiap|setiap|rutin)\b/i.test(rawStrNoPre);
       const explicitNoPresensi = /\b(alarm\s+biasa|bukan\s+presensi|tanpa\s+ulang|jangan\s+ulang|sekali\s+saja)\b/i.test(rawStr);
       const inferredRingFromRaw = inferRingLoud(rawStr);
 
       for (const item of items) {
-        const cleanJam = normalizeJam(item.jam) || (fallbackJamMatch ? normalizeJam(fallbackJamMatch[1]) : null);
+        const itemPreOffsets = item.pengingat_sebelum
+          ? parsePreReminderOffsets([
+              ...parsePreReminderOffsets(item.pengingat_sebelum).map((o) => o.label),
+              ...sharedPreOffsets.map((o) => o.label),
+            ])
+          : sharedPreOffsets;
+
+        const hasDateOrDay = Boolean(item.tanggal || item.hari || (items.length === 1 && fallbackHariMatch));
+        const cleanJam =
+          normalizeJam(item.jam) ||
+          (fallbackJamRes ? fallbackJamRes.jam : null) ||
+          (itemPreOffsets.length > 0 && hasDateOrDay ? '08:00' : null);
         if (!cleanJam) continue;
-        const isRutin = item.is_rutin !== undefined ? item.is_rutin !== false : (fallbackIsRutin || Boolean(item.hari || fallbackHariMatch));
+
+        const isRutin =
+          item.is_rutin !== undefined
+            ? item.is_rutin !== false
+            : fallbackIsRutin ||
+              (!item.tanggal && itemPreOffsets.length === 0 && Boolean(item.hari || (items.length === 1 && fallbackHariMatch)));
         const resolvedHari =
           normalizeHari(item.hari) ||
-          (fallbackHariMatch ? normalizeHari(fallbackHariMatch[1]) : null) ||
+          (items.length === 1 && fallbackHariMatch ? normalizeHari(fallbackHariMatch[1]) : null) ||
           (item.tanggal ? getHariFromDateStr(item.tanggal) : nowParts.hari);
+        const resolvedTanggal = isRutin
+          ? null
+          : normalizeDateStr(item.tanggal) ||
+            (normalizeHari(item.hari) || (items.length === 1 && fallbackHariMatch)
+              ? resolveUpcomingDateForHari(resolvedHari, now, cleanJam)
+              : nowParts.dateStr);
         const itemNama = item.judul || payload.matkul || 'Jadwal Baru';
         const explicitPresensi = /\b(presensi|absen|absensi)\b/i.test(`${itemNama} ${rawStr}`);
 
@@ -734,7 +874,7 @@ export async function executeIntent({
         const rec = jadwalRepo.create({
           nama: itemNama,
           hari: resolvedHari,
-          tanggal: isRutin ? null : normalizeDateStr(item.tanggal) || nowParts.dateStr,
+          tanggal: resolvedTanggal,
           jam: cleanJam,
           is_rutin: isRutin ? 1 : 0,
           aktif: 1,
@@ -743,11 +883,25 @@ export async function executeIntent({
           link: itemLink,
         });
         created.push(rec);
+
+        if (itemPreOffsets.length > 0) {
+          const preTargetDate = rec.tanggal || resolveUpcomingDateForHari(rec.hari, now, rec.jam);
+          const preRes = scheduleCustomPreReminders({
+            title: rec.nama,
+            targetDateStr: preTargetDate,
+            targetJam: rec.jam,
+            offsets: itemPreOffsets,
+            ringLoud,
+            now,
+          });
+          allPreCreated.push(...preRes.created);
+          allPreSkipped.push(...preRes.skippedPast);
+        }
       }
 
       if (!created.length) {
         return {
-          text: 'Maaf, aku belum menangkap jam jadwalnya (format HH:MM). Bisa sebutkan lagi jam pengingatnya?',
+          text: 'Maaf, aku belum menangkap jam jadwalnya (format HH:MM atau misal "jam 7 pagi"). Bisa sebutkan lagi jam pengingatnya?',
         };
       }
 
@@ -764,9 +918,10 @@ export async function executeIntent({
         })
         .join('\n');
 
+      const preBlock = formatPreReminderBlock({ created: allPreCreated, skippedPast: allPreSkipped });
       emitDataChange('jadwal', 'whatsapp');
       return {
-        text: `${reply_message}\n\n📅 *Jadwal Tersimpan (${created.length}):*\n${summary}`,
+        text: `${reply_message}\n\n📅 *Jadwal Tersimpan (${created.length}):*\n${summary}${preBlock}`,
       };
     }
 
@@ -805,15 +960,40 @@ export async function executeIntent({
                 judul: payload.judul || rawText,
                 matkul: payload.matkul || '',
                 tanggal: payload.tanggal,
+                hari: payload.hari,
                 jam: payload.jam,
+                pengingat_sebelum: payload.pengingat_sebelum,
               },
             ];
 
+      const rawStr = String(rawText || '');
+      const textPreOffsets = extractPreReminderOffsetsFromText(rawStr);
+      const payloadPreOffsets = parsePreReminderOffsets(payload.pengingat_sebelum);
+      const sharedPreOffsets = parsePreReminderOffsets([
+        ...payloadPreOffsets.map((o) => o.label),
+        ...textPreOffsets.map((o) => o.label),
+      ]);
+      const rawStrNoPre = stripPreReminderText(rawStr, textPreOffsets);
+      const fallbackTaskJam =
+        items.length === 1 ? extractFlexibleJamFromText(rawStrNoPre, { now, hasDateHint: true }) : null;
+      const fallbackTaskHari =
+        items.length === 1
+          ? rawStrNoPre.match(/\b(senin|selasa|rabu|kamis|jum'?at|sabtu|minggu|ahad)\b/i)
+          : null;
+
       const created = [];
+      const allPreCreated = [];
+      const allPreSkipped = [];
       for (const item of items) {
-        const datePart = normalizeDateStr(item.tanggal);
+        const datePart =
+          normalizeDateStr(item.tanggal) ||
+          (item.hari
+            ? resolveUpcomingDateForHari(item.hari, now)
+            : fallbackTaskHari
+              ? resolveUpcomingDateForHari(fallbackTaskHari[1], now)
+              : null);
         if (!datePart) continue;
-        const jamPart = normalizeJam(item.jam) || '23:59';
+        const jamPart = normalizeJam(item.jam) || (fallbackTaskJam ? fallbackTaskJam.jam : null) || '23:59';
         const deadline = normalizeDeadline(`${datePart} ${jamPart}`);
         if (!deadline) continue;
         const rec = tugasRepo.create({
@@ -822,6 +1002,35 @@ export async function executeIntent({
           deadline,
         });
         created.push(rec);
+
+        const itemPreOffsets = item.pengingat_sebelum
+          ? parsePreReminderOffsets([
+              ...parsePreReminderOffsets(item.pengingat_sebelum).map((o) => o.label),
+              ...sharedPreOffsets.map((o) => o.label),
+            ])
+          : sharedPreOffsets;
+
+        if (itemPreOffsets.length > 0) {
+          const [dlDate, dlJam] = String(rec.deadline).split(' ');
+          const preRes = scheduleCustomPreReminders({
+            title: `Tugas ${rec.judul}${rec.matkul ? ` (${rec.matkul})` : ''}`,
+            targetDateStr: dlDate,
+            targetJam: dlJam || '23:59',
+            offsets: itemPreOffsets,
+            ringLoud: false,
+            now,
+          });
+          allPreCreated.push(...preRes.created);
+          allPreSkipped.push(...preRes.skippedPast);
+
+          const scheduledMinutes = new Set(preRes.created.map((c) => c.minutes));
+          const suppressPatch = {};
+          if (scheduledMinutes.has(24 * 60)) suppressPatch.notif_h1 = 1;
+          if (scheduledMinutes.has(3 * 60)) suppressPatch.notif_h3jam = 1;
+          if (Object.keys(suppressPatch).length > 0) {
+            tugasRepo.markNotif(rec.id, suppressPatch);
+          }
+        }
       }
 
       if (!created.length) {
@@ -834,9 +1043,15 @@ export async function executeIntent({
         .map((t) => `• *${t.judul}*${t.matkul ? ` (${t.matkul})` : ''}\n  ⏳ Deadline: ${t.deadline} WIB`)
         .join('\n');
 
+      const preBlock = formatPreReminderBlock({ created: allPreCreated, skippedPast: allPreSkipped });
+      const autoNote =
+        allPreCreated.length > 0 || allPreSkipped.length > 0
+          ? '_Pengingat bawaan H-24 jam & H-3 jam tetap aktif otomatis tanpa duplikat._'
+          : '_Pengingat otomatis aktif pada H-24 jam & H-3 jam._';
+
       emitDataChange('tugas', 'whatsapp');
       return {
-        text: `${reply_message}\n\n📝 *Tugas Tercatat (${created.length}):*\n${lines}\n\n_Pengingat otomatis aktif pada H-24 jam & H-3 jam._`,
+        text: `${reply_message}\n\n📝 *Tugas Tercatat (${created.length}):*\n${lines}${preBlock}\n\n${autoNote}`,
       };
     }
 

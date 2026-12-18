@@ -4200,4 +4200,201 @@ describe('All-in-One Personal Assistant End-to-End Verification (Isolated Test D
       else process.env.REQUIRE_INVITE_CODE = savedInvite;
     }
   });
+
+  it('26. Flexible Indonesian Clock Parsing ("jam 7 pagi"), Self-Contact Immunity, & Generic H-N Pre-Reminders', async () => {
+    const {
+      normalizeJam,
+      extractFlexibleJamFromText,
+      extractPreReminderOffsetsFromText,
+      parsePreReminderOffsets,
+    } = await import('../src/utils/time.js');
+    const { analyzeMessage } = await import('../src/services/gemini.js');
+    const { contactRepo, reminderRepo } = await import('../src/config/db.js');
+
+    // 1. Natural Indonesian & 12h clock parsing
+    assert.equal(normalizeJam('jam 7 pagi'), '07:00');
+    assert.equal(normalizeJam('7 pagi'), '07:00');
+    assert.equal(normalizeJam('2 siang'), '14:00');
+    assert.equal(normalizeJam('8 malem'), '20:00');
+    assert.equal(normalizeJam('12 malam'), '00:00');
+    assert.equal(normalizeJam('setengah 7'), '06:30');
+    assert.equal(normalizeJam('setengah 7 malam'), '18:30');
+    assert.equal(normalizeJam('7:30 pm'), '19:30');
+    assert.equal(normalizeJam('jam 7'), '07:00');
+    assert.equal(normalizeJam('7'), null, 'Bare standalone integers must NOT be treated as clock times');
+    assert.equal(
+      extractFlexibleJamFromText('ingatkan aku untuk tugas kecerdasan buatan hari sabtu jam 7 pagi')?.jam,
+      '07:00'
+    );
+
+    // 2. Generic pre-reminder offset parsing
+    const off1 = extractPreReminderOffsetsFromText('ingatkan aku hari senin, ingatkan h-3 hari dan h-24 jam');
+    assert.deepEqual(
+      off1.map((o) => [o.label, o.minutes]),
+      [
+        ['H-3 hari', 4320],
+        ['H-24 jam', 1440],
+      ]
+    );
+    const off2 = extractPreReminderOffsetsFromText('ingatkan 2 hari sebelumnya dan 30 menit sebelumnya');
+    assert.deepEqual(
+      off2.map((o) => [o.label, o.minutes]),
+      [
+        ['H-2 hari', 2880],
+        ['H-30 menit', 30],
+      ]
+    );
+    const off3 = parsePreReminderOffsets(['5d', '12h', 'H-30 menit']);
+    assert.deepEqual(
+      off3.map((o) => o.minutes),
+      [7200, 720, 30]
+    );
+
+    const createdContactIds = [];
+    const createdJadwalIds = [];
+    const createdTugasIds = [];
+    const createdReminderIds = [];
+
+    try {
+      const beforeJadwalIds = new Set(jadwalRepo.list().map((j) => j.id));
+      const beforeTugasIds = new Set(tugasRepo.list().map((t) => t.id));
+      const beforeReminderIds = new Set(reminderRepo.list().map((r) => r.id));
+
+      // 3. Even if a stray contact named "aku" exists in DB, self-reminder fast-path MUST still fire (0ms)
+      const strayAku = contactRepo.upsert({ nama: 'aku', catatan: 'diriku sendiri' });
+      createdContactIds.push(strayAku.id);
+
+      const thuNow = new Date('2026-12-17T10:00:00+07:00'); // Kamis, 17 Des 2026
+      const msg1 = 'ingatkan aku untuk tugas kecerdasan buatan hari sabtu jam 7 pagi';
+      const analyzed1 = await analyzeMessage({ text: msg1, now: thuNow });
+      assert.equal(analyzed1.intent, 'TAMBAH_JADWAL');
+      assert.equal(analyzed1.payload.jam, '07:00');
+      assert.equal(analyzed1.payload.tanggal, '2026-12-19');
+      assert.match(analyzed1.payload.judul, /tugas kecerdasan buatan/i);
+
+      const exec1 = await executeIntent({ result: analyzed1, rawText: msg1, now: thuNow });
+      assert.match(exec1.text, /Jadwal Tersimpan/);
+      assert.match(exec1.text, /07:00 WIB/);
+      assert.match(exec1.text, /2026-12-19/);
+
+      // 4. Simulated LLM returning raw natural jam ("7 pagi") OR empty jam + rawText MUST still succeed
+      const execLlmNat = await executeIntent({
+        result: {
+          intent: 'TAMBAH_JADWAL',
+          reply_message: 'Siap!',
+          payload: { judul: 'Simulasi Jam Natural', hari: 'Sabtu', tanggal: '2026-12-19', jam: '7 pagi', is_rutin: false },
+        },
+        rawText: msg1,
+        now: thuNow,
+      });
+      assert.match(execLlmNat.text, /07:00 WIB/);
+
+      const execLlmEmptyJam = await executeIntent({
+        result: {
+          intent: 'TAMBAH_JADWAL',
+          reply_message: 'Siap!',
+          payload: { judul: 'Simulasi Jam Kosong', hari: 'Sabtu', tanggal: '2026-12-19', jam: '', is_rutin: false },
+        },
+        rawText: msg1,
+        now: thuNow,
+      });
+      assert.match(execLlmEmptyJam.text, /07:00 WIB/);
+
+      // 5. Generic H-N pre-reminders on Schedule ("ingatkan aku hari senin, ingatkan h-3 hari dan h-24 jam")
+      const msg2 = 'ingatkan aku hari senin, ingatkan h-3 hari dan h-24 jam';
+      const analyzed2 = await analyzeMessage({ text: msg2, now: thuNow });
+      assert.equal(analyzed2.intent, 'TAMBAH_JADWAL');
+      assert.equal(analyzed2.payload.tanggal, '2026-12-21');
+      assert.equal(analyzed2.payload.jam, '08:00');
+      assert.deepEqual(analyzed2.payload.pengingat_sebelum, ['H-3 hari', 'H-24 jam']);
+
+      const exec2 = await executeIntent({ result: analyzed2, rawText: msg2, now: thuNow });
+      assert.match(exec2.text, /Jadwal Tersimpan/);
+      assert.match(exec2.text, /2026-12-21 pukul 08:00 WIB/);
+      assert.match(exec2.text, /Pengingat Mundur Terjadwal \(2\)/);
+      assert.match(exec2.text, /H-3 hari.*2026-12-18 08:00 WIB/);
+      assert.match(exec2.text, /H-24 jam.*2026-12-20 08:00 WIB/);
+
+      const newRemsAfter2 = reminderRepo.list().filter((r) => !beforeReminderIds.has(r.id));
+      assert.ok(newRemsAfter2.some((r) => r.trigger_at === '2026-12-18 08:00' && /H-3 hari/.test(r.pesan)));
+      assert.ok(newRemsAfter2.some((r) => r.trigger_at === '2026-12-20 08:00' && /H-24 jam/.test(r.pesan)));
+
+      // 6. Past pre-reminder skipped cleanly with transparent explanation (Friday 14:00 -> Monday 08:00: H-3 hari is past!)
+      const friAfternoon = new Date('2026-12-18T14:00:00+07:00');
+      const execPast = await executeIntent({
+        result: {
+          intent: 'TAMBAH_JADWAL',
+          reply_message: 'Siap!',
+          payload: {
+            judul: 'Rapat Senin',
+            hari: 'Senin',
+            tanggal: '2026-12-21',
+            jam: '08:00',
+            is_rutin: false,
+            pengingat_sebelum: ['H-3 hari', 'H-24 jam'],
+          },
+        },
+        rawText: 'ingatkan aku rapat senin, ingatkan h-3 hari dan h-24 jam',
+        now: friAfternoon,
+      });
+      assert.match(execPast.text, /Pengingat Mundur Terjadwal \(1\)/);
+      assert.match(execPast.text, /H-24 jam.*2026-12-20 08:00 WIB/);
+      assert.match(execPast.text, /H-3 hari.*sudah terlewat/i);
+
+      // 7. Generic H-N pre-reminders on Task (0ms fast-path + auto dedup of built-in notif_h1)
+      const msg3 = 'ingatkan aku tugas kecerdasan buatan hari senin, ingatkan h-3 hari dan h-24 jam';
+      const analyzed3 = await analyzeMessage({ text: msg3, now: thuNow });
+      assert.equal(analyzed3.intent, 'TAMBAH_TUGAS');
+      assert.equal(analyzed3.payload.tanggal, '2026-12-21');
+      assert.equal(analyzed3.payload.jam, '23:59');
+      assert.deepEqual(analyzed3.payload.pengingat_sebelum, ['H-3 hari', 'H-24 jam']);
+
+      const exec3 = await executeIntent({ result: analyzed3, rawText: msg3, now: thuNow });
+      assert.match(exec3.text, /Tugas Tercatat/);
+      assert.match(exec3.text, /2026-12-21 23:59 WIB/);
+      assert.match(exec3.text, /Pengingat Mundur Terjadwal \(2\)/);
+      assert.match(exec3.text, /H-3 hari.*2026-12-18 23:59 WIB/);
+      assert.match(exec3.text, /H-24 jam.*2026-12-20 23:59 WIB/);
+
+      const createdTask3 = tugasRepo.list().find((t) => !beforeTugasIds.has(t.id) && /kecerdasan buatan/i.test(t.judul));
+      assert.ok(createdTask3, 'Task should be stored in tugas table');
+      assert.equal(createdTask3.notif_h1, 1, 'Built-in notif_h1 should be marked 1 to prevent duplicate H-24 jam alert');
+      assert.equal(createdTask3.notif_h3jam, 0, 'Built-in notif_h3jam should remain active');
+
+      // 8. Arbitrary LLM-supplied offsets (["5d", "12h"]) on TAMBAH_TUGAS
+      const exec4 = await executeIntent({
+        result: {
+          intent: 'TAMBAH_TUGAS',
+          reply_message: 'Siap!',
+          payload: {
+            judul: 'Laporan Akhir',
+            matkul: 'MPTI',
+            tanggal: '2026-12-25',
+            jam: '20:00',
+            pengingat_sebelum: ['5d', '12h'],
+          },
+        },
+        rawText: 'catat tugas laporan akhir MPTI 25 desember jam 8 malam, ingetin 5 hari sebelumnya dan 12 jam sebelumnya',
+        now: thuNow,
+      });
+      assert.match(exec4.text, /Pengingat Mundur Terjadwal \(2\)/);
+      assert.match(exec4.text, /H-5 hari.*2026-12-20 20:00 WIB/);
+      assert.match(exec4.text, /H-12 jam.*2026-12-25 08:00 WIB/);
+
+      for (const j of jadwalRepo.list()) {
+        if (!beforeJadwalIds.has(j.id)) createdJadwalIds.push(j.id);
+      }
+      for (const t of tugasRepo.list()) {
+        if (!beforeTugasIds.has(t.id)) createdTugasIds.push(t.id);
+      }
+      for (const r of reminderRepo.list()) {
+        if (!beforeReminderIds.has(r.id)) createdReminderIds.push(r.id);
+      }
+    } finally {
+      for (const id of createdContactIds) contactRepo.remove(id);
+      for (const id of createdJadwalIds) jadwalRepo.remove(id);
+      for (const id of createdTugasIds) tugasRepo.remove(id);
+      for (const id of createdReminderIds) reminderRepo.remove(id);
+    }
+  });
 });

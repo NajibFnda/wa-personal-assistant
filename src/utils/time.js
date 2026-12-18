@@ -121,18 +121,149 @@ export function normalizeHari(input) {
   return map[cleaned] || null;
 }
 
+function applyIndonesianPeriod(hour, rawPeriod = '') {
+  let h = Number(hour);
+  let period = String(rawPeriod || '').toLowerCase().trim();
+  if (period === 'wib') period = '';
+  if (period === 'malem') period = 'malam';
+  if (period === 'subuh') period = 'pagi';
+  if (period === 'am') period = 'pagi';
+  if (period === 'pm') {
+    if (h >= 1 && h <= 11) h += 12;
+    return h;
+  }
+  if (period === 'siang') {
+    if (h >= 1 && h <= 5) h += 12;
+  } else if (period === 'sore') {
+    if (h >= 1 && h <= 7) h += 12;
+  } else if (period === 'malam') {
+    if (h === 12) h = 0;
+    else if (h >= 1 && h <= 11) h += 12;
+  } else if (period === 'pagi' || period === 'dini hari') {
+    if (h === 12) h = 0;
+  }
+  return h;
+}
+
 /**
  * Normalize time string into HH:MM (24-hour).
+ * Accepts canonical "07:00", "7.30", as well as natural Indonesian/12h forms
+ * like "jam 7 pagi", "7 pagi", "2 siang", "8 malam", "setengah 7", "7:30 pm".
  */
 export function normalizeJam(input) {
   if (!input || typeof input !== 'string') return null;
-  const trimmed = input.trim().replace('.', ':');
-  const match = trimmed.match(/^(\d{1,2}):(\d{2})/);
-  if (!match) return null;
-  const h = Number(match[1]);
-  const m = Number(match[2]);
-  if (h < 0 || h > 23 || m < 0 || m > 59) return null;
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  // 1. Canonical HH:MM or HH.MM (optionally followed by period / am / pm / WIB)
+  const colonMatch = trimmed.match(
+    /^(?:(?:jam|pukul|pkl)\s*)?(\d{1,2})[:.](\d{2})(?::\d{2})?(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari|am|pm|wib))?$/i
+  );
+  if (colonMatch) {
+    let h = Number(colonMatch[1]);
+    const m = Number(colonMatch[2]);
+    if (m < 0 || m > 59 || h < 0 || h > 23) return null;
+    if (colonMatch[3]) h = applyIndonesianPeriod(h, colonMatch[3]);
+    if (h < 0 || h > 23) return null;
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+  }
+
+  // 2. "setengah 7" / "setengah 7 malam" -> 06:30 / 18:30
+  const halfMatch = trimmed.match(
+    /^(?:(?:jam|pukul|pkl)\s*)?setengah\s+(\d{1,2})(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari|am|pm|wib))?$/i
+  );
+  if (halfMatch) {
+    let h = Number(halfMatch[1]);
+    if (h < 1 || h > 24) return null;
+    h = h === 1 ? 12 : h - 1;
+    if (halfMatch[2]) {
+      h = applyIndonesianPeriod(h, halfMatch[2]);
+    }
+    if (h < 0 || h > 23) return null;
+    return `${String(h).padStart(2, '0')}:30`;
+  }
+
+  // 3. Natural hour without minutes: "jam 7 pagi", "7 pagi", "jam 7", "pukul 14", "7pm"
+  const natMatch =
+    trimmed.match(
+      /^(?:(pagi|siang|sore|malam|malem|subuh|dini\s+hari)\s+)?(?:jam|pukul|pkl)\s*(\d{1,2})(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari|am|pm|wib))?$/i
+    ) ||
+    trimmed.match(
+      /^(\d{1,2})\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari|am|pm|wib)$/i
+    );
+  if (natMatch) {
+    const hasLead = natMatch.length === 4;
+    let h = Number(hasLead ? natMatch[2] : natMatch[1]);
+    const period = hasLead ? natMatch[3] || natMatch[1] || '' : natMatch[2] || '';
+    if (h < 0 || h > 23) return null;
+    if (period) h = applyIndonesianPeriod(h, period);
+    if (h < 0 || h > 23) return null;
+    return `${String(h).padStart(2, '0')}:00`;
+  }
+
+  return null;
+}
+
+/**
+ * Extract a natural Indonesian clock time from a freeform sentence.
+ * E.g. "ingatkan aku hari sabtu jam 7 pagi" -> { jam: '07:00', matched: 'jam 7 pagi' }
+ */
+export function extractFlexibleJamFromText(text, { now = null, hasDateHint = false } = {}) {
+  const clean = String(text || '');
+  if (!clean) return null;
+
+  // 1. "setengah <H> [pagi|siang|sore|malam]"
+  const halfMatch = clean.match(
+    /\b(?:(?:jam|pukul|pkl)\s*)?setengah\s+(\d{1,2})(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari|wib))?\b/i
+  );
+  if (halfMatch) {
+    const jam = normalizeJam(halfMatch[0]);
+    if (jam) return { jam, matched: halfMatch[0] };
+  }
+
+  // 2. "[pagi/malam ini] jam/pukul/pkl <H>[:MM] [pagi/siang/sore/malam/am/pm/wib]"
+  const prefixed = clean.match(
+    /(?:(pagi|siang|sore|malam|malem|subuh|dini\s+hari)\s+(?:ini\s+)?)?\b(?:jam|pukul|pkl)\s*(\d{1,2})(?:[:.](\d{2}))?(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari|am|pm|wib))?\b/i
+  );
+  if (prefixed) {
+    let h = Number(prefixed[2]);
+    const m = prefixed[3] !== undefined ? Number(prefixed[3]) : 0;
+    const period = (prefixed[4] || prefixed[1] || '').toLowerCase().trim();
+    if (Number.isInteger(h) && h >= 0 && h <= 23 && Number.isInteger(m) && m >= 0 && m <= 59) {
+      if (period) {
+        h = applyIndonesianPeriod(h, period);
+      } else if (prefixed[3] === undefined && h >= 1 && h <= 11 && now && !hasDateHint) {
+        const nowHour = Number(getWibParts(now).timeStr.slice(0, 2));
+        if (h <= nowHour && h + 12 > nowHour) h += 12;
+      }
+      if (h >= 0 && h <= 23) {
+        return {
+          jam: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`,
+          matched: prefixed[0],
+        };
+      }
+    }
+  }
+
+  // 3. Bare HH:MM / HH.MM with optional period ("07:00", "7.30 pagi", "14:00 WIB")
+  const bareClock = clean.match(
+    /\b(\d{1,2})[:.](\d{2})(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari|am|pm|wib))?\b/i
+  );
+  if (bareClock) {
+    const jam = normalizeJam(bareClock[0]);
+    if (jam) return { jam, matched: bareClock[0] };
+  }
+
+  // 4. Bare hour with explicit period ("7 pagi", "2 siang", "8 malam", "7pm")
+  const barePeriod = clean.match(
+    /\b(\d{1,2})\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari|am|pm)\b/i
+  );
+  if (barePeriod) {
+    const jam = normalizeJam(barePeriod[0]);
+    if (jam) return { jam, matched: barePeriod[0] };
+  }
+
+  return null;
 }
 
 /**
@@ -298,6 +429,140 @@ export function normalizeDeadline(input, fallbackJam = '23:59') {
 export function addMinutesWib(minutes, fromDate = new Date()) {
   const target = new Date(fromDate.getTime() + Number(minutes) * 60 * 1000);
   return getWibParts(target);
+}
+
+/**
+ * Subtract N minutes from a WIB datetime string ("YYYY-MM-DD HH:MM") and return WIB parts.
+ */
+export function subtractMinutesWib(dateTimeStr, minutes) {
+  const dt = parseWibDateTime(dateTimeStr);
+  if (!dt || !Number.isFinite(Number(minutes))) return null;
+  return getWibParts(new Date(dt.getTime() - Number(minutes) * 60 * 1000));
+}
+
+function normalizePreReminderUnit(rawUnit = '') {
+  const u = String(rawUnit || '').toLowerCase().trim();
+  if (!u || u === 'h' || u === 'hari' || u === 'd' || u === 'day' || u === 'days') {
+    return { unit: 'hari', multMin: 1440 };
+  }
+  if (u === 'mgg' || u === 'minggu' || u === 'w' || u === 'week' || u === 'weeks') {
+    return { unit: 'minggu', multMin: 10080 };
+  }
+  if (u === 'jam' || u === 'j' || u === 'hr' || u === 'hrs' || u === 'hour' || u === 'hours') {
+    return { unit: 'jam', multMin: 60 };
+  }
+  if (u === 'menit' || u === 'mnt' || u === 'm' || u === 'min' || u === 'mins' || u === 'minute' || u === 'minutes') {
+    return { unit: 'menit', multMin: 1 };
+  }
+  return null;
+}
+
+/**
+ * Parse a single pre-reminder offset token (e.g. "H-3 hari", "h-24 jam", "3d", "24h", "30m", "2 hari sebelumnya").
+ */
+export function parseSinglePreReminderOffset(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0 && raw <= 8760) {
+    const val = Math.round(raw);
+    return { minutes: val * 60, value: val, unit: 'jam', label: `H-${val} jam` };
+  }
+  const s = String(raw).trim();
+  if (!s) return null;
+
+  // Match "H-3 hari", "h-24 jam", "H-3" (bare H-N defaults to hari), "3d", "24h", "30m", "2 hari sebelumnya"
+  let m = s.match(/^h\s*[-–]\s*(\d{1,3})\s*(minggu|mgg|hari|jam|menit|mnt|w|d|h|j|m)?$/i);
+  if (m) {
+    const value = Number(m[1]);
+    // Special disambiguation: "H-24h" -> hours; "H-3" (no unit) -> hari; "H-3h" -> hari if <= 30? No, "H-24h" in English is hours, "H-3 hari" in ID is days!
+    const rawU = (m[2] || '').toLowerCase();
+    const info =
+      !rawU
+        ? { unit: 'hari', multMin: 1440 }
+        : rawU === 'h'
+          ? { unit: 'jam', multMin: 60 }
+          : normalizePreReminderUnit(rawU);
+    if (!info || value <= 0) return null;
+    const minutes = value * info.multMin;
+    if (minutes < 1 || minutes > 525600) return null;
+    return { minutes, value, unit: info.unit, label: `H-${value} ${info.unit}` };
+  }
+
+  m = s.match(
+    /^(\d{1,3})\s*(minggu|mgg|hari|jam|menit|mnt|weeks?|days?|hours?|hrs?|mins?|minutes?|w|d|h|j|m)(?:\s+(?:sebelum(?:nya)?|sblm|before))?$/i
+  );
+  if (m) {
+    const value = Number(m[1]);
+    const rawU = (m[2] || '').toLowerCase();
+    const info = rawU === 'h' ? { unit: 'jam', multMin: 60 } : normalizePreReminderUnit(rawU);
+    if (!info || value <= 0) return null;
+    const minutes = value * info.multMin;
+    if (minutes < 1 || minutes > 525600) return null;
+    return { minutes, value, unit: info.unit, label: `H-${value} ${info.unit}` };
+  }
+
+  return null;
+}
+
+/**
+ * Extract all pre-reminder offsets from freeform Indonesian text
+ * (e.g. "ingatkan aku hari senin, ingatkan h-3 hari dan h-24 jam" -> [H-3 hari, H-24 jam]).
+ */
+export function extractPreReminderOffsetsFromText(text) {
+  const clean = String(text || '');
+  if (!clean) return [];
+  const found = [];
+
+  // Pattern 1: "H-3 hari", "h-24 jam", "h-30 menit", "H-2 minggu", "H-3"
+  const hRe = /\bh\s*[-–]\s*(\d{1,3})(?:\s*(minggu|mgg|hari|jam|menit|mnt|w|d|h|j|m)\b)?/gi;
+  let m;
+  while ((m = hRe.exec(clean)) !== null) {
+    const parsed = parseSinglePreReminderOffset(m[0]);
+    if (parsed) found.push({ ...parsed, matched: m[0] });
+  }
+
+  // Pattern 2: "3 hari sebelumnya", "24 jam sebelum", "1 minggu sebelumnya", "seminggu sebelumnya", "sehari sebelumnya"
+  const beforeRe =
+    /\b(\d{1,3}|se)(?:\s*)(minggu|mgg|hari|jam|menit|mnt)\s+(?:sebelum(?:nya)?|sblm)\b/gi;
+  while ((m = beforeRe.exec(clean)) !== null) {
+    const num = m[1].toLowerCase() === 'se' ? 1 : Number(m[1]);
+    const parsed = parseSinglePreReminderOffset(`${num} ${m[2]}`);
+    if (parsed) found.push({ ...parsed, matched: m[0] });
+  }
+
+  return deduplicatePreReminderOffsets(found);
+}
+
+/**
+ * Normalize an array or comma-separated list of pre-reminder specs (from AI payload or text).
+ */
+export function parsePreReminderOffsets(input) {
+  if (!input) return [];
+  const rawList = Array.isArray(input)
+    ? input
+    : typeof input === 'string'
+      ? input.split(/[,;&\n]+|\bdan\b/i)
+      : [input];
+  const out = [];
+  for (const item of rawList) {
+    const parsed = parseSinglePreReminderOffset(item);
+    if (parsed) {
+      out.push(parsed);
+    } else if (typeof item === 'string') {
+      out.push(...extractPreReminderOffsetsFromText(item));
+    }
+  }
+  return deduplicatePreReminderOffsets(out);
+}
+
+function deduplicatePreReminderOffsets(list) {
+  const seen = new Map();
+  for (const item of list) {
+    if (!item || !Number.isFinite(item.minutes) || item.minutes <= 0) continue;
+    if (!seen.has(item.minutes)) {
+      seen.set(item.minutes, item);
+    }
+  }
+  return [...seen.values()].sort((a, b) => b.minutes - a.minutes);
 }
 
 /**

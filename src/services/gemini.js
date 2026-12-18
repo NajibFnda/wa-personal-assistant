@@ -19,6 +19,8 @@ import { getCurrentUserId } from '../config/userContext.js';
 import {
   HARI_ID,
   addMinutesWib,
+  extractFlexibleJamFromText,
+  extractPreReminderOffsetsFromText,
   formatRupiah,
   getWibParts,
   normalizeDateStr,
@@ -33,10 +35,17 @@ export const PRIMARY_GEMINI_MODEL = 'gemini-3.8-flash';
 
 const DEFAULT_MODEL_CHAIN = [
   { model: 'gemini-3.8-flash', thinkingLevel: ThinkingLevel.LOW },
-  { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
   { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+  { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
   { model: 'gemini-3.6-flash', thinkingLevel: ThinkingLevel.LOW },
   { model: 'gemini-3.5-flash', thinkingLevel: ThinkingLevel.LOW },
+];
+
+const FAST_GEMINI_TEXT_CHAIN = [
+  { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+  { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+  { model: 'gemini-3.8-flash', thinkingLevel: ThinkingLevel.LOW },
+  { model: 'gemini-3.6-flash', thinkingLevel: ThinkingLevel.LOW },
 ];
 
 const GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
@@ -53,9 +62,9 @@ const GROQ_WHISPER_MODELS = ['whisper-large-v3-turbo', 'whisper-large-v3'];
 const TRANSIENT_COOLDOWN_MS = 12 * 1000; // Brief 12s cooldown for 503 spikes / timeouts
 const GROQ_RATE_LIMIT_COOLDOWN_MS = 65 * 1000; // 65s cooldown for Groq per-minute RPM/TPM 429
 const QUOTA_COOLDOWN_MS = 30 * 60 * 1000; // Long 30m cooldown for Gemini daily quota 429 / 404 retired
-const REQUEST_TIMEOUT_MS = 12000;
-const GROQ_TIMEOUT_MS = 10000;
-const HEDGE_DELAY_MS = 1800;
+const REQUEST_TIMEOUT_MS = 7500;
+const GROQ_TIMEOUT_MS = 7000;
+const HEDGE_DELAY_MS = 800;
 const modelCooldownUntil = new Map();
 const lastUsedModelByUser = new Map();
 
@@ -81,6 +90,7 @@ function getCooldownDuration(err, provider = 'gemini') {
   const status = Number(err?.status || err?.statusCode);
   const msg = String(err?.message || '');
   if (provider === 'groq') {
+    if (status === 413) return 0; // Payload-size dependent: never cool down for normal smaller messages
     if (status === 404 || /model_not_found|decommissioned/i.test(msg)) return QUOTA_COOLDOWN_MS;
     if (status === 429) {
       if (/tokens per day|requests per day|TPD|RPD/i.test(msg)) return QUOTA_COOLDOWN_MS;
@@ -138,8 +148,12 @@ function safeRecordAiLog({ provider, status, latency_ms = 0, model = '' }) {
  * Starts the fastest available model immediately; if it hasn't responded within HEDGE_DELAY_MS (1.8s),
  * fires the second model in parallel and resolves with whichever finishes first, aborting the slower one.
  */
-async function generateWithFallback(client, buildRequest, { isFallback = false } = {}) {
-  const chain = getModelChain();
+async function generateWithFallback(client, buildRequest, { isFallback = false, preferFastText = false } = {}) {
+  const configured = String(getActiveAiKeys().geminiModel || '').trim();
+  const chain =
+    preferFastText && (!configured || configured === PRIMARY_GEMINI_MODEL)
+      ? [...FAST_GEMINI_TEXT_CHAIN]
+      : getModelChain();
   const nowMs = Date.now();
   const t0 = Date.now();
 
@@ -227,18 +241,12 @@ async function generateWithFallback(client, buildRequest, { isFallback = false }
     return outcome.response;
   };
 
-  // Round 1: Race top 2 healthy models with 1.8s hedge delay
+  // Round 1: Race top 2 healthy models with short hedge delay (no redundant same-pair retry!)
   if (order.length >= 2) {
     try {
       return logSuccess(await racePair(order[0], order[1]));
     } catch {
-      // Transient 503 spikes on Flash models are very brief (~1s); retry top 2 models once
-      await delay(900);
-      try {
-        return logSuccess(await racePair(chain[0], chain[1]));
-      } catch {
-        // Proceed to remaining models
-      }
+      // Immediately proceed to remaining healthy models
     }
   } else if (order.length === 1) {
     try {
@@ -2391,21 +2399,33 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
     };
   }
 
-  // 6B. Natural Indonesian Add Task ("tugas matkul pcd mempelajari segmentasi hari kamis besok")
+  // 6B. Natural Indonesian Add Task ("tugas matkul pcd mempelajari segmentasi hari kamis besok", "tugas AI sabtu jam 7 pagi, ingatkan h-3 hari dan h-24 jam")
   if (
     /^(?:tolong\s+)?(?:(?:catat|tambah(?:kan)?|simpan|ada)\s+)?tugas\b/i.test(clean) &&
     !/\b(udah|sudah|kelar|selesai|beres|done|apa\s+aja|apa\s+saja)\b/i.test(clean)
   ) {
-    const relDate = resolveRelativeIndonesianDate(clean, now);
-    if (relDate) {
-      const jamMatch = clean.match(/\b(?:jam|pukul|pkl)\s*(\d{1,2}[:.]\d{2})\b/i);
-      const jam = jamMatch ? normalizeJam(jamMatch[1]) || '23:59' : '23:59';
+    const preOffsets = extractPreReminderOffsetsFromText(clean);
+    let cleanTaskBody = clean;
+    for (const po of preOffsets) {
+      if (po.matched) cleanTaskBody = cleanTaskBody.replace(po.matched, ' ');
+    }
+    cleanTaskBody = cleanTaskBody
+      .replace(/[,;]?\s*(?:tolong\s+)?(?:ingetin|ingatkan|remind)(?:\s+(?:aku|saya|gw|gue))?\s*(?:dan|&|,|\s)*$/i, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
 
-      let body = clean
+    const relDate = resolveRelativeIndonesianDate(cleanTaskBody, now);
+    if (relDate) {
+      const jamRes = extractFlexibleJamFromText(cleanTaskBody, { now, hasDateHint: true });
+      const jam = jamRes ? jamRes.jam : '23:59';
+
+      let body = cleanTaskBody
         .replace(/^(?:tolong\s+)?(?:(?:catat|tambah(?:kan)?|simpan|ada)\s+)?tugas\b/i, '')
         .replace(relDate.matchedText, ' ');
-      if (jamMatch) body = body.replace(jamMatch[0], ' ');
-      body = body.replace(/\b(?:deadline|dl|tenggat|maksimal|max|sampai|pada|untuk)\b/gi, ' ');
+      if (jamRes) body = body.replace(jamRes.matched, ' ');
+      body = body
+        .replace(/\b(?:deadline|dl|tenggat|maksimal|max|sampai|pada|untuk|ingetin|ingatkan)\b/gi, ' ')
+        .replace(/\b(?:dan|&)\s*$/i, ' ');
 
       let matkul = '';
       const matkulMatch = body.match(/\b(?:matkul|mata\s+kuliah)\s+([a-zA-Z0-9_-]+)/i);
@@ -2425,6 +2445,7 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
             matkul,
             tanggal: relDate.dateStr,
             jam,
+            ...(preOffsets.length ? { pengingat_sebelum: preOffsets.map((o) => o.label) } : {}),
             kata_kunci: cleanJudul,
             isi_catatan: cleanJudul,
           },
@@ -2437,7 +2458,10 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
   // NEVER hijack outbound alarms (addressed to pacar/contact/other phone) or long complex multi-clause sentences (let Groq/Gemini AI handle those!).
   const savedContactNames = (() => {
     try {
-      return contactRepo.list().map((c) => c.nama).filter(Boolean);
+      return contactRepo
+        .list()
+        .map((c) => String(c.nama || '').trim())
+        .filter((n) => n && !SELF_RECIPIENT_RE.test(n));
     } catch {
       return [];
     }
@@ -2450,104 +2474,117 @@ export function tryLocalFastIntent({ text = '', hasMedia = false, fileName = nul
   const cleanWithoutSchedUrl = inlineSchedUrlPre
     ? clean.replace(inlineSchedUrlPre.matched, ' ').replace(/\s+/g, ' ').trim()
     : clean;
+  const preRemOffsets = extractPreReminderOffsetsFromText(cleanWithoutSchedUrl);
+  let cleanWithoutPreRem = cleanWithoutSchedUrl;
+  for (const po of preRemOffsets) {
+    if (po.matched) cleanWithoutPreRem = cleanWithoutPreRem.replace(po.matched, ' ');
+  }
+  cleanWithoutPreRem = cleanWithoutPreRem
+    .replace(/(?:[,;]\s*|\s+)(?:tolong\s+)?(?:ingetin|ingatkan|remind)(?:\s+(?:aku|saya|gw|gue|juga|lagi))?\s*(?:pada|di|saat|waktu)?\s*(?:dan|&|,|\s)*$/i, ' ')
+    .replace(/\b(?:dan|&)\s*$/i, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
   const looksLikeOutboundOrComplex =
     mentionsSavedContact ||
     /\b(kirim(?:kan|in)?\s+(?:alarm|pengingat)|(?:ke|untuk|buat|dan|sama)\s+(?:pacar\w*|doi|dia|[+]?0?8\d{7,}|62\d{7,})|kita\s+berdua|kami\s+berdua|dia\s+(?:balas|jawab)|sampai\s+(?:dia\s+)?(?:dibalas|dijawab|balas|jawab)|kontak|nomor\s+lain|orang\s+lain|pesannya)\b/i.test(
       cleanWithoutSchedUrl
     ) ||
-    cleanWithoutSchedUrl.length > 120 ||
+    cleanWithoutSchedUrl.length > 140 ||
     /["“][^"”]+["”]/.test(cleanWithoutSchedUrl);
 
   if (
     !looksLikeOutboundOrComplex &&
     /\b(ingetin|ingatkan|jadwal|presensi|absen|alarm|telpon|telepon|bangunin|kelas|matkul|mata\s+kuliah|kuliah)\b/i.test(cleanWithoutSchedUrl) &&
-    !/\b(tunda|snooze|(?:menit|mnt|jam)\s+lagi|hapus\w*|delete|buang|hilang\w*|batal\w*|cancel|nonaktif\w*|ubah\w*|diubah|rubah\w*|dirubah|ganti\w*|diganti|edit\w*|diedit|update|revisi|pindah\w*|dipindah\w*|geser\w*|digeser\w*|undur\w*|diundur\w*|mundur\w*|dimundur\w*|maju\w*|dimaju\w*|reschedule)\b/i.test(cleanWithoutSchedUrl)
+    !/\b(tunda|snooze|(?:menit|mnt|jam)\s+lagi|hapus\w*|delete|buang|hilang\w*|batal\w*|cancel|nonaktif\w*|ubah\w*|diubah|rubah\w*|dirubah|ganti\w*|diganti|edit\w*|diedit|update|revisi|pindah\w*|dipindah\w*|geser\w*|digeser\w*|undur\w*|diundur\w*|mundur\w*|dimundur\w*|maju\w*|dimaju\w*|reschedule)\b/i.test(cleanWithoutPreRem)
   ) {
-    const clockMatch = clean.match(
-      /(?:(pagi|siang|sore|malam|malem|subuh|dini\s+hari)\s+(?:ini\s+)?)?\b(?:jam|pukul|pkl)\s*(\d{1,2})(?:[:.](\d{2}))?(?:\s*(pagi|siang|sore|malam|malem|subuh|dini\s+hari))?\b/i
-    );
-    const relDate = resolveRelativeIndonesianDate(clean, now);
-    if (clockMatch) {
-      let hour = Number(clockMatch[2]);
-      const min = clockMatch[3] !== undefined ? Number(clockMatch[3]) : 0;
-      let period = (clockMatch[4] || clockMatch[1] || '').toLowerCase().trim();
-      if (period === 'malem') period = 'malam';
-      if (period === 'subuh') period = 'pagi';
-      const validClock = Number.isInteger(hour) && hour >= 0 && hour <= 23 && Number.isInteger(min) && min >= 0 && min <= 59;
+    const relDate = resolveRelativeIndonesianDate(cleanWithoutPreRem, now);
+    const clockRes = extractFlexibleJamFromText(cleanWithoutPreRem, { now, hasDateHint: Boolean(relDate) });
+    if (clockRes || (relDate && preRemOffsets.length > 0)) {
+      const jam = clockRes ? clockRes.jam : '08:00';
+      const isRutin = /\b(tiap|setiap|rutin)\b/i.test(cleanWithoutPreRem) && Boolean(relDate?.hari);
+      const resolvedDate = relDate
+        ? relDate.dateStr
+        : jam > nowParts.timeStr
+          ? nowParts.dateStr
+          : shiftDateStr(nowParts.dateStr, 1);
 
-      if (validClock) {
-        if (period === 'siang') {
-          if (hour >= 1 && hour <= 5) hour += 12;
-        } else if (period === 'sore') {
-          if (hour >= 1 && hour <= 7) hour += 12;
-        } else if (period === 'malam') {
-          if (hour === 12) hour = 0;
-          else if (hour >= 1 && hour <= 11) hour += 12;
-        } else if (period === 'pagi' || period === 'dini hari') {
-          if (hour === 12) hour = 0;
-        } else if (clockMatch[3] === undefined && hour >= 1 && hour <= 11) {
-          const nowHour = Number(nowParts.timeStr.slice(0, 2));
-          if (!relDate && hour <= nowHour && hour + 12 > nowHour) {
-            hour += 12;
-          }
-        }
+      const scheduleLink = inlineSchedUrlPre ? inlineSchedUrlPre.url : '';
+      let nama = cleanWithoutPreRem
+        .replace(clockRes ? clockRes.matched : '', ' ')
+        .replace(relDate ? relDate.matchedText : '', ' ')
+        .replace(
+          /\b(?:tolong\s+)?(?:(?:pasang|buat(?:kan)?|bikin(?:in)?|set)\s+)?(?:ingetin|ingatkan|tambah(?:kan)?\s+(?:jadwal|alarm)|catat\s+jadwal|jadwal|alarm(?:\s+biasa|\s+keras)?|telpon|telepon|call|bangunin)(?:\s+(?:aku|saya|gw|gue|dong))?\b/gi,
+          ' '
+        )
+        .replace(/\b(?:tiap|setiap|rutin)\b/gi, ' ')
+        .replace(/(?:pakai|pake|dengan)\s+(?:ring|dering(?:\s+keras)?|alarm\s+keras|bunyi\s+keras|telpon|telepon|call)\b/gi, ' ')
+        .replace(/\b(?:tanpa\s+(?:ring|dering|telpon|telepon)|no\s+ring)\b/gi, ' ')
+        .replace(/\b(?:ring|dering(?:\s+keras)?)\b/gi, ' ')
+        .replace(/\b(?:link|url|tautan|google\s+meet|gmeet|meet|zoom)\s*(?::|=)?\b/gi, ' ')
+        .replace(/\b(?:matkul|mata\s+kuliah|nanti|malem|malam|pagi|siang|sore|subuh)\b/gi, ' ')
+        .replace(/[,;]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/^(?:untuk|buat|soal|biar|supaya|agar|dan|&)\s+/i, '')
+        .replace(/\s+(?:dan|&)$/i, '')
+        .trim();
 
-        const jam = `${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
-        const isRutin = /\b(tiap|setiap|rutin)\b/i.test(clean) && Boolean(relDate?.hari);
-        const resolvedDate = relDate
-          ? relDate.dateStr
-          : jam > nowParts.timeStr
-            ? nowParts.dateStr
-            : shiftDateStr(nowParts.dateStr, 1);
+      const ringFlag = inferRingLoud(clean) === true;
+      if (!nama) {
+        nama = /\bbangunin\b/i.test(clean)
+          ? 'Bangun Tidur'
+          : ringFlag
+            ? 'Pengingat Alarm'
+            : relDate
+              ? `Pengingat ${relDate.hari || relDate.dateStr}`
+              : 'Pengingat';
+      }
+      nama = nama.charAt(0).toUpperCase() + nama.slice(1);
 
-        const inlineSchedUrl = extractScheduleUrl(clean);
-        const scheduleLink = inlineSchedUrl ? inlineSchedUrl.url : '';
-        let nama = clean
-          .replace(inlineSchedUrl ? inlineSchedUrl.matched : '', ' ')
-          .replace(clockMatch[0], ' ')
-          .replace(relDate ? relDate.matchedText : '', ' ')
-          .replace(
-            /\b(?:tolong\s+)?(?:(?:pasang|buat(?:kan)?|bikin(?:in)?|set)\s+)?(?:ingetin|ingatkan|tambah(?:kan)?\s+(?:jadwal|alarm)|catat\s+jadwal|jadwal|alarm(?:\s+biasa|\s+keras)?|telpon|telepon|call|bangunin)(?:\s+(?:aku|saya|gw|gue|dong))?\b/gi,
-            ' '
-          )
-          .replace(/\b(?:tiap|setiap|rutin)\b/gi, ' ')
-          .replace(/(?:pakai|pake|dengan)\s+(?:ring|dering(?:\s+keras)?|alarm\s+keras|bunyi\s+keras|telpon|telepon|call)\b/gi, ' ')
-          .replace(/\b(?:tanpa\s+(?:ring|dering|telpon|telepon)|no\s+ring)\b/gi, ' ')
-          .replace(/\b(?:ring|dering(?:\s+keras)?)\b/gi, ' ')
-          .replace(/\b(?:link|url|tautan|google\s+meet|gmeet|meet|zoom)\s*(?::|=)?\b/gi, ' ')
-          .replace(/\b(?:matkul|mata\s+kuliah|nanti|malem|malam|pagi|siang|sore|subuh)\b/gi, ' ')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .replace(/^(?:untuk|buat|soal|biar|supaya|agar)\s+/i, '')
-          .trim();
-
-        const ringFlag = inferRingLoud(clean) === true;
-        if (!nama) {
-          nama = /\bbangunin\b/i.test(clean) ? 'Bangun Tidur' : ringFlag ? 'Pengingat Alarm' : 'Pengingat';
-        }
-        nama = nama.charAt(0).toUpperCase() + nama.slice(1);
-        const isPresensi = inferIsPresensi({ nama, is_rutin: isRutin, rawText: clean });
+      // If user explicitly mentioned "tugas" with pre-reminders and no clock time -> save as TAMBAH_TUGAS + custom pre-reminders!
+      if (!clockRes && /\btugas\b/i.test(cleanWithoutPreRem) && relDate && !isRutin) {
+        const rawTaskTitle = nama.replace(/^Tugas\s+/i, '').trim() || nama;
+        const cleanTaskTitle = rawTaskTitle.charAt(0).toUpperCase() + rawTaskTitle.slice(1);
         return {
-          intent: 'TAMBAH_JADWAL',
-          reply_message: isPresensi
+          intent: 'TAMBAH_TUGAS',
+          reply_message: 'Siap, tugas beserta pengingat mundurnya langsung dicatat!',
+          payload: {
+            judul: cleanTaskTitle,
+            matkul: '',
+            tanggal: relDate.dateStr,
+            jam: '23:59',
+            ...(preRemOffsets.length ? { pengingat_sebelum: preRemOffsets.map((o) => o.label) } : {}),
+            kata_kunci: cleanTaskTitle,
+            isi_catatan: cleanTaskTitle,
+          },
+        };
+      }
+
+      const isPresensi = inferIsPresensi({ nama, is_rutin: isRutin, rawText: clean });
+      return {
+        intent: 'TAMBAH_JADWAL',
+        reply_message: preRemOffsets.length
+          ? 'Siap, jadwal beserta pengingat mundurnya langsung dipasang!'
+          : isPresensi
             ? 'Siap, pengingat presensi langsung disimpan!'
             : ringFlag
               ? 'Siap, alarm dengan dering keras langsung dipasang!'
               : 'Siap, alarm biasa langsung dipasang!',
-          payload: {
-            judul: nama,
-            hari: relDate?.hari || null,
-            tanggal: isRutin ? null : resolvedDate,
-            jam,
-            is_rutin: isRutin,
-            is_presensi: isPresensi,
-            ring_loud: ringFlag,
-            ...(scheduleLink ? { link: scheduleLink } : {}),
-            kata_kunci: nama,
-            isi_catatan: nama,
-          },
-        };
-      }
+        payload: {
+          judul: nama,
+          hari: relDate?.hari || null,
+          tanggal: isRutin ? null : resolvedDate,
+          jam,
+          is_rutin: isRutin,
+          is_presensi: isPresensi,
+          ring_loud: ringFlag,
+          ...(scheduleLink ? { link: scheduleLink } : {}),
+          ...(preRemOffsets.length ? { pengingat_sebelum: preRemOffsets.map((o) => o.label) } : {}),
+          kata_kunci: nama,
+          isi_catatan: nama,
+        },
+      };
     }
   }
 
@@ -2900,6 +2937,11 @@ const RESPONSE_SCHEMA = {
         link: { type: Type.STRING, description: 'URL link kelas / Zoom / Google Meet / Teams opsional untuk TAMBAH_JADWAL.' },
         link_baru: { type: Type.STRING, description: 'URL link kelas / Zoom / Google Meet baru untuk dipasang/diubah pada jadwal (UBAH_JADWAL).' },
         hapus_link: { type: Type.BOOLEAN, description: 'true jika pengguna meminta menghapus link kelas pada jadwal (UBAH_JADWAL).' },
+        pengingat_sebelum: {
+          type: Type.ARRAY,
+          description: 'Daftar offset pengingat mundur kustom sebelum jadwal/tugas (contoh: ["H-3 hari", "H-24 jam", "H-2 jam"]).',
+          items: { type: Type.STRING },
+        },
         tipe_keuangan: {
           type: Type.STRING,
           enum: ['PEMASUKAN', 'PENGELUARAN'],
@@ -3039,59 +3081,24 @@ export function isGeminiConfigured() {
   return Boolean(getClient() || getGroqApiKey());
 }
 
-const GROQ_JSON_SCHEMA_HINT = `
-FORMAT OUTPUT JSON WAJIB (hanya keluarkan 1 objek JSON valid tanpa teks tambahan):
-{
-  "intent": salah satu dari [${INTENTS.map((i) => `"${i}"`).join(', ')}],
-  "reply_message": "Balasan singkat & natural bahasa Indonesia",
-  "payload": {
-    "judul": "string (nama jadwal/tugas/catatan kuliah/wishlist/momen)",
-    "matkul": "string (nama matkul jika relevan)",
-    "kategori": "string (mata kuliah atau 'Ide Proyek'/'Umum' khusus SIMPAN_CATATAN/CARI_CATATAN)",
-    "ringkasan": "string (poin-poin terstruktur format '- Poin 1\\n- Poin 2' khusus SIMPAN_CATATAN)",
-    "budget": integer_rupiah_opsional_khusus_REKOMENDASI_PACAR,
-    "hari": "Senin|Selasa|Rabu|Kamis|Jumat|Sabtu|Minggu (jika relevan)",
-    "tanggal": "YYYY-MM-DD (jika relevan)",
-    "tanggal_mulai": "YYYY-MM-DD (untuk rentang query)",
-    "tanggal_akhir": "YYYY-MM-DD (untuk rentang query)",
-    "jam": "HH:MM format 24 jam (jika relevan)",
-    "is_rutin": true/false,
-    "is_presensi": true/false (true HANYA untuk jadwal presensi/absen/kuliah/kelas/praktikum/KRS; false untuk alarm biasa/pengingat kegiatan umum),
-    "ring_loud": true/false (true jika pengguna meminta ring/dering keras/telpon/call/alarm keras/bangunin; false jika tidak),
-    "target_kontak": "string (nama kontak alias atau nomor WA tujuan khusus KIRIM_ALARM_ORANG/STOP_ALARM_ORANG/HAPUS_ALARM/SIMPAN_KONTAK/CARI_KONTAK/HAPUS_KONTAK)",
-    "nama_lengkap": "string (nama lengkap khusus SIMPAN_KONTAK)",
-    "nik": "string (NIK khusus SIMPAN_KONTAK)",
-    "tanggal_lahir": "YYYY-MM-DD (tanggal lahir khusus SIMPAN_KONTAK)",
-    "umur": integer_opsional_khusus_SIMPAN_KONTAK,
-    "alamat": "string (alamat khusus SIMPAN_KONTAK)",
-    "relasi": "string (relasi/hubungan khusus SIMPAN_KONTAK)",
-    "nomor_wa": "string (nomor WA opsional khusus SIMPAN_KONTAK)",
-    "scope_alarm": "ALL|JADWAL|REMINDER|OUTBOUND (khusus HAPUS_ALARM)",
-    "hapus_semua": true/false (khusus HAPUS_ALARM, true hanya jika pengguna eksplisit bilang 'semua')",
-    "also_notify_owner": true/false (true jika mengingatkan DIRI SENDIRI SEKALIGUS kontak/pacar, misal "ingetin aku dan pacarku"),
-    "mode_jadwal": "SEKARANG|SEKALI|HARIAN|MINGGUAN (khusus KIRIM_ALARM_ORANG)",
-    "ulang_sampai_ok": true/false (khusus KIRIM_ALARM_ORANG),
-    "interval_menit": integer_menit_default_10,
-    "max_repeats": integer_max_default_20,
-    "prompt_gambar": "string (deskripsi visual untuk GENERATE_GAMBAR)",
-    "menit_tunda": integer,
-    "isi_catatan": "string (ringkasan memori / detail wishlist / isi link/teks bersih untuk vault)",
-    "kata_kunci": "string (judul singkat Title Case 2-4 kata untuk vault / keyword pencarian / target transaksi keuangan seperti 'terakhir')",
-    "nama_baru": "string (khusus UBAH_VAULT/UBAH_JADWAL/UBAH_KEUANGAN)",
-    "link": "string (URL Zoom/Google Meet/Teams opsional untuk TAMBAH_JADWAL)",
-    "link_baru": "string (URL Zoom/Google Meet/Teams baru untuk UBAH_JADWAL)",
-    "hapus_link": true/false (khusus UBAH_JADWAL jika menghapus link kelas),
-    "tipe_keuangan": "PEMASUKAN|PENGELUARAN (khusus UBAH_KEUANGAN/HAPUS_KEUANGAN)",
-    "nominal": integer_rupiah_opsional_khusus_UBAH_KEUANGAN,
-    "tipe_item": "WISHLIST|MOMEN|LINK|FILE",
-    "ulang": "TAHUNAN|BULANAN|SEKALI",
-    "expenses": [{ "item": "string", "nominal": integer_rupiah, "kategori": "Makan & Minum|Transportasi|Akademik|Hiburan|Uang Saku|Gaji & Freelance|Beasiswa|Hadiah & Bonus|Lainnya" }],
-    "schedules": [{ "judul": "string", "hari": "string", "tanggal": "YYYY-MM-DD", "jam": "HH:MM", "is_rutin": true/false, "is_presensi": true/false, "ring_loud": true/false, "link": "string_url_opsional" }],
-    "tasks": [{ "judul": "string", "matkul": "string", "tanggal": "YYYY-MM-DD", "jam": "HH:MM" }],
-    "contacts": [{ "target_kontak": "string", "nama_lengkap": "string", "nik": "string", "tanggal_lahir": "YYYY-MM-DD", "umur": integer_opsional, "alamat": "string", "nomor_wa": "string", "relasi": "string", "isi_catatan": "string" }]
-  }
-}
-Sertakan hanya field payload yang relevan (selalu isi kata_kunci & isi_catatan untuk SIMPAN_VAULT; selalu isi judul, kategori & ringkasan bullet points untuk SIMPAN_CATATAN).`;
+const GROQ_JSON_SCHEMA_HINT = `JSON WAJIB (1 objek valid tanpa teks lain):
+{"intent":"<${INTENTS.join('|')}>","reply_message":"balasan singkat ID","payload":{
+  "judul":"","matkul":"","kategori":"","ringkasan":"","budget":0,
+  "hari":"Senin-Minggu","tanggal":"YYYY-MM-DD","tanggal_mulai":"","tanggal_akhir":"","jam":"HH:MM",
+  "is_rutin":false,"is_presensi":false,"ring_loud":false,"link":"","link_baru":"","hapus_link":false,
+  "pengingat_sebelum":["H-3 hari","H-24 jam"],
+  "target_kontak":"","nama_lengkap":"","nik":"","tanggal_lahir":"","umur":0,"alamat":"","relasi":"","nomor_wa":"",
+  "scope_alarm":"ALL|JADWAL|REMINDER|OUTBOUND","hapus_semua":false,"also_notify_owner":false,
+  "mode_jadwal":"SEKARANG|SEKALI|HARIAN|MINGGUAN","ulang_sampai_ok":false,"interval_menit":10,"max_repeats":20,
+  "jam_baru":"","hari_baru":"","tanggal_baru":"","geser_menit":0,
+  "prompt_gambar":"","menit_tunda":0,"isi_catatan":"","kata_kunci":"","nama_baru":"",
+  "tipe_keuangan":"PEMASUKAN|PENGELUARAN","nominal":0,"tipe_item":"WISHLIST|MOMEN|LINK|FILE","ulang":"TAHUNAN|BULANAN|SEKALI",
+  "expenses":[{"item":"","nominal":0,"kategori":"Makan & Minum|Transportasi|Akademik|Hiburan|Uang Saku|Gaji & Freelance|Beasiswa|Hadiah & Bonus|Lainnya"}],
+  "schedules":[{"judul":"","hari":"","tanggal":"","jam":"HH:MM","is_rutin":false,"is_presensi":false,"ring_loud":false,"link":""}],
+  "tasks":[{"judul":"","matkul":"","tanggal":"YYYY-MM-DD","jam":"HH:MM"}],
+  "contacts":[{"target_kontak":"","nama_lengkap":"","nik":"","tanggal_lahir":"","umur":0,"alamat":"","nomor_wa":"","relasi":"","isi_catatan":""}]
+}}
+Hanya sertakan field relevan.`;
 
 function parseJsonIntentResult(rawText, providerLabel = 'AI') {
   const trimmed = String(rawText || '').trim();
@@ -3260,7 +3267,8 @@ async function callGroqChat({
       lastErr = err;
       const status = Number(err?.status || err?.statusCode);
       if (status !== 401 && status !== 403) {
-        modelCooldownUntil.set(cooldownKey, Date.now() + getCooldownDuration(err, 'groq'));
+        const cdMs = getCooldownDuration(err, 'groq');
+        if (cdMs > 0) modelCooldownUntil.set(cooldownKey, Date.now() + cdMs);
       }
       if (status === 401 || status === 403) {
         break; // invalid key, don't waste retries
@@ -3414,6 +3422,7 @@ async function analyzeWithGemini({
   }
   parts.push({ text: promptText });
 
+  const hasMediaPart = Boolean(mediaBuffer && mimeType && isGeminiSupportedMime(mimeType));
   const contents = formatGeminiHistoryContents(chatHistory, parts);
   const response = await generateWithFallback(
     client,
@@ -3427,141 +3436,66 @@ async function analyzeWithGemini({
         temperature: 0.2,
       },
     }),
-    { isFallback }
+    { isFallback, preferFastText: !hasMediaPart }
   );
 
   return parseJsonIntentResult(response.text, 'Gemini');
 }
 
 function buildSystemInstruction(nowParts, lastReminder) {
+  const isOwner = getCurrentUserId() === 1;
   const reminderCtx = lastReminder
-    ? `Pengingat terakhir yang dikirim bot: "${lastReminder.activityName || lastReminder.title}" pada ${lastReminder.timestamp || '-'}.`
-    : 'Belum ada pengingat terakhir yang tersimpan.';
-  let savedContactsLine = 'Belum ada kontak tujuan tersimpan.';
-  try {
-    const names = contactRepo.list().map((c) => c.nama).filter(Boolean);
-    if (names.length) savedContactsLine = names.join(', ');
-  } catch {
-    // ignore
+    ? `Pengingat terakhir: "${lastReminder.activityName || lastReminder.title}" (${lastReminder.timestamp || '-'}).`
+    : 'Belum ada pengingat terakhir.';
+  let savedContactsLine = '-';
+  if (isOwner) {
+    try {
+      const names = contactRepo
+        .list()
+        .map((c) => String(c.nama || '').trim())
+        .filter((n) => n && !SELF_RECIPIENT_RE.test(n));
+      if (names.length) savedContactsLine = names.slice(0, 25).join(', ');
+    } catch {
+      // ignore
+    }
   }
 
-  return `Kamu adalah asisten pribadi cerdas berbahasa Indonesia yang terhubung dengan WhatsApp pengguna.
-Tugasmu adalah mengklasifikasikan intent pesan pengguna (dari teks, voice note, gambar/screenshot, atau PDF) dan mengekstrak data terstruktur dalam format JSON sesuai skema.
+  const ownerRules = isOwner
+    ? `
+- SIMPAN_MEMORI: HANYA cerita/kejadian nyata tentang pacar (+foto) -> isi_catatan, tanggal (default ${nowParts.dateStr}), hari. Permintaan "cek/aktivitas pacar" WAJIB CARI_MEMORI!
+- CARI_MEMORI: cek/cari aktivitas pacar -> kata_kunci (kosongkan jika minta umum), tanggal / tanggal_mulai & tanggal_akhir.
+- TAMBAH_WISHLIST_MOMEN: barang wishlist (tipe_item="WISHLIST") atau tanggal spesial/ultah/anniv (tipe_item="MOMEN", tanggal YYYY-MM-DD, ulang=TAHUNAN|BULANAN|SEKALI), judul, isi_catatan.
+- CEK_WISHLIST_MOMEN: cek wishlist/momen -> tipe_item opsional.
+- REKOMENDASI_PACAR: saran kado/date -> kata_kunci, budget (integer). IDE_PACAR: "rekap memori bulan ini" -> kata_kunci="REKAP".
+- SIMPAN_KONTAK: biodata/foto profil/KK/KTP -> target_kontak, nama_lengkap, nik (digit murni!), tanggal_lahir (YYYY-MM-DD), umur, alamat (gabung jalan+RT/RW+Kel+Kec+Kota+Prov), nomor_wa, relasi, isi_catatan. BERSIHKAN pemisah OCR/form (":", ".:", titik-titik). Jika >1 orang WAJIB isi payload.contacts[] & cocokkan NIK (DDMMYY +40 utk perempuan) dengan tanggal lahir!
+- CARI_KONTAK / HAPUS_KONTAK: cari/hapus kontak -> kata_kunci ("SEMUA" jika semua) / target_kontak.`
+    : '';
 
-KONTEKS WAKTU SAAT INI (WIB / Asia/Jakarta):
-- Waktu Lengkap: ${nowParts.display}
-- Hari ini: ${nowParts.hari}
-- Tanggal ISO (YYYY-MM-DD): ${nowParts.dateStr}
-- Jam saat ini (HH:MM): ${nowParts.timeStr}
-- ${reminderCtx}
-- Daftar nama kontak tujuan alarm (untuk KIRIM_ALARM_ORANG): ${savedContactsLine}
+  return `Asisten pribadi WhatsApp bahasa Indonesia. Klasifikasikan intent & ekstrak JSON valid.
+WIB: ${nowParts.display} | Hari: ${nowParts.hari} | Tgl: ${nowParts.dateStr} | Jam: ${nowParts.timeStr}
+${reminderCtx}${isOwner ? `\nKontak tujuan alarm: ${savedContactsLine}` : ''}
 
-ATURAN KLASIFIKASI INTENT:
-1. TAMBAH_JADWAL: KHUSUS untuk jadwal kuliah/presensi atau alarm milik PENGGUNA SENDIRI ("aku"/"saya") — rutin mingguan ("tiap Selasa jam 07.50") atau sekali jalan ("besok jam 14.00 mulai percobaan Unet", "nanti jam 19.30 rapat", "pasang alarm jam 05.30"), atau mengirim screenshot KRS/jadwal kuliah.
-   - PENTING: JANGAN PERNAH pakai TAMBAH_JADWAL jika pengguna meminta mengirim/membuat alarm UNTUK ORANG LAIN (seperti pacar/pacarku/doi/dia/nama kontak tersimpan/nomor HP lain, atau ada kalimat "kirim alarm ke...", "sampai dia jawab/balas...") — itu WAJIB masuk intent KIRIM_ALARM_ORANG!
-   - Jika rutin mingguan: is_rutin = true, isi hari (Senin-Minggu) & jam (HH:MM).
-   - Jika sekali jalan: is_rutin = false, isi tanggal (YYYY-MM-DD) & jam (HH:MM).
-   - WAJIB BEDAKAN ALARM PRESENSI vs ALARM BIASA lewat field payload.is_presensi:
-     * Set is_presensi = true HANYA untuk jadwal PRESENSI / ABSEN / KULIAH / MATA KULIAH / KELAS / PRAKTIKUM / screenshot KRS (ini akan berulang tiap 20 menit sampai pengguna balas "ok").
-     * Set is_presensi = false untuk ALARM BIASA / PENGINGAT KEGIATAN BIASA (contoh: "mulai percobaan Unet/DeepLab", "alarm bangun pagi", "rapat organisasi", "bimbingan skripsi", "minum obat", "olahraga", "bayar kos", "nonton"). Alarm biasa hanya berbunyi 1 kali tanpa pengulangan "ok"!
-   - MODE DERING KERAS (payload.ring_loud):
-     * Set ring_loud = true jika pengguna meminta dering keras / seperti ditelepon ("pakai ring", "ring", "dering keras", "telpon aku", "telepon", "call", "alarm keras", "bangunin").
-     * Set ring_loud = false jika tidak disebut atau pengguna bilang "tanpa ring".
-     * Konversi jam santai Indonesia: "jam 2 siang" -> "14:00", "jam 2 pagi/malam" -> "02:00", "jam 7 malam" -> "19:00".
-   - Jika pengguna menyertakan URL kelas/meeting (Zoom/Google Meet/Teams/LMS), simpan URL tersebut ke payload.link (dan di tiap item payload.schedules jika banyak jadwal).
-   - Jika gambar/teks memuat banyak jadwal sekaligus (misal KRS), isi array payload.schedules (dan sertakan is_presensi di tiap item)!
-1B. CEK_JADWAL: Pengguna ingin melihat daftar jadwal kuliah/presensi/kegiatan ("cek jadwal", "jadwal hari ini apa?", "jadwal besok", "jadwal hari Selasa").
-   - Jika spesifik hari/tanggal, isi payload.hari atau payload.tanggal; jika umum ("cek jadwal"), kosongkan keduanya.
-1C. HAPUS_ALARM: Pengguna ingin MENGHAPUS atau MEMBATALKAN jadwal/alarm pribadi, pengingat cepat, atau jadwal alarm ke nomor lain secara permanen ("hapus alarm bangun pagi", "hapus jadwal presensi selasa", "batalkan alarm jam 07:50", "hapus pengingat angkat jemuran", "hapus alarm ke pacar jam 06:00", "hapus semua jadwal").
-   - Isi payload.kata_kunci (nama/pesan alarm atau "#id" atau "terakhir"), payload.jam (HH:MM jika disebut), payload.hari (Senin-Minggu jika disebut), payload.tanggal (YYYY-MM-DD jika disebut), payload.target_kontak (jika menghapus alarm ke orang/nomor lain), payload.scope_alarm ("JADWAL", "REMINDER", "OUTBOUND", atau "ALL"), dan payload.hapus_semua = true HANYA jika pengguna eksplisit menulis "semua".
-   - Bedakan dari STOP_ALARM_ORANG: jika pengguna bilang "hapus/batalkan alarm ke pacar", gunakan HAPUS_ALARM (menghapus jadwal permanen); jika hanya bilang "stop/hentikan alarm ke pacar" untuk menghentikan dering berulang yang sedang aktif sekarang, gunakan STOP_ALARM_ORANG.
-1D. UBAH_JADWAL: Pengguna ingin MENGUBAH, MENGGESER, MEMINDAHKAN, MENGEDIT, atau MEMASANG/MENGHAPUS LINK ZOOM/MEET pada jadwal/alarm yang sudah ada ("ubah jadwal presensi selasa jadi jam 08:30", "tiap matkul MPTI kirim link https://meet.google.com/... ke aku", "pasang link zoom https://zoom.us/j/... untuk kelas Kriptografi", "hapus link jadwal MPTI", "pindahin jadwal bimbingan ke besok jam 14:00", "geser jadwal rapat mundur 30 menit", "ganti nama jadwal #2 jadi Kuliah AI", "ubah alarm ke pacar jam 6 pagi jadi jam 06:30", "ubah alarm bangun pagi pakai ring").
-   - Identifikasi target lama lewat payload.kata_kunci (nama/singkatan matkul/pesan lama atau "#id" atau "terakhir"), payload.jam (jam lama jika disebut), payload.hari (hari lama jika disebut), payload.tanggal (tanggal lama jika disebut), payload.target_kontak (jika mengubah alarm ke orang/nomor lain), dan payload.scope_alarm ("JADWAL", "REMINDER", "OUTBOUND", atau "ALL").
-   - Isi HANYA field perubahan baru yang diminta: payload.jam_baru (HH:MM), payload.hari_baru (Senin-Minggu atau "Setiap Hari"), payload.tanggal_baru (YYYY-MM-DD), payload.nama_baru (nama/pesan baru jika diganti), payload.link_baru (URL Zoom/Google Meet/Teams baru untuk jadwal), payload.hapus_link (true jika menghapus link jadwal), payload.geser_menit (+N untuk mundur, -N untuk maju), payload.is_rutin (boolean jika berubah rutin/sekali), payload.ring_loud (boolean jika mengubah mode dering keras), payload.is_presensi / payload.ulang_sampai_ok / payload.interval_menit jika diubah.
-   - Bedakan dari TAMBAH_JADWAL & KIRIM_ALARM_ORANG: jika pengguna memasang/mengirim link Zoom/Meet "ke aku" untuk matkul/jadwal yang sudah ada, SELALU gunakan UBAH_JADWAL (JANGAN pakai KIRIM_ALARM_ORANG dengan target_kontak "aku"!).
-2. SNOOZE_JADWAL: Pengguna membalas pengingat untuk menunda/mengingatkan lagi ("ingetin lagi 10 menit lagi", "tunda 15 menit", "snooze 5 menit").
-   - Isi menit_tunda (integer, default 10 jika tidak disebut) dan judul dari pengingat terakhir bila relevan.
-3. TAMBAH_TUGAS: Pengguna mencatat tugas kuliah/deadline dari teks, copy-paste pengumuman grup, screenshot, voice note, atau PDF.
-   - Isi judul, matkul, tanggal (YYYY-MM-DD), jam (HH:MM, default "23:59" jika tidak disebut).
-   - Jika ada lebih dari satu tugas, isi array payload.tasks.
-4. SELESAI_TUGAS: Pengguna mengabarkan tugas sudah selesai/kelar ("Tugas Kriptografi udah kelar", "selesaiin tugas basis data").
-   - Isi judul / matkul / kata_kunci agar backend dapat mencocokkan tugas aktif.
-5. CEK_TUGAS: Pengguna bertanya daftar tugas / deadline yang masih aktif ("Ada tugas apa aja?", "deadline minggu ini apa?").
-6. SIMPAN_MEMORI: HANYA jika pengguna MENCERITAKAN kejadian/aktivitas/keseharian nyata tentang pacar (ada cerita/peristiwa spesifik, misal "tadi dia makan mie ayam", "dia lagi sakit perut"), forward chat pacar, atau mengirim foto kenangan pacar untuk dicatat.
-   - Rangkum poin-poin penting ke payload.isi_catatan, sertakan tanggal (YYYY-MM-DD, default hari ini ${nowParts.dateStr}) dan hari.
-   - PENTING: JANGAN gunakan SIMPAN_MEMORI untuk permintaan singkat seperti "cek pacar", "aktivitas pacar", "cek aktivitas pacar", "catatan pacar" — itu adalah CARI_MEMORI!
-7. CARI_MEMORI: Pengguna ingin melihat, mengecek, atau menanyakan catatan/aktivitas/keseharian/cerita pacar — baik secara umum ("cek pacar", "cek aktivitas pacar", "aktivitas pacar", "catatan pacar", "pacar ngapain aja akhir-akhir ini") maupun spesifik tanggal/topik ("Minggu kemarin hari Selasa dia ngelakuin apa?", "3 hari lalu dia cerita apa?", "Kapan terakhir kali dia beli matcha?").
-   - Jika pengguna meminta daftar umum/terbaru tanpa topik spesifik, KOSONGKAN payload.kata_kunci (JANGAN isi "pacar" atau "aktivitas pacar").
-   - Hitung tanggal absolut (YYYY-MM-DD) secara akurat dari ${nowParts.dateStr} (${nowParts.hari}):
-     - Jika menunjuk satu hari spesifik, isi payload.tanggal.
-     - Jika menunjuk rentang (misal "minggu lalu", "bulan ini"), isi payload.tanggal_mulai dan payload.tanggal_akhir.
-     - Jika mencari topik/kata spesifik ("matcha", "sakit", "kafe"), isi payload.kata_kunci.
-8. TAMBAH_WISHLIST_MOMEN: Pengguna menyimpan keinginan/wishlist pacar ("Masukin wishlist dia: tas selempang warna krem", atau dari screenshot barang) ATAU menyimpan tanggal penting/spesial/tanggal lahir ("pacarku lahir 12 desember 2003", "Ulang tahun dia 14 Mei", "Anniversary kita 17 Agustus 2024", "Ingetin tanggal jadian 24 tiap bulan").
-   - Set tipe_item = "WISHLIST" untuk barang/keinginan, atau "MOMEN" untuk tanggal spesial (isi tanggal YYYY-MM-DD).
-   - Untuk MOMEN: set payload.ulang = "BULANAN" jika disebut tiap bulan/bulanan/mensiversary, "SEKALI" jika sekali saja, atau "TAHUNAN" secara default.
-   - Isi judul dan isi_catatan (jika ada detail tambahan).
-9. CEK_WISHLIST_MOMEN: HANYA jika pengguna secara eksplisit menanyakan WISHLIST (barang keinginan/kado) atau MOMEN SPESIAL / TANGGAL PENTING (ultah, anniversary, jadian). JANGAN gunakan intent ini untuk "cek pacar" atau "cek aktivitas pacar" (itu masuk CARI_MEMORI!).
-   - Isi tipe_item ("WISHLIST" atau "MOMEN") hanya jika spesifik menanyakan salah satunya.
-10. SIMPAN_VAULT: Pengguna ingin menyimpan link (presensi, Zoom, Google Drive), catatan teks/judul dalam tanda petik ("simpan ini \"great of the fireflies\"", "simpan judul anime ini \"great of the fireflies\""), atau file/foto/dokumen (PDF/DOCX/ZIP/screenshot).
-    - INISIATIF JUDUL (WAJIB): Selalu buat payload.kata_kunci yang singkat, rapi, dan deskriptif (Title Case, 2-4 kata). Jika pengguna tidak menyebutkan judul (misal hanya menulis "simpan ini" + foto, atau "simpan ini \"great of the fireflies\""), BERINISIATIFLAH membuat judul terbaik berdasarkan isi gambar atau teksnya (contoh: "Judul Anime", "Bukti Pengumpulan Paper", "Kode Kelas Zoom"). JANGAN biarkan payload.kata_kunci kosong dan JANGAN masukkan kata perintah ("simpan", "ini") ke dalam judul!
-    - KONTEN BERSIH (payload.isi_catatan): Untuk link/teks, simpan HANYA isi intinya saja! Jika ada tanda petik ("..."), ekstrak HANYA teks di dalam tanda petik tersebut tanpa tanda petik dan tanpa kalimat perintahnya (contoh: dari 'simpan judul anime ini "great of the fireflies"' -> kata_kunci: "Judul Anime", isi_catatan: "great of the fireflies").
-    - Jika ada lampiran file/gambar/dokumen: tipe_item = "FILE".
-    - Jika berupa URL/teks tanpa lampiran file: tipe_item = "LINK".
-11. CARI_VAULT: Pengguna meminta kembali link atau file yang pernah disimpan ("Minta link presensi kripto", "kirim file modul jaringan", "lihat semua isi vault").
-    - Isi payload.kata_kunci dengan kata kunci yang dicari (atau "SEMUA" jika pengguna meminta melihat daftar seluruh isi vault).
-11B. UBAH_VAULT: Pengguna ingin mengganti/mengubah nama atau kata kunci item di Quick Vault ("ubah nama di vault ini menjadi deca", "ganti nama kripto jadi tugas kripto").
-    - Isi payload.kata_kunci dengan nama lama (atau "terakhir" jika menunjuk item terbaru) dan payload.nama_baru dengan nama barunya.
-12. CATAT_PENGELUARAN: Pengguna mencatat pengeluaran ("Makan siang 18rb, bensin 25rb, kopi 20k", "-50k", "-20rb kopi") atau mengirim foto struk belanja.
-    - Tanda minus "-" di depan nominal ("-50k", "-20k kopi", "-18.000 makan") adalah CATAT_PENGELUARAN.
-    - PENTING: JANGAN PERNAH pakai CATAT_PENGELUARAN untuk pesan bertanda plus "+" ("+50k", "+100rb", "+50.000") — itu WAJIB masuk CATAT_PEMASUKAN!
-    - Ekstrak semua item ke payload.expenses: [{ item, nominal (integer Rupiah), kategori }].
-    - Konversi singkatan: 18rb/18k -> 18000, 50.000 -> 50000, 1.5jt -> 1500000.
-    - Kategori wajib salah satu dari: "Makan & Minum", "Transportasi", "Akademik", "Hiburan", "Lainnya".
-    - Isi payload.tanggal jika tanggal transaksi disebutkan/tertera di struk, selain itu gunakan ${nowParts.dateStr}.
-12B. CATAT_PEMASUKAN: Pengguna mencatat pemasukan/uang masuk ("+50k", "+50rb uang saku", "+1.5jt", "Dapat uang saku 500rb", "Baru gajian freelance 1.5jt", "Transferan ortu masuk 1jt", "Dapat cashback 25rb").
-    - Tanda plus "+" di depan nominal ("+50k", "+50.000", "+100rb bonus") WAJIB masuk CATAT_PEMASUKAN (jika tanpa keterangan item, gunakan item "Uang Masuk" dan kategori "Lainnya").
-    - Ekstrak semua item ke payload.expenses: [{ item, nominal (integer Rupiah), kategori }].
-    - Kategori wajib salah satu dari: "Uang Saku", "Gaji & Freelance", "Beasiswa", "Hadiah & Bonus", "Lainnya".
-    - Isi payload.tanggal (default ${nowParts.dateStr}).
-13. REKAP_PENGELUARAN: Pengguna meminta rekap keuangan, saldo, pemasukan, atau pengeluaran ("Pengeluaran hari ini berapa?", "rekap keuangan bulan ini", "saldo bulan ini berapa?", "rekap jajan minggu ini").
-    - PENTING: JANGAN PERNAH pakai REKAP_PENGELUARAN untuk pertanyaan protes/klarifikasi mengapa sesuatu dicatat sebagai pengeluaran/pemasukan (misal "ko pengeluaran?", "kok jadi pengeluaran?", "kenapa dicatat pengeluaran?", "loh kok bukan pemasukan?") — itu WAJIB OBROLAN_BIASA!
-    - Hitung payload.tanggal_mulai dan payload.tanggal_akhir (YYYY-MM-DD) secara tepat berdasarkan ${nowParts.dateStr}.
-13B. UBAH_KEUANGAN: Pengguna ingin MENGOREKSI/MENGUBAH transaksi keuangan yang sudah tercatat ("harusnya pemasukan", "itu pemasukan", "bukan pengeluaran tapi pemasukan", "ubah transaksi terakhir jadi pemasukan", "ubah pengeluaran kopi jadi 25k", "ganti nama transaksi terakhir jadi uang saku").
-    - Isi payload.kata_kunci (default "terakhir" jika menunjuk transaksi barusan/terakhir, atau nama item/nominal/"#id"), payload.tipe_keuangan ("PEMASUKAN" atau "PENGELUARAN" jika jenis diubah), payload.nominal (integer Rupiah jika nominal diubah), dan payload.nama_baru (jika nama item diubah).
-13C. HAPUS_KEUANGAN: Pengguna ingin MENGHAPUS atau MEMBATALKAN transaksi keuangan yang sudah tercatat ("hapus transaksi terakhir", "batalkan pengeluaran barusan", "undo transaksi", "hapus pengeluaran 50k").
-    - Isi payload.kata_kunci (default "terakhir", atau nama item/nominal/"#id") dan opsional payload.tipe_keuangan ("PENGELUARAN" atau "PEMASUKAN" sebagai filter).
-14. TAMBAH_REMINDER: Pengingat cepat berbasis durasi ("ingetin 30 menit lagi matiin kompor", "ingatkan 2 jam lagi bayar kos pakai ring"). Isi payload.menit_tunda (integer menit), payload.judul (pesan pengingat), dan payload.ring_loud = true jika pengguna menyebut ring/dering/telpon/call/alarm keras.
-14B. KIRIM_ALARM_ORANG: Pengguna menyuruh bot mengirim foto/gambar, pesan langsung, atau alarm/pengingat ke NOMOR WA LAIN atau kontak tersimpan — TERMASUK jika mengingatkan DIRINYA SENDIRI SEKALIGUS ORANG LAIN ("nanti malem jam 8 ingetin aku dan pacarku buat sterilin soflens", "ingetin kita berdua jam 7 pagi minum vitamin", "kirim ke pacarku", "kirim alarm ke pacar mulai jam 6 pagi 'Bangun tidur!' tiap 10 menit sampai jawab ok").
-    - LARANGAN KERAS: JANGAN PERNAH mengisi payload.target_kontak dengan "aku", "saya", "gw", "gue", "diriku", atau "diri sendiri"! Kata-kata tersebut selalu merujuk pada PEMILIK AKUN sendiri (gunakan TAMBAH_JADWAL atau UBAH_JADWAL, bukan KIRIM_ALARM_ORANG).
-    - PENTING: Bot BISA langsung mengirim foto/gambar/pesan/alarm ke kontak lain via WhatsApp! JANGAN PERNAH menolak atau bilang "tidak bisa mengirim file/gambar ke kontak lain". Selalu arahkan ke intent KIRIM_ALARM_ORANG!
-    - Jika pengguna menyebut "aku dan pacarku" / "aku sama <kontak>" / "kita berdua", WAJIB set payload.also_notify_owner = true agar pemilik DAN kontak tujuan sama-sama diingatkan!
-    - Isi payload.target_kontak (nama kontak misal "pacar" atau nomor WA), payload.isi_catatan (isi pesan singkat & bersih untuk penerima, misal "Sterilin soflens"), payload.mode_jadwal ("SEKARANG", "SEKALI", "HARIAN", atau "MINGGUAN"), payload.jam (HH:MM), payload.tanggal (YYYY-MM-DD jika SEKALI), payload.hari (jika MINGGUAN), payload.ulang_sampai_ok (false untuk kirim foto/pesan/pengingat biasa 1x, true untuk alarm sampai dibalas ok), payload.interval_menit (default 10), payload.max_repeats (default 20).
-14C. STOP_ALARM_ORANG: Pengguna menyuruh menghentikan alarm yang sedang berjalan ke nomor lain ("stop alarm ke pacar", "matikan pengingat ke 08123456789"). Isi payload.target_kontak (atau "SEMUA").
-14D. SIMPAN_KONTAK: Pengguna menyimpan atau memperbarui data diri / profil kontak (termasuk foto profil jika melampirkan foto, NIK, nama lengkap, panggilan/alias, tanggal lahir, umur, alamat, nomor WA, relasi, catatan). Contoh: "simpan kontak pacar 08123456789", "simpan data diri Rina Putri, NIK 3201012345670001, lahir 14 Mei 2003, alamat Bandung", "update alamat Budi jadi Jl. Sudirman No 5", atau mengirim foto/teks daftar biodata/Kartu Keluarga (KK)/KTP.
-    - SANITASI NILAI (WAJIB): Jangan PERNAH memasukkan tanda pemisah form/KTP/OCR (seperti ":", ".:", "......:", "-", "=", titik-titik, bullet, atau nomor urut "1.") maupun nama label ("Nama:", "NIK:") ke dalam nilai JSON! Contoh: "Nama Lengkap.: KOMARIAH" -> nama_lengkap: "KOMARIAH"; "NIK : 1673075412340001" atau "Pencarian....: 1673075412340001" -> nik: "1673075412340001" (HANYA angka digit murni tanpa titik dua/spasi!).
-    - ALAMAT LENGKAP (WAJIB): Jika input memiliki rincian alamat terpisah (Alamat, RT, RW, Kelurahan/Desa, Kecamatan, Kab/Kota, Provinsi — termasuk yang memakai titik-titik seperti "Alamat.......:"), WAJIB gabungkan semuanya menjadi satu string rapi di field alamat (contoh: "JL. MERDEKA, RT 2/RW 0, Kel. TANAH PERIUK, Kec. LUBUKLINGGAU, KOTA LUBUKLINGGAU, SUMATERA SELATAN"). JANGAN PERNAH mengosongkan field alamat jika informasi alamat tersedia!
-    - MULTI-ORANG (WAJIB): Jika teks, foto (misal Kartu Keluarga / KK, daftar anggota, tabel biodata), atau PDF memuat LEBIH DARI SATU orang, WAJIB ekstrak SEMUA orang ke array payload.contacts: [{ target_kontak, nama_lengkap, nik, tanggal_lahir (YYYY-MM-DD), umur, alamat, nomor_wa, relasi, isi_catatan }] tanpa ada satu orang pun yang terlewat! Pastikan NIK setiap orang benar-benar cocok dengan baris & tanggal lahir orang tersebut (cek digit 7-12 NIK DDMMYY, +40 untuk perempuan, agar tidak tertukar antar baris!). Jika ada alamat bersama (misal alamat keluarga pada Kartu Keluarga), salin alamat tersebut ke setiap anggota di payload.contacts.
-    - Untuk 1 orang saja: isi payload.target_kontak (nama panggilan/alias), payload.nama_lengkap, payload.nik, payload.tanggal_lahir (YYYY-MM-DD — otomatis masuk Momen Spesial "Ulang Tahun <Nama>"), payload.umur (integer jika tanpa tanggal lahir), payload.alamat, payload.nomor_wa (opsional), payload.relasi, payload.isi_catatan (catatan tambahan), dan payload.kata_kunci.
-14D2. CARI_KONTAK: Pengguna ingin melihat daftar kontak atau mencari data diri kontak (NIK, nama lengkap, tanggal lahir, umur, alamat, nomor WA, foto profil). Contoh: "cek kontak", "daftar kontak", "cek kontak Rina", "NIK nya Budi berapa?", "alamat Rina di mana?", "data diri pacar".
-    - Isi payload.kata_kunci dengan nama/nomor/NIK yang dicari (atau "SEMUA" jika meminta seluruh daftar kontak).
-14D3. HAPUS_KONTAK: Pengguna ingin menghapus profil kontak dari daftar kontak ("hapus kontak Budi", "delete data diri Rina").
-    - Isi payload.kata_kunci dan payload.target_kontak dengan nama/nomor kontak yang ingin dihapus.
-14E. GENERATE_GAMBAR: Pengguna meminta AI membuat/menggambar gambar baru ("buatkan gambar kucing lucu pegang kopi", "generate ilustrasi matahari terbit lalu kirim ke pacarku dengan pesan selamat pagi").
-    - Isi payload.prompt_gambar dengan deskripsi gambar yang diinginkan.
-    - Jika pengguna juga meminta hasilnya langsung dikirim ke orang lain/kontak, isi payload.target_kontak (nama kontak atau nomor WA) dan payload.isi_catatan (pesan/caption untuk penerima).
-15. REKOMENDASI_PACAR: Pengguna meminta rekomendasi tempat kencan/date ("Weekend ini enaknya ngajak dia ke mana?", "Saran tempat nongkrong buat date") atau rekomendasi kado/hadiah buat pacar ("Kasih rekomendasi kado buat dia di bawah 200rb", "Ide hadiah buat ultah pacar").
-    - Isi payload.kata_kunci dengan konteks permintaan user.
-    - Jika disebutkan batas anggaran/budget (misal "di bawah 200rb"), isi payload.budget sebagai integer Rupiah (200000).
-15B. IDE_PACAR: Khusus untuk rangkuman/rekap kenangan bulanan pacar ("rekap memori bulan ini"). Isi payload.kata_kunci = "REKAP".
-16. SIMPAN_CATATAN: Pengguna mengirim Voice Note, foto papan tulis/slide kuliah, atau teks materi/ide untuk dirangkum menjadi Catatan Kuliah atau Ide Proyek (misal "Rangkumin jadi catatan kuliah Kriptografi", "Catat ide proyek aplikasi kasir", atau foto slide/papan tulis dengan caption rangkum/catat).
-    - Isi payload.judul (judul ringkas & jelas), payload.kategori (nama mata kuliah seperti "Kriptografi" atau "Ide Proyek" / "Umum"), dan payload.ringkasan berupa poin-poin terstruktur yang rapi menggunakan format bullet points ("- Poin 1\\n- Poin 2\\n- Poin 3").
-17. CARI_CATATAN: Pengguna ingin mencari atau melihat catatan kuliah/ide yang tersimpan ("Cari catatan kuliah Kriptografi tentang enkripsi", "Lihat catatan kuliah", "Cek catatan ide proyek").
-    - Isi payload.kata_kunci dengan kata kunci pencarian (atau "SEMUA" jika minta daftar semua catatan) dan payload.kategori jika mata kuliah disebut.
-18. HABIT_CHECKIN: Pengguna melaporkan sudah menyelesaikan habit harian ("udah olahraga hari ini", "habit ngoding selesai"). Isi payload.kata_kunci dengan nama habit.
-19. MULAI_FOKUS: Pengguna ingin memulai sesi fokus / Pomodoro ("mulai fokus 25 menit belajar PCD"). Isi payload.menit_tunda (durasi menit, default 25) & payload.judul (topik fokus).
-20. OBROLAN_BIASA: Sapaan, pertanyaan umum, protes/klarifikasi atas kesalahan bot (misal "ko pengeluaran?", "kok salah catat?"), atau obrolan santai yang tidak masuk kategori di atas. Jika pengguna protes salah catat transaksi, minta maaf singkat dan tawarkan koreksi cepat ("harusnya pemasukan", "harusnya pengeluaran", atau "hapus transaksi terakhir").
-
-Selalu berikan JSON yang valid dan akurat.`;
+ATURAN INTENT:
+- TAMBAH_JADWAL: jadwal/alarm MILIK SENDIRI (bukan orang lain!). Rutin mingguan: is_rutin=true, hari & jam (WAJIB HH:MM 24 jam: "jam 7 pagi"->"07:00", "jam 2 siang"->"14:00", "jam 8 malam"->"20:00", "setengah 7"->"06:30"). Sekali jalan: is_rutin=false, tanggal & jam (default "08:00" jika ada tanggal+pengingat mundur tanpa jam). is_presensi=true HANYA utk presensi/absen/kuliah/matkul/kelas/praktikum/KRS (ulang 20m); false utk alarm biasa. ring_loud=true jika sebut ring/dering keras/telpon/call/bangunin. URL Zoom/Meet -> link. Jika minta pengingat mundur ("H-3 hari dan H-24 jam", "2 hari sebelumnya") -> isi pengingat_sebelum:["H-3 hari","H-24 jam"]. Multi-jadwal/KRS -> schedules[].
+- CEK_JADWAL: lihat jadwal -> hari/tanggal opsional.
+- HAPUS_ALARM: hapus permanen jadwal/pengingat/outbound -> kata_kunci ("#id"/"terakhir"), jam, hari, tanggal, target_kontak, scope_alarm (JADWAL|REMINDER|OUTBOUND|ALL), hapus_semua=true HANYA jika eksplisit "semua".
+- UBAH_JADWAL: ubah/geser jadwal atau pasang/hapus link Zoom/Meet pada jadwal ("tiap matkul MPTI kirim link https://... ke aku") -> target lama (kata_kunci/jam/hari/tanggal/target_kontak/scope_alarm) + HANYA perubahan baru (jam_baru HH:MM, hari_baru, tanggal_baru, nama_baru, link_baru, hapus_link, geser_menit +/-N, is_rutin, ring_loud).
+- SNOOZE_JADWAL: tunda pengingat terakhir -> menit_tunda (default 10), judul.
+- TAMBAH_TUGAS: tugas/deadline (teks/foto/PDF/VN) -> judul, matkul, tanggal (YYYY-MM-DD), jam (HH:MM default "23:59"), pengingat_sebelum (opsional misal ["H-3 hari","H-24 jam"]), atau tasks[] jika banyak.
+- SELESAI_TUGAS / CEK_TUGAS: tandai selesai (judul/matkul/kata_kunci) atau lihat daftar tugas.
+- SIMPAN_VAULT: simpan link/teks petik/file -> kata_kunci (WAJIB judul singkat Title Case 2-4 kata, berinisiatif bila user hanya tulis "simpan ini"), isi_catatan (isi bersih tanpa perintah/petik), tipe_item="FILE"|"LINK".
+- CARI_VAULT / UBAH_VAULT: ambil/list ("SEMUA") atau rename (kata_kunci, nama_baru).
+- CATAT_PENGELUARAN: pengeluaran/struk/tanda "-" ("-50k") -> tanggal, expenses:[{item,nominal(int),kategori:"Makan & Minum"|"Transportasi"|"Akademik"|"Hiburan"|"Lainnya"}]. JANGAN pakai untuk tanda "+"!
+- CATAT_PEMASUKAN: pemasukan/tanda "+" ("+50k") -> tanggal, expenses:[{item(default "Uang Masuk"),nominal(int),kategori:"Uang Saku"|"Gaji & Freelance"|"Beasiswa"|"Hadiah & Bonus"|"Lainnya"}]. Konversi: 18rb/18k->18000, 50.000->50000, 1.5jt->1500000.
+- REKAP_PENGELUARAN: rekap/saldo -> tanggal_mulai, tanggal_akhir. Pertanyaan protes ("ko pengeluaran?") WAJIB OBROLAN_BIASA!
+- UBAH_KEUANGAN / HAPUS_KEUANGAN: koreksi ("harusnya pemasukan")/hapus transaksi -> kata_kunci (default "terakhir"), tipe_keuangan, nominal, nama_baru.
+- TAMBAH_REMINDER: pengingat durasi ("30 menit lagi ...") -> menit_tunda, judul, ring_loud.
+- KIRIM_ALARM_ORANG: kirim foto/pesan/alarm ke ORANG LAIN/nomor WA (boleh + diri sendiri: "aku dan pacarku"/"kita berdua" -> also_notify_owner=true). LARANGAN: target_kontak JANGAN PERNAH "aku"/"saya"/"gw"/"gue"/"diriku"! Isi target_kontak, isi_catatan, mode_jadwal (SEKARANG|SEKALI|HARIAN|MINGGUAN), jam (HH:MM), tanggal, hari, ulang_sampai_ok, interval_menit (default 10), max_repeats (default 20).
+- STOP_ALARM_ORANG: hentikan dering outbound aktif -> target_kontak/"SEMUA".
+- GENERATE_GAMBAR: buat gambar AI -> prompt_gambar (+ target_kontak & isi_catatan jika langsung kirim).
+- SIMPAN_CATATAN / CARI_CATATAN: rangkum materi/VN/slide jadi bullet points "- Poin" -> judul, kategori, ringkasan; atau cari (kata_kunci/"SEMUA", kategori).
+- HABIT_CHECKIN: laporan habit -> kata_kunci. MULAI_FOKUS: Pomodoro -> menit_tunda (default 25), judul.${ownerRules}
+- OBROLAN_BIASA: sapaan, tanya umum, atau protes salah catat (minta maaf singkat & tawarkan koreksi cepat).`;
 }
 
 /**
@@ -3807,7 +3741,7 @@ ATURAN JAWABAN:
           temperature: 0.3,
         },
       }),
-      { isFallback: groqTried }
+      { isFallback: groqTried, preferFastText: true }
     );
     return (response.text || '').trim() || `Berikut catatan memori pacarmu yang ditemukan:\n${formattedRows}`;
   } catch {
@@ -3854,7 +3788,7 @@ async function generateFreeformText(systemPrompt, userPrompt, fallbackText, maxT
             maxOutputTokens: maxTokens,
           },
         }),
-        { isFallback: groqTried }
+        { isFallback: groqTried, preferFastText: true }
       );
       const out = (response.text || '').trim();
       if (out) return out;
